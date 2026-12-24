@@ -31,7 +31,7 @@ unsafe fn render(name: &str) {
         let bmp = CreateCompatibleBitmap(dc, x, y);
         let old = SelectObject(mem, bmp);
         app.paint(mem, false);
-        for id in NET..=GAMING {
+        for id in NET..=RELAY_ADDR {
             let ctrl = app.child(id);
             if GetWindowLongW(ctrl, -16) & 0x10000000 == 0 {
                 continue;
@@ -107,6 +107,37 @@ fn room_lifecycle() {
         APP.with(|a| {
             let mut state = a.borrow_mut();
             let app = state.as_mut().unwrap();
+            assert_eq!(app.hosting, Connection::Internet);
+            app.mode=Mode::Waiting;
+            app.active_connection=Some(Connection::Internet);
+            app.invite="test fixture".into();
+            app.refresh();
+            assert!(!app.invite_ready());
+            assert_eq!(IsWindowEnabled(app.child(CREATE)),0);
+            app.relay_ready=true;
+            app.refresh();
+            assert!(app.invite_ready());
+            assert_ne!(IsWindowEnabled(app.child(CREATE)),0);
+            app.mode=Mode::Idle;
+            app.active_connection=None;
+            app.invite.clear();
+            app.relay_ready=false;
+            app.refresh();
+            assert_ne!(IsWindowEnabled(app.child(RELAY_ADDR)),0);
+            // No public default is invented: an empty host setting yields
+            // actionable feedback and doesn't try to connect or fall back to LAN.
+            app.title(RELAY_ADDR, "");
+            app.command(CREATE);
+            assert!(app.room.is_none() && app.mode == Mode::Idle);
+            assert!(app.channels[0].history.contains("нужен адрес"));
+            // Enter/paste a full-length code without truncating it in the UI.
+            let long_code = format!("takt2r/{host}:65535/{}/{}", "a".repeat(32), "b".repeat(64), host="a".repeat(253));
+            assert_eq!(SendMessageW(app.child(CODE),0xd5,0,0),INVITE_LIMIT as isize);
+            app.title(CODE, "");
+            SendMessageW(app.child(CODE),0xc2,0,wide(&long_code).as_ptr() as isize);
+            assert_eq!(get(app.child(CODE)),long_code);
+            app.title(CODE, "");
+            app.hosting = Connection::Local;
             app.ip = app.ips.len() - 1;
             app.gaming = Gaming::Off;
             app.refresh();
@@ -189,9 +220,17 @@ fn room_lifecycle() {
             Ok(Event::Ended(_))
         ));
         let (host, code) = Room::host(Ipv4Addr::LOCALHOST).unwrap();
+        APP.with(|s| {
+            let mut state=s.borrow_mut(); let app=state.as_mut().unwrap();
+            app.hosting=Connection::Internet;
+            app.title(RELAY_ADDR,"");
+            app.refresh();
+        });
+        // Guest route comes from the invitation, not the selected hosting
+        // transport or empty hosting server address.
         SetWindowTextW(GetDlgItem(w, CODE), wide(&code).as_ptr());
         action(JOIN);
-        wait(w, |a| a.mode == Mode::Connected);
+        wait(w, |a| a.mode == Mode::Connected && a.active_connection == Some(Connection::Local));
         drop(host);
         wait(w, |a| a.mode == Mode::Idle);
         DestroyWindow(w);
@@ -222,17 +261,35 @@ fn controls_fit_each_responsive_layout() {
         (1650, 920),
     ] {
         let l = Layout::new(w, h);
-        for id in NET..=GAMING {
-            let r = l.slot(id, true);
+        for id in NET..=RELAY_ADDR {
+          for connected in [true, false] {
+            let r = l.slot(id, connected);
             assert!(
                 r.left >= 0 && r.top >= 0 && r.right <= px(w) && r.bottom <= px(h),
                 "control {id}: {r:?} outside {w}x{h}"
             );
+          }
         }
+        assert!(l.slot(NET,false).bottom < l.slot(RELAY_ADDR,false).top);
+        assert!(l.slot(RELAY_ADDR,false).bottom < l.slot(CREATE,false).top);
+        assert!(l.slot(CREATE,false).bottom < l.slot(CODE,false).top);
+        assert!(l.slot(CODE,false).bottom < l.slot(JOIN,false).top);
         assert!(l.slot(GATE, true).bottom < l.slot(LEAVE, true).top);
         assert!(l.slot(LOG, true).bottom < l.slot(INPUT, true).top);
         assert!(l.slot(INPUT, true).right < l.slot(SEND, true).left);
     }
+}
+
+
+#[test]
+fn internet_is_default_and_guest_route_is_invitation_selected() {
+    assert_eq!(Connection::default(), Connection::Internet);
+    assert_eq!(choose_relay_default(None,None), "");
+    assert_eq!(choose_relay_default(Some(" "),Some("example.test:4100")), "example.test:4100");
+    assert_eq!(choose_relay_default(Some(" local.example.test:9000 "),Some("example.test:4100")), "local.example.test:9000");
+    assert_eq!(choose_relay_default(Some(&"x".repeat(RELAY_LIMIT+1)),None), "");
+    assert_eq!(connection_from_invitation(" takt2r/example.test:1234/r/s "), Connection::Internet);
+    assert_eq!(connection_from_invitation("takt2/127.0.0.1:1234/x"), Connection::Local);
 }
 
 /// Reproducible idle probe of the hidden native UI process, not a game benchmark.
@@ -260,6 +317,86 @@ fn hidden_idle_metrics() {
         let seconds = t.elapsed().as_secs_f64();
         let cpu = (cpu_ticks() - cpu_before) as f64 / 10_000_000.0 / seconds * 100.0;
         println!("hidden-ui idle/no-room: WS {:.2} -> {:.2} MiB, CPU {:.3}% of one core over {:.3}s (test harness process)", ws_before as f64 / 1048576.0, memory() as f64 / 1048576.0, cpu, seconds);
+        DestroyWindow(w);
+        APP.with(|s| s.borrow_mut().take());
+    }
+}
+
+/// Exercise the actual Win32 host/join UI with an isolated production relay.
+#[test]
+#[ignore = "requires a running isolated relay server at TAKT_RELAY_TEST_ADDR"]
+fn internet_ui_external_roundtrip() {
+    let addr = std::env::var("TAKT_RELAY_TEST_ADDR").expect("test relay host:port");
+    unsafe {
+        let w = create();
+        assert_ne!(w, 0, "{}", std::io::Error::last_os_error());
+        let action = |id: i32| {
+            SendMessageW(w, 0x111, id as usize, 0);
+        };
+        APP.with(|s| {
+            let mut slot = s.borrow_mut();
+            let app = slot.as_mut().unwrap();
+            app.gaming = Gaming::Off;
+            assert_eq!(app.hosting, Connection::Internet);
+        });
+        SetWindowTextW(GetDlgItem(w, RELAY_ADDR), wide(&addr).as_ptr());
+        action(CREATE);
+        assert!(APP.with(|s| {
+            let slot = s.borrow();
+            let app = slot.as_ref().unwrap();
+            app.mode == Mode::Waiting && !app.invite_ready()
+        }));
+        assert_eq!(IsWindowEnabled(GetDlgItem(w, CREATE)), 0);
+        wait(w, |app| app.invite_ready());
+        assert_ne!(IsWindowEnabled(GetDlgItem(w, CREATE)), 0);
+        let code = APP.with(|s| s.borrow().as_ref().unwrap().invite.clone());
+        assert!(code.starts_with("takt2r/"));
+        let guest = Room::join(&code).unwrap();
+        wait(w, |app| app.mode == Mode::Connected);
+        assert!(matches!(
+            guest.events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Connected)
+        ));
+        assert_eq!(IsWindowEnabled(GetDlgItem(w, MIC)), 0);
+        action(GAMES);
+        SetWindowTextW(GetDlgItem(w, INPUT), wide("relay UI").as_ptr());
+        action(SEND);
+        assert!(matches!(
+            guest.events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::ChannelMessage(1, msg)) if msg == "relay UI"
+        ));
+        action(VOICE);
+        assert!(matches!(
+            guest.events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::RemoteVoice(true))
+        ));
+        assert!(APP.with(|s| !s.borrow().as_ref().unwrap().room.as_ref().unwrap().mic()));
+        action(VOICE);
+        assert!(matches!(
+            guest.events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::RemoteVoice(false))
+        ));
+        action(LEAVE);
+        assert!(matches!(
+            guest.events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Ended(_))
+        ));
+        let (host, code) = Room::host_relay(&addr).unwrap();
+        assert!(matches!(
+            host.events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::RelayReady)
+        ));
+        SetWindowTextW(GetDlgItem(w, CODE), wide(&code).as_ptr());
+        action(JOIN);
+        wait(w, |app| app.mode == Mode::Connected);
+        assert!(matches!(
+            host.events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Connected)
+        ));
+        assert!(host.send_channel(0, "hello from host".into()));
+        wait(w, |app| app.channels[0].history.contains("hello from host"));
+        drop(host);
+        wait(w, |app| app.mode == Mode::Idle);
         DestroyWindow(w);
         APP.with(|s| s.borrow_mut().take());
     }

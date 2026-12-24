@@ -1,4 +1,4 @@
-//! One private IPv4 room, a single authenticated guest, ordered records.
+//! One private LAN or relayed room, a single authenticated guest, ordered records.
 //! All operations that can block on the network run away from the UI.
 use crate::{
     audio::{self, Speaker, BLOCK},
@@ -18,6 +18,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod relay;
 type Result<T> = io::Result<T>;
 const MAX: usize = 2049;
 const GREETING: &[u8] = b"TAKT/2-DOT-A2";
@@ -71,12 +72,12 @@ fn parse(s: &str) -> Result<(SocketAddrV4, Secret)> {
     let s = s.trim();
     let (scheme, rest) = s.split_once('/').ok_or_else(invalid)?;
     if scheme != "takt2a2" {
-        if scheme
-            .strip_prefix("takt")
-            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-        {
+        if scheme.strip_prefix("takt").is_some_and(|v| {
+            v.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && v.bytes().all(|b| b.is_ascii_alphanumeric())
+        }) {
             return Err(io::Error::new(io::ErrorKind::Unsupported,
-                "Несовместимая версия приглашения. Установите одинаковую версию Takt 0.2.0-alpha.2 и создайте новое приглашение."));
+                "Несовместимая версия приглашения. Установите одинаковую версию Takt (0.2.0-alpha.3) и создайте новое приглашение."));
         }
         return Err(invalid());
     }
@@ -131,7 +132,15 @@ struct Pair {
     tx: Pipe,
     rx: Pipe,
 }
-fn authenticate(mut socket: TcpStream, host: bool, psk: &Secret) -> Result<Pair> {
+fn authenticate(socket: TcpStream, host: bool, psk: &Secret) -> Result<Pair> {
+    authenticate_with_greeting(socket, host, psk, GREETING)
+}
+fn authenticate_with_greeting(
+    mut socket: TcpStream,
+    host: bool,
+    psk: &Secret,
+    greeting: &[u8],
+) -> Result<Pair> {
     socket.set_nonblocking(false)?;
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(TIMEOUT))?;
@@ -143,7 +152,7 @@ fn authenticate(mut socket: TcpStream, host: bool, psk: &Secret) -> Result<Pair>
     let (server, client) = if host { (mine, other) } else { (other, mine) };
     // Fixed length random challenges provide a new context even after a failed join.
     let key = |direction: u8| -> Result<Aes> {
-        let context = [GREETING, &server, &client, &[direction]].concat();
+        let context = [greeting, &server, &client, &[direction]].concat();
         Aes::new(&crypto::derive(psk, &context)?)
     };
     let mut tx = Pipe {
@@ -171,6 +180,7 @@ fn authenticate(mut socket: TcpStream, host: bool, psk: &Secret) -> Result<Pair>
 #[derive(Debug)]
 pub enum Event {
     Connected,
+    RelayReady,
     Message(String),
     ChannelMessage(u8, String),
     RemoteVoice(bool),
@@ -308,7 +318,7 @@ impl Room {
         let key: Secret = crypto::random()?;
         let code = invitation(SocketAddrV4::new(ip, sock.local_addr()?.port()), &key);
         let room = Self::start(
-            move |shared| {
+            move |shared, _| {
                 let start = Instant::now();
                 while shared.open() && start.elapsed() < Duration::from_secs(300) {
                     match sock.accept() {
@@ -330,10 +340,42 @@ impl Room {
         );
         Ok((room, code))
     }
+    /// Internet mode. Both clients connect out to a relay; neither opens
+    /// an inbound port on the user's computer or needs a VPN.
+    pub fn host_relay(address: &str) -> Result<(Self, String)> {
+        let address = relay::RelayAddress::parse(address)?;
+        let id: relay::RoomId = crypto::random()?;
+        let key: Secret = crypto::random()?;
+        let code = relay::invitation(&address, &id, &key);
+        let room = Self::start(
+            move |shared, notes| {
+                let socket = relay::host(&address, &id, shared, || {
+                    notes
+                        .send(Event::RelayReady)
+                        .map_err(|_| io::ErrorKind::Interrupted.into())
+                })?;
+                authenticate_with_greeting(socket, true, &key, relay::GREETING)
+                    .map_err(|_| relay::authentication_failure())
+            },
+            true,
+        );
+        Ok((room, code))
+    }
     pub fn join(code: &str) -> Result<Self> {
+        if code.trim().starts_with(relay::PREFIX) {
+            let (address, id, key) = relay::parse(code)?;
+            return Ok(Self::start(
+                move |shared, _| {
+                    let socket = relay::join(&address, &id, shared)?;
+                    authenticate_with_greeting(socket, false, &key, relay::GREETING)
+                        .map_err(|_| relay::authentication_failure())
+                },
+                false,
+            ));
+        }
         let (addr, key) = parse(code)?;
         Ok(Self::start(
-            move |_| {
+            move |_, _| {
                 authenticate(
                     TcpStream::connect_timeout(&addr.into(), Duration::from_secs(7))?,
                     false,
@@ -343,7 +385,10 @@ impl Room {
             false,
         ))
     }
-    fn start(connect: impl FnOnce(&Shared) -> Result<Pair> + Send + 'static, host: bool) -> Self {
+    fn start(
+        connect: impl FnOnce(&Shared, &SyncSender<Event>) -> Result<Pair> + Send + 'static,
+        host: bool,
+    ) -> Self {
         let (notes, events) = mpsc::sync_channel(64);
         let (frames, out) = mpsc::sync_channel(8);
         let shared = Arc::new(Shared::default());
@@ -352,15 +397,19 @@ impl Room {
         let post = notes.clone();
         let wake = frames.clone();
         thread::spawn(move || {
-            let p = match connect(&state) {
+            let p = match connect(&state, &post) {
                 Ok(pair) if state.open() => pair,
-                _ => {
+                result => {
+                    let reason = match &result {
+                        Err(error) => relay::reason(error),
+                        Ok(_) => None,
+                    };
                     state.stop();
-                    let _ = post.send(Event::Ended(if host {
+                    let _ = post.send(Event::Ended(reason.unwrap_or(if host {
                         "Срок приглашения истёк. Создайте комнату снова."
                     } else {
                         "Нет связи. Проверьте код, сеть и доступность комнаты."
-                    }));
+                    })));
                     return;
                 }
             };
@@ -584,11 +633,14 @@ mod tests {
         let addr = "100.67.0.1:38742".parse().unwrap();
         assert_eq!(parse(&invitation(addr, &key)).unwrap(), (addr, key));
         let v1 = invitation(addr, &key).replacen("takt2a2/", "takt1/", 1);
-        let interim = invitation(addr, &key).replacen("takt2a2/", "takt2/", 1);
-        assert_eq!(parse(&interim).unwrap_err().kind(), io::ErrorKind::Unsupported);
         let err = parse(&v1).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert!(err.to_string().contains("одинаковую версию"));
+        let interim = invitation(addr, &key).replacen("takt2a2/", "takt2/", 1);
+        assert_eq!(
+            parse(&interim).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
         assert!(parse("takt2a2/1.1.1.1:80/x").is_err());
         assert!(parse(&invitation("8.8.8.8:4000".parse().unwrap(), &key)).is_err());
     }

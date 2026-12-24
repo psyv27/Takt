@@ -41,6 +41,9 @@ const GENERAL: i32 = 21;
 const GAMES: i32 = 22;
 const VOICE: i32 = 23;
 const GAMING: i32 = 24;
+const RELAY_ADDR: i32 = 25;
+const RELAY_LIMIT: usize = 300;
+const INVITE_LIMIT: usize = 1024;
 const CHANNEL_NAMES: [&str; 2] = ["общий", "игры"];
 static DPI: OnceLock<i32> = OnceLock::new();
 fn px(n: i32) -> i32 {
@@ -278,6 +281,34 @@ enum Mode {
     Dialing,
     Connected,
 }
+// Default to Internet even without a configured service. The UI never invents
+// a public relay or silently falls back to the LAN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Connection {
+    #[default]
+    Internet,
+    Local,
+}
+impl Connection {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Internet => "Через интернет",
+            Self::Local => "Локальная сеть",
+        }
+    }
+}
+fn connection_from_invitation(code: &str) -> Connection {
+    if code.trim().starts_with("takt2r/") {Connection::Internet} else {Connection::Local}
+}
+fn choose_relay_default(runtime: Option<&str>, compiled: Option<&str>) -> String {
+    runtime.into_iter().chain(compiled).map(str::trim)
+        .find(|s| !s.is_empty() && s.len() <= RELAY_LIMIT)
+        .unwrap_or_default().to_owned()
+}
+fn default_relay() -> String {
+    let runtime = std::env::var("TAKT_RELAY_ADDR").ok();
+    choose_relay_default(runtime.as_deref(), option_env!("TAKT_RELAY_ADDR"))
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum Gaming {
     Off,
@@ -378,11 +409,12 @@ impl Layout {
         let voice_y = top + section + 107;
         let (a, b, w, h) = match id {
             GAMING => (self.width - 219, 11, 204, 32),
-            NET => (x, top + 43, sw, 30),
-            CREATE => (x, top + 81, sw, 34),
-            CODE => (x + 7, top + 164, sw - 70, 23),
-            JOIN => (x + sw - 57, top + 158, 57, 35),
-            LEAVE => (x, if connected { footer - 44 } else { top + 158 }, sw, 33),
+            NET => (x, top + 32, sw, 30),
+            RELAY_ADDR => (x + 6, top + 89, sw - 12, 23),
+            CREATE => (x, top + 124, sw, 34),
+            CODE => (x + 6, top + 203, sw - 12, 23),
+            JOIN => (x, top + 237, sw, 34),
+            LEAVE => (x, if connected { footer - 44 } else { top + 237 }, sw, 33),
             GENERAL => (x, top + section + 21, sw, 32),
             GAMES => (x, top + section + 57, sw, 32),
             VOICE => (x, voice_y + 24, sw, 33),
@@ -404,6 +436,9 @@ struct App {
     room: Option<Room>,
     ips: Vec<Ipv4Addr>,
     ip: usize,
+    hosting: Connection,
+    active_connection: Option<Connection>,
+    relay_ready: bool,
     invite: String,
     channels: [Channel; 2],
     channel: usize,
@@ -448,7 +483,7 @@ impl App {
     unsafe fn control(&self, id: i32, s: &str, r: Rect, fi: usize) {
         let (class, style) = match id {
             LOG => ("EDIT", 0x04 | 0x40 | 0x800 | 0x200000),
-            INPUT => ("EDIT", 0x80),
+            INPUT | RELAY_ADDR => ("EDIT", 0x80),
             CODE => ("EDIT", 0x80 | 0x20),
             _ => ("BUTTON", 0x0b),
         };
@@ -468,8 +503,12 @@ impl App {
         );
         assert_ne!(c, 0);
         SendMessageW(c, 0x30, self.fonts[fi], 0);
-        if id == INPUT || id == CODE {
-            SendMessageW(c, 0xc5, if id == CODE { 160 } else { 500 }, 0);
+        if let Some(limit) = match id {
+            CODE => Some(INVITE_LIMIT), RELAY_ADDR => Some(RELAY_LIMIT), INPUT => Some(500), _ => None,
+        } { SendMessageW(c, 0xc5, limit, 0); }
+        if id == RELAY_ADDR {
+            // EM_SETCUEBANNER on the native single-line edit (Win10/11).
+            SendMessageW(c, 0x1501, 0, wide("домен:порт").as_ptr() as isize);
         }
     }
     unsafe fn new(w: H) -> Self {
@@ -486,6 +525,9 @@ impl App {
             room: None,
             ips: network::addresses(),
             ip: 0,
+            hosting: Connection::Internet,
+            active_connection: None,
+            relay_ready: false,
             invite: String::new(),
             channels: Default::default(),
             channel: 0,
@@ -503,6 +545,7 @@ impl App {
         };
         for (id, s, fi) in [
             (NET, "", 1),
+            (RELAY_ADDR, "", 0),
             (CREATE, "Создать комнату", 1),
             (CODE, "", 2),
             (JOIN, "Войти", 1),
@@ -520,6 +563,7 @@ impl App {
         ] {
             a.control(id, s, a.layout.slot(id, false), fi);
         }
+        a.title(RELAY_ADDR, &default_relay());
         a
     }
     fn selected(&self) -> &Channel {
@@ -636,7 +680,7 @@ impl App {
         self.invalidate();
     }
     unsafe fn position(&self) {
-        for id in NET..=GAMING {
+        for id in NET..=RELAY_ADDR {
             let r = self.layout.slot(id, self.mode == Mode::Connected);
             MoveWindow(
                 self.child(id),
@@ -647,6 +691,10 @@ impl App {
                 1,
             );
         }
+    }
+    fn invite_ready(&self) -> bool {
+        self.mode == Mode::Waiting && !self.invite.is_empty()
+            && (self.active_connection == Some(Connection::Local) || self.relay_ready)
     }
     unsafe fn refresh(&mut self) {
         if self.deferred {
@@ -662,6 +710,8 @@ impl App {
         for id in [JOIN, CODE] {
             self.show(id, idle);
         }
+        self.show(RELAY_ADDR, idle && self.hosting == Connection::Internet);
+        self.enable(RELAY_ADDR, idle && self.hosting == Connection::Internet);
         for id in [MIC, GATE, INPUT, SEND, GENERAL, GAMES, VOICE] {
             self.show(id, linked);
         }
@@ -670,25 +720,24 @@ impl App {
         self.show(LOG, !self.selected().history.is_empty());
         self.show(CLEAR, !self.selected().history.is_empty());
         self.enable(NET, idle);
-        self.enable(CREATE, idle || self.mode == Mode::Waiting);
+        self.enable(CREATE, idle || self.invite_ready());
         for id in [MIC, GATE] {
             self.enable(id, linked && voice);
         }
         self.enable(SEND, linked);
         self.enable(VOICE, linked);
-        let addr = self.ips[self.ip];
-        self.title(
-            NET,
-            &if addr.is_loopback() {
-                "Только этот ПК  ▾".to_owned()
-            } else {
-                format!("{addr}  ▾")
-            },
-        );
+        let shown_connection = self.active_connection.unwrap_or(self.hosting);
+        let net_label = if idle && shown_connection == Connection::Local {
+            let addr = self.ips[self.ip];
+            if addr.is_loopback() {"Только этот ПК  ▾".to_owned()}
+            else {format!("{addr}  ▾")}
+        } else {format!("{}{}", shown_connection.label(), if idle {"  ▾"} else {""})};
+        self.title(NET, &net_label);
         self.title(
             CREATE,
             match self.mode {
                 Mode::Idle => "Создать комнату",
+                Mode::Waiting if !self.invite_ready() => "Связь с сервером…",
                 Mode::Waiting if self.copied => "Код скопирован  ✓",
                 Mode::Waiting => "Скопировать код",
                 Mode::Dialing => "Подключение…",
@@ -773,11 +822,16 @@ impl App {
     unsafe fn start(&mut self, r: Room, mode: Mode) {
         self.room = Some(r);
         self.mode = mode;
+        self.relay_ready = false;
         self.stats = (0, 0);
         self.channels = Default::default();
         self.channel = 0;
         self.remote_voice = false;
-        self.title(CODE, "");
+        // Keep a guest's code in the hidden password edit until successful
+        // authentication so a transient connection error can be retried.
+        if mode != Mode::Dialing {
+            self.title(CODE, "");
+        }
         self.title(INPUT, "");
         self.sync_log();
         self.copied = false;
@@ -785,7 +839,7 @@ impl App {
         self.position();
         self.refresh();
         if mode == Mode::Waiting {
-            SetFocus(self.child(CREATE));
+            SetFocus(self.child(if self.invite_ready() {CREATE} else {LEAVE}));
         }
     }
     unsafe fn finish(&mut self, msg: &str) {
@@ -801,6 +855,8 @@ impl App {
         });
         self.invite.clear();
         self.mode = Mode::Idle;
+        self.active_connection = None;
+        self.relay_ready = false;
         self.remote_voice = false;
         self.title(INPUT, "");
         self.line("Такт", msg);
@@ -824,10 +880,20 @@ impl App {
                 break;
             };
             match event {
+                Event::RelayReady => {
+                    if self.mode == Mode::Waiting && self.active_connection == Some(Connection::Internet) {
+                        self.relay_ready = true;
+                        self.refresh();
+                        if !self.deferred && GetForegroundWindow()==self.w {
+                            SetFocus(self.child(CREATE));
+                        }
+                    }
+                }
                 Event::Connected => {
                     self.mode = Mode::Connected;
                     self.started = Instant::now();
                     self.invite.clear();
+                    self.title(CODE, "");
                     self.hotkey = RegisterHotKey(self.w, 1, 0x4003, 0x4d) != 0;
                     self.line_in(
                         0,
@@ -874,28 +940,35 @@ impl App {
             return;
         }
         let ips = network::addresses();
+        AppendMenuW(menu, if self.hosting == Connection::Internet {8} else {0}, 1,
+                    wide("Через интернет (сервер)").as_ptr());
+        AppendMenuW(menu, 0x800, 0, null()); // MF_SEPARATOR
         for (i, ip) in ips.iter().enumerate() {
             let name = if ip.is_loopback() {
-                "Только этот ПК".into()
+                "Тест: только этот ПК".into()
             } else {
-                ip.to_string()
+                format!("Локальная сеть: {ip}")
             };
             AppendMenuW(
                 menu,
-                if self.ips[self.ip] == *ip { 8 } else { 0 },
-                i + 1,
+                if self.hosting == Connection::Local && self.ips[self.ip] == *ip { 8 } else { 0 },
+                i + 2,
                 wide(&name).as_ptr(),
             );
         }
         let mut pos = Point {
             x: px(self.layout.rail() + 12),
-            y: px(self.layout.top + 73),
+            y: px(self.layout.top + 62),
         };
         ClientToScreen(self.w, &mut pos);
         let item = TrackPopupMenu(menu, 0x102, pos.x, pos.y, 0, self.w, null());
         DestroyMenu(menu);
-        if item > 0 && item as usize <= ips.len() {
-            self.ip = (item - 1) as usize;
+        if item == 1 {
+            self.hosting = Connection::Internet;
+            self.refresh();
+        } else if item >= 2 && ((item - 2) as usize) < ips.len() {
+            self.hosting = Connection::Local;
+            self.ip = (item - 2) as usize;
             self.ips = ips;
             self.refresh();
         }
@@ -906,17 +979,29 @@ impl App {
         }
         match id {
             NET if self.mode == Mode::Idle => self.select_ip(),
-            CREATE if self.mode == Mode::Idle => match Room::host(self.ips[self.ip]) {
-                Ok((room, code)) => {
-                    self.invite = code;
-                    self.start(room, Mode::Waiting);
+            CREATE if self.mode == Mode::Idle => {
+                let result = match self.hosting {
+                    Connection::Internet => {
+                        let address = get(self.child(RELAY_ADDR));
+                        if address.trim().is_empty() {
+                            self.line("Такт", "Для создания комнаты через интернет нужен адрес запущенного сервера Takt (домен:порт). Если у вас уже есть приглашение друга, просто нажмите «Войти».");
+                            SetFocus(self.child(RELAY_ADDR));
+                            return;
+                        }
+                        Room::host_relay(address.trim())
+                    }
+                    Connection::Local => Room::host(self.ips[self.ip]),
+                };
+                match result {
+                    Ok((room, code)) => {
+                        self.active_connection = Some(self.hosting);
+                        self.invite = code;
+                        self.start(room, Mode::Waiting);
+                    }
+                    Err(e) => self.line("Такт", &format!("Не удалось создать комнату: {e}")),
                 }
-                Err(_) => self.line(
-                    "Такт",
-                    "Не удалось открыть комнату. Выберите другой адрес сети.",
-                ),
-            },
-            CREATE if self.mode == Mode::Waiting => {
+            }
+            CREATE if self.invite_ready() => {
                 self.copied = copy_invite(self.w, &self.invite);
                 if !self.copied {
                     self.line("Такт", "Буфер обмена занят. Попробуйте ещё раз.");
@@ -926,7 +1011,10 @@ impl App {
             JOIN if self.mode == Mode::Idle => {
                 let code = get(self.child(CODE));
                 match Room::join(&code) {
-                    Ok(room) => self.start(room, Mode::Dialing),
+                    Ok(room) => {
+                        self.active_connection = Some(connection_from_invitation(&code));
+                        self.start(room, Mode::Dialing);
+                    }
                     Err(e) => {
                         self.line("Такт", &e.to_string());
                         SetFocus(self.child(CODE));
@@ -1001,6 +1089,7 @@ impl App {
             let status = match self.mode {
                 Mode::Idle => "Не в комнате",
                 Mode::Dialing => "Подключение…",
+                Mode::Waiting if !self.invite_ready() => "Подключаем сервер",
                 Mode::Waiting => "Ждём друга",
                 Mode::Connected if l.right == 0 && self.remote_voice => "Друг в голосе",
                 Mode::Connected if l.right == 0 => "Друг в чате",
@@ -1065,37 +1154,21 @@ impl App {
                     text(small, hot, sx, l.top + sec + 236, sw, 24, FAINT, 0);
                 }
             } else {
-                text(
-                    small,
-                    "ПОДКЛЮЧЕНИЕ · LAN / VPN",
-                    sx,
-                    l.top + 12,
-                    sw,
-                    25,
-                    SUB,
-                    0,
-                );
-                text(
-                    small,
-                    match self.mode {
-                        Mode::Idle => "Приглашение друга",
-                        Mode::Waiting => "Код действует 5 минут",
-                        _ => "Проверяем приглашение",
-                    },
-                    sx,
-                    l.top + 124,
-                    sw,
-                    24,
-                    SUB,
-                    0,
-                );
+                text(small, if self.mode == Mode::Idle {"СОЗДАТЬ КОМНАТУ"} else {"ПОДКЛЮЧЕНИЕ"},
+                    sx, l.top+8, sw, 22, SUB, 0);
                 if self.mode == Mode::Idle {
-                    round(
-                        d,
-                        rect(rail + 12, l.top + 157, l.left - rail - 87, 35),
-                        6,
-                        FIELD,
-                    );
+                    if self.hosting == Connection::Internet {
+                        text(small, "Адрес сервера Takt", sx, l.top+65, sw, 20, SUB, 0);
+                        round(d,rect(rail+12,l.top+84,l.left-rail-24,33),6,FIELD);
+                    } else {
+                        text(small, "Одна сеть или VPN", sx, l.top+65, sw, 24, SUB, 0);
+                    }
+                    text(small, "ВХОД ПО КОДУ ДРУГА", sx, l.top+174, sw, 20, SUB, 0);
+                    round(d,rect(rail+12,l.top+198,l.left-rail-24,34),6,FIELD);
+                } else {
+                    text(small, if self.mode == Mode::Waiting && self.invite_ready() {"Поделитесь кодом лично"}
+                        else if self.mode == Mode::Waiting {"Подключаем сервер…"} else {"Проверяем приглашение"},
+                         sx, l.top+82, sw, 30, SUB, 0);
                 }
             }
             let channel = if linked {
@@ -1111,8 +1184,12 @@ impl App {
                 let (head, hint) = match self.mode {
                     Mode::Idle => (
                         "Комната для двоих",
-                        "Создайте комнату или вставьте приглашение друга.",
+                        "Создайте комнату или войдите по коду друга.",
                     ),
+                    Mode::Waiting if !self.invite_ready() =>
+                        ("Подключаем сервер", "Подождите подтверждения сервера."),
+                    Mode::Waiting if self.active_connection == Some(Connection::Internet) =>
+                        ("Комната через интернет", "Скопируйте приглашение, отправьте его другу лично."),
                     Mode::Waiting => ("Ждём друга", "Передайте код другу в личном сообщении."),
                     Mode::Dialing => ("Подключаемся", "Проверяем сеть и приглашение."),
                     Mode::Connected => ("Пока тихо", "Напишите первое сообщение в этом канале."),
@@ -1247,10 +1324,11 @@ impl App {
             );
             let sec = self.started.elapsed().as_secs();
             let info = if linked {
-                format!("В комнате  {}:{:02}", sec / 60, sec % 60)
-            } else {
-                "Прямая связь".into()
-            };
+                match self.active_connection {
+                    Some(Connection::Internet) => format!("Интернет  {}:{:02}", sec / 60, sec % 60),
+                    _ => format!("Локально  {}:{:02}", sec / 60, sec % 60),
+                }
+            } else {"Нет соединения".into()};
             text(
                 small,
                 &info,
@@ -1474,6 +1552,8 @@ pub fn run() {
                         SEND
                     } else if focus == GetDlgItem(w, CODE) {
                         JOIN
+                    } else if focus == GetDlgItem(w, RELAY_ADDR) {
+                        CREATE
                     } else {
                         0
                     };
