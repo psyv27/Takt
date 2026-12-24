@@ -1,0 +1,27 @@
+# Local builds, packages and debug symbols
+/target/
+/dist/
+*.exe
+*.dll
+*.pdb
+*.zip
+
+# Local settings, credentials and private keys
+.env
+.env.*
+.ssh/
+*.pem
+*.key
+*.pfx
+*.ppk
+id_ed25519*
+id_rsa*
+*.pub
+*.local
+
+# Editor and OS metadata
+.idea/
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini
