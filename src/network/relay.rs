@@ -1,7 +1,9 @@
-//! One-to-one rendezvous through a public TCP relay. The relay only receives
-//! a random room ID; the independent invitation secret is never sent to it.
+//! One-to-one rendezvous through a TCP relay. A host proves possession of a
+//! pilot admission key by challenge-response; a guest presents only the room ID.
+//! Neither the pilot key nor the independent invitation secret is sent.
 //! All text and voice records go through the existing authenticated AES Pipe.
 use super::{invalid, Secret, Shared};
+use crate::crypto;
 use std::{
     error::Error,
     fmt,
@@ -11,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAGIC: &[u8; 4] = b"TKR1";
+const MAGIC: &[u8; 4] = b"TKR2";
 const HOST: u8 = b'H';
 const JOIN: u8 = b'J';
 const REGISTERED: u8 = 0x01;
@@ -19,14 +21,18 @@ const PAIRED: u8 = 0x02;
 const NOT_FOUND: u8 = 0x03;
 const BUSY: u8 = 0x04;
 const INVALID: u8 = 0x05;
+const CHALLENGE: u8 = 0x06;
+const UNAUTHORIZED: u8 = 0x07;
+const HOST_DOMAIN: &[u8] = b"TAKT-RELAY-HOST/2";
 const REGISTER_WINDOW: Duration = Duration::from_secs(300);
 const CONNECT_WINDOW: Duration = Duration::from_secs(8);
 const RESPONSE_WINDOW: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(200);
 const RETRY_WINDOW: Duration = Duration::from_secs(3);
 
-pub(super) const PREFIX: &str = "takt2r/";
-pub(super) const GREETING: &[u8] = b"TAKT/2R";
+pub(super) const PREFIX: &str = "takt2r2/";
+pub(super) const LEGACY_PREFIX: &str = "takt2r/";
+pub(super) const GREETING: &[u8] = b"TAKT/2R2";
 pub(super) type RoomId = [u8; 16];
 
 #[derive(Debug)]
@@ -47,6 +53,24 @@ pub(super) fn authentication_failure() -> io::Error {
     failure(
         io::ErrorKind::InvalidData,
         "Не удалось подтвердить защищённое соединение. Проверьте код и версию Takt.",
+    )
+}
+pub(super) fn unsupported_invitation() -> io::Error {
+    failure(
+        io::ErrorKind::Unsupported,
+        "Это старое интернет-приглашение Takt. Обновите приложение и запросите новый код.",
+    )
+}
+fn invalid_host_key() -> io::Error {
+    failure(
+        io::ErrorKind::InvalidInput,
+        "Для создания интернет-комнаты нужен ключ хоста: ровно 64 шестнадцатеричных символа.",
+    )
+}
+fn unauthorized() -> io::Error {
+    failure(
+        io::ErrorKind::PermissionDenied,
+        "Сервер Takt не принял ключ хоста. Проверьте ключ доступа к закрытому тесту.",
     )
 }
 fn relay_unavailable() -> io::Error {
@@ -166,6 +190,34 @@ fn decode_hex<const N: usize>(input: &str) -> io::Result<[u8; N]> {
     }
     Ok(out)
 }
+// Not Debug/Clone: this credential is only needed until the host proves
+// possession. Do not accidentally include it in invitations or errors.
+pub(super) struct PilotKey(Secret);
+impl PilotKey {
+    pub(super) fn parse(input: &str) -> io::Result<Self> {
+        decode_hex(input.trim())
+            .map(Self)
+            .map_err(|_| invalid_host_key())
+    }
+}
+impl Drop for PilotKey {
+    fn drop(&mut self) {
+        // Best-effort clearing of this owned buffer. Does not claim the caller's
+        // text field or other transient OS/stack copies have been erased.
+        for byte in &mut self.0 {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+fn admission_proof(key: &PilotKey, room: &RoomId, challenge: &[u8; 32]) -> io::Result<Secret> {
+    let mut context = [0u8; HOST_DOMAIN.len() + 16 + 32];
+    let domain_end = HOST_DOMAIN.len();
+    context[..domain_end].copy_from_slice(HOST_DOMAIN);
+    context[domain_end..domain_end + 16].copy_from_slice(room);
+    context[domain_end + 16..].copy_from_slice(challenge);
+    crypto::derive(&key.0, &context).map_err(|_| authentication_failure())
+}
 pub(super) fn invitation(address: &RelayAddress, room: &RoomId, secret: &Secret) -> String {
     format!(
         "{PREFIX}{address}/{}/{}",
@@ -174,6 +226,9 @@ pub(super) fn invitation(address: &RelayAddress, room: &RoomId, secret: &Secret)
     )
 }
 pub(super) fn parse(code: &str) -> io::Result<(RelayAddress, RoomId, Secret)> {
+    if code.trim().starts_with(LEGACY_PREFIX) {
+        return Err(unsupported_invitation());
+    }
     let mut parts = code
         .trim()
         .strip_prefix(PREFIX)
@@ -234,10 +289,15 @@ fn handshake(socket: &mut TcpStream, role: u8, room: &RoomId, state: &Shared) ->
     // The invitation secret deliberately is not an input to this function.
     socket.write_all(&header).map_err(|_| relay_unavailable())
 }
-fn wait_status(socket: &mut TcpStream, state: &Shared, window: Duration) -> io::Result<u8> {
+fn wait_bytes(
+    socket: &mut TcpStream,
+    state: &Shared,
+    out: &mut [u8],
+    window: Duration,
+) -> io::Result<()> {
     let start = Instant::now();
-    let mut status = [0];
-    loop {
+    let mut received = 0;
+    while received < out.len() {
         check_open(state)?;
         if start.elapsed() >= window {
             return Err(failure(
@@ -245,8 +305,7 @@ fn wait_status(socket: &mut TcpStream, state: &Shared, window: Duration) -> io::
                 "Истекло время ожидания сервера Takt.",
             ));
         }
-        match socket.read(&mut status) {
-            Ok(1) => return Ok(status[0]),
+        match socket.read(&mut out[received..]) {
             Ok(0) => {
                 check_open(state)?;
                 return Err(failure(
@@ -254,7 +313,7 @@ fn wait_status(socket: &mut TcpStream, state: &Shared, window: Duration) -> io::
                     "Сервер Takt закрыл соединение.",
                 ));
             }
-            Ok(_) => unreachable!(),
+            Ok(n) => received += n,
             Err(err)
                 if matches!(
                     err.kind(),
@@ -268,10 +327,17 @@ fn wait_status(socket: &mut TcpStream, state: &Shared, window: Duration) -> io::
             }
         }
     }
+    check_open(state)
+}
+fn wait_status(socket: &mut TcpStream, state: &Shared, window: Duration) -> io::Result<u8> {
+    let mut status = [0];
+    wait_bytes(socket, state, &mut status, window)?;
+    Ok(status[0])
 }
 fn status_error(status: u8) -> io::Error {
     match status {
         NOT_FOUND => expired(),
+        UNAUTHORIZED => unauthorized(),
         BUSY => failure(
             io::ErrorKind::WouldBlock,
             "Комната занята или сервер Takt перегружен. Попробуйте ещё раз.",
@@ -286,11 +352,23 @@ fn status_error(status: u8) -> io::Error {
 pub(super) fn host(
     address: &RelayAddress,
     room: &RoomId,
+    key: PilotKey,
     state: &Shared,
     ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<TcpStream> {
     let mut socket = connect(address, state)?;
     handshake(&mut socket, HOST, room, state)?;
+    let status = wait_status(&mut socket, state, RESPONSE_WINDOW)?;
+    // A server must challenge the host. No fallback to TKR1 registration.
+    if status != CHALLENGE {
+        return Err(status_error(status));
+    }
+    let mut challenge = [0; 32];
+    wait_bytes(&mut socket, state, &mut challenge, RESPONSE_WINDOW)?;
+    let proof = admission_proof(&key, room, &challenge)?;
+    drop(key);
+    check_open(state)?;
+    socket.write_all(&proof).map_err(|_| relay_unavailable())?;
     let status = wait_status(&mut socket, state, RESPONSE_WINDOW)?;
     if status != REGISTERED {
         return Err(status_error(status));
@@ -337,6 +415,35 @@ pub(super) fn join(address: &RelayAddress, room: &RoomId, state: &Shared) -> io:
 mod tests {
     use super::*;
 
+    // Public synthetic fixture key; never used by the production relay.
+    const TEST_HOST_KEY: Secret = [0x11; 32];
+    fn fixture_key() -> String {
+        encode_hex(&TEST_HOST_KEY)
+    }
+
+    #[test]
+    fn host_key_parser_and_challenge_vector() {
+        let key = PilotKey::parse(&"AB".repeat(32)).unwrap();
+        assert_eq!(key.0, [0xab; 32]);
+        let key = PilotKey::parse(&format!(" {} ", "11".repeat(32))).unwrap();
+        let proof = admission_proof(&key, &[0x22; 16], &[0x33; 32]).unwrap();
+        // Independent HMAC-SHA256 test vector for the fixed domain+ID+challenge.
+        assert_eq!(
+            encode_hex(&proof),
+            "f70ca75ec17f526a873a67a278edd1f320407efe64f24e35716b88bc85c0b87f"
+        );
+        for bad in ["", "123", &"x".repeat(64), &"1".repeat(63), &"1".repeat(65)] {
+            let error = PilotKey::parse(bad).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("64"));
+        }
+        let address = RelayAddress::parse("localhost:7443").unwrap();
+        let error = Room::host_relay(&address.to_string(), "bad-private-value")
+            .err()
+            .unwrap();
+        assert!(!error.to_string().contains("bad-private-value"));
+    }
+
     #[test]
     fn invitation_roundtrip_and_strict_address_validation() {
         for address in [
@@ -348,6 +455,16 @@ mod tests {
             let address = RelayAddress::parse(address).unwrap();
             let code = invitation(&address, &[7; 16], &[9; 32]);
             assert_eq!(parse(&code).unwrap(), (address, [7; 16], [9; 32]));
+            assert!(code.starts_with("takt2r2/"));
+            let legacy = code.replacen(PREFIX, LEGACY_PREFIX, 1);
+            assert_eq!(
+                parse(&legacy).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            assert_eq!(
+                Room::join(&legacy).err().unwrap().kind(),
+                io::ErrorKind::Unsupported
+            );
             assert!(parse(&format!("{code}/extra")).is_err());
             assert!(parse(&code[..code.len() - 1]).is_err());
             assert!(parse(&code.replace(&"09".repeat(32), &"G9".repeat(32))).is_err());
@@ -433,10 +550,34 @@ mod tests {
         }
         let _ = to.shutdown(Shutdown::Write);
     }
+    fn challenge_fixture(host: &mut TcpStream) -> [u8; 32] {
+        // Deliver the challenge in fragments with a gap exceeding POLL.
+        // Proof must be over all bytes, not a partial challenge.
+        let challenge = [0x33; 32];
+        host.write_all(&[CHALLENGE]).unwrap();
+        host.write_all(&challenge[..11]).unwrap();
+        thread::sleep(Duration::from_millis(250));
+        host.write_all(&challenge[11..]).unwrap();
+        let mut proof = [0; 32];
+        host.read_exact(&mut proof).unwrap();
+        proof
+    }
+    fn expected_fixture_proof(id: &RoomId, key: &Secret) -> [u8; 32] {
+        let context = [b"TAKT-RELAY-HOST/2".as_slice(), id, &[0x33; 32]].concat();
+        crypto::derive(key, &context).unwrap()
+    }
+    fn admit_fixture(host: &mut TcpStream, id: &RoomId) {
+        assert_eq!(
+            challenge_fixture(host),
+            expected_fixture_proof(id, &TEST_HOST_KEY)
+        );
+        host.write_all(&[REGISTERED]).unwrap();
+    }
+
     fn paired_fixture(listener: TcpListener) -> thread::JoinHandle<(RoomId, Vec<u8>)> {
         thread::spawn(move || {
             let (mut host, id) = accept_header(&listener, HOST);
-            host.write_all(&[REGISTERED]).unwrap();
+            admit_fixture(&mut host, &id);
             let (mut guest, joined_id) = accept_header(&listener, JOIN);
             assert_eq!(joined_id, id);
             guest.write_all(&[PAIRED]).unwrap();
@@ -458,7 +599,7 @@ mod tests {
         let l = listener();
         let address = l.local_addr().unwrap().to_string();
         let fixture = paired_fixture(l);
-        let (host, code) = Room::host_relay(&address).unwrap();
+        let (host, code) = Room::host_relay(&address, &fixture_key()).unwrap();
         let (_, room_id, secret) = parse(&code).unwrap();
         assert!(matches!(next(&host), Event::RelayReady));
         let guest = Room::join(&code).unwrap();
@@ -478,8 +619,50 @@ mod tests {
         let (observed_id, trace) = fixture.join().unwrap();
         assert_eq!(observed_id, room_id);
         assert!(trace.len() > 64);
+        assert!(!code.contains(&fixture_key()));
+        assert!(!trace
+            .windows(TEST_HOST_KEY.len())
+            .any(|w| w == TEST_HOST_KEY));
         assert!(!trace.windows(marker.len()).any(|w| w == marker.as_bytes()));
         assert!(!trace.windows(secret.len()).any(|w| w == secret));
+    }
+
+    #[test]
+    fn wrong_pilot_key_is_rejected_without_room_readiness() {
+        let l = listener();
+        let address = l.local_addr().unwrap().to_string();
+        let worker = thread::spawn(move || {
+            let (mut host, id) = accept_header(&l, HOST);
+            let proof = challenge_fixture(&mut host);
+            assert_eq!(proof, expected_fixture_proof(&id, &[0x44; 32]));
+            assert_ne!(proof, expected_fixture_proof(&id, &TEST_HOST_KEY));
+            host.write_all(&[UNAUTHORIZED]).unwrap();
+        });
+        let wrong = "44".repeat(32);
+        let (room, code) = Room::host_relay(&address, &wrong).unwrap();
+        assert!(!code.contains(&wrong));
+        match next(&room) {
+            Event::Ended(message) => {
+                assert!(message.contains("не принял ключ хоста"));
+                assert!(!message.contains(&wrong));
+            }
+            event => panic!("unauthenticated room became active: {event:?}"),
+        }
+        assert!(!room.voice());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn old_relay_cannot_bypass_admission_with_registered_status() {
+        let l = listener();
+        let address = l.local_addr().unwrap().to_string();
+        let worker = thread::spawn(move || {
+            let (mut host, _) = accept_header(&l, HOST);
+            host.write_all(&[REGISTERED]).unwrap();
+        });
+        let (room, _) = Room::host_relay(&address, &fixture_key()).unwrap();
+        assert!(matches!(next(&room), Event::Ended(s) if s.contains("версию протокола")));
+        worker.join().unwrap();
     }
 
     #[test]
@@ -487,7 +670,7 @@ mod tests {
         let l = listener();
         let address = l.local_addr().unwrap().to_string();
         let fixture = paired_fixture(l);
-        let (host, code) = Room::host_relay(&address).unwrap();
+        let (host, code) = Room::host_relay(&address, &fixture_key()).unwrap();
         assert!(matches!(next(&host), Event::RelayReady));
         let (address, id, mut secret) = parse(&code).unwrap();
         secret[0] ^= 1;
@@ -501,12 +684,38 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_host_during_fragmented_challenge_sends_no_proof() {
+        let l = listener();
+        let address = l.local_addr().unwrap().to_string();
+        let (sent, received) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let (mut host, _) = accept_header(&l, HOST);
+            host.write_all(&[CHALLENGE, 0x33, 0x33]).unwrap();
+            sent.send(()).unwrap();
+            host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            match host.read(&mut [0]) {
+                Ok(0) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ) => {}
+                result => panic!("cancelled challenge connection was not closed: {result:?}"),
+            }
+        });
+        let (host, _) = Room::host_relay(&address, &fixture_key()).unwrap();
+        received.recv_timeout(Duration::from_secs(12)).unwrap();
+        drop(host);
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn leaving_a_pending_relay_room_closes_the_registration() {
         let l = listener();
         let address = l.local_addr().unwrap().to_string();
         let worker = thread::spawn(move || {
-            let (mut host, _) = accept_header(&l, HOST);
-            host.write_all(&[REGISTERED]).unwrap();
+            let (mut host, id) = accept_header(&l, HOST);
+            admit_fixture(&mut host, &id);
             host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             match host.read(&mut [0]) {
                 Ok(0) => {}
@@ -518,7 +727,7 @@ mod tests {
                 result => panic!("pending connection was not closed: {result:?}"),
             }
         });
-        let (host, _) = Room::host_relay(&address).unwrap();
+        let (host, _) = Room::host_relay(&address, &fixture_key()).unwrap();
         assert!(matches!(next(&host), Event::RelayReady));
         drop(host);
         worker.join().unwrap();
@@ -542,11 +751,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a running isolated relay server at TAKT_RELAY_TEST_ADDR"]
+    #[ignore = "requires an isolated relay at TAKT_RELAY_TEST_ADDR and TAKT_RELAY_HOST_KEY"]
     fn relay_external_roundtrip() {
         let address = std::env::var("TAKT_RELAY_TEST_ADDR")
             .expect("set TAKT_RELAY_TEST_ADDR to the isolated relay server host:port");
-        let (host, code) = Room::host_relay(&address).unwrap();
+        let key = std::env::var("TAKT_RELAY_HOST_KEY")
+            .expect("set TAKT_RELAY_HOST_KEY to the isolated relay admission key");
+        let (host, code) = Room::host_relay(&address, &key).unwrap();
         assert!(matches!(next(&host), Event::RelayReady));
         let guest = Room::join(&code).unwrap();
         assert!(matches!(next(&host), Event::Connected));

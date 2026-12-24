@@ -1,15 +1,22 @@
-//! Takt's dedicated two-peer TCP rendezvous / relay, standard library only.
+//! Takt's dedicated two-peer TCP rendezvous / relay for a private pilot.
 //!
-//! TKR1 + b'H' or b'J' + 16-byte room identifier. The host receives REGISTERED,
-//! then both endpoints receive PAIRED before forwarding starts. The identifier is
-//! routing metadata, not an authentication key. The clients must perform their
-//! own authenticated, end-to-end encrypted application protocol over this stream.
+//! TKR2 + b'H' or b'J' + 16-byte room identifier. Only authenticated hosts may
+//! register rooms: HMAC-SHA-256 over a fresh server challenge binds proof to the
+//! identifier. Guests need only the unguessable room identifier. Neither role
+//! sends a pilot key or an application encryption key to the server.
+//! Room identifiers are routing metadata, not application authentication keys.
+//! Both endpoints still authenticate and encrypt application data end to end.
 //! No arbitrary forwarding destination, disk persistence or payload logging.
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::{
     collections::HashMap,
     env,
+    ffi::OsString,
+    fs::File,
     io::{self, Read, Write},
     net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    path::PathBuf,
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -20,11 +27,18 @@ use std::{
 };
 
 type RoomId = [u8; 16];
+type HostKey = [u8; 32];
+type HostMac = Hmac<Sha256>;
 const REGISTERED: u8 = 0x01;
 const PAIRED: u8 = 0x02;
 const MISSING: u8 = 0x03;
 const BUSY: u8 = 0x04;
 const INVALID: u8 = 0x05;
+const CHALLENGE: u8 = 0x06;
+const UNAUTHORIZED: u8 = 0x07;
+const HOST_CONTEXT: &[u8] = b"TAKT-RELAY-HOST/2";
+const HEADER_MAGIC: &[u8; 4] = b"TKR2";
+const HOST_KEY_ENV: &str = "TAKT_RELAY_HOST_KEY";
 const DEFAULT_BIND: &str = "127.0.0.1:7443";
 
 #[derive(Clone, Copy)]
@@ -147,6 +161,7 @@ struct Registry {
 
 struct Relay {
     limits: Limits,
+    host_key: HostKey,
     quota: Arc<Quota>,
     rooms: Mutex<Registry>,
 }
@@ -173,9 +188,10 @@ impl Drop for Registration {
 }
 
 impl Relay {
-    fn new(limits: Limits) -> Arc<Self> {
+    fn new(limits: Limits, host_key: HostKey) -> Arc<Self> {
         Arc::new(Self {
             limits,
+            host_key,
             quota: Arc::new(Quota {
                 limits,
                 counts: Mutex::new(Counts::default()),
@@ -232,15 +248,24 @@ impl Relay {
 
     fn handle(self: &Arc<Self>, mut peer: Peer) {
         let s = &mut peer.stream;
-        if s.set_nodelay(true).is_err() || s.set_write_timeout(Some(self.limits.handshake)).is_err()
-        {
+        if s.set_nodelay(true).is_err() {
             return;
         }
-        match read_header(s, self.limits.handshake) {
-            Ok((b'H', id)) => self.host(peer, id),
+        // A single absolute budget for the header, challenge and proof, not
+        // a fresh timeout for each stage or byte. Admission quota is already
+        // held. In particular no unauthenticated host reaches register().
+        let deadline = Instant::now() + self.limits.handshake;
+        match read_header(s, deadline) {
+            Ok((b'H', id)) => {
+                if authenticate_host(s, &self.host_key, &id, deadline).is_ok() {
+                    self.host(peer, id);
+                } else {
+                    let _ = reply(s, UNAUTHORIZED);
+                }
+            }
             Ok((b'J', id)) => self.join(peer, id),
             _ => {
-                let _ = s.write_all(&[INVALID]);
+                let _ = reply(s, INVALID);
             }
         }
     }
@@ -293,14 +318,14 @@ impl Relay {
         let (_registration, receiver, expires) = match self.register(id) {
             Ok(r) => r,
             Err(code) => {
-                let _ = peer.stream.write_all(&[code]);
+                let _ = reply(&mut peer.stream, code);
                 return;
             }
         };
         // The room is visible before acknowledging registration, so immediate
         // guest arrival cannot race the status byte. Only this worker writes
         // the host socket, keeping REGISTERED before PAIRED.
-        if peer.stream.write_all(&[REGISTERED]).is_err() {
+        if reply(&mut peer.stream, REGISTERED).is_err() {
             return;
         }
         match wait_guest(&mut peer.stream, receiver, expires) {
@@ -308,7 +333,7 @@ impl Relay {
                 let _ = relay_pair(peer, guest, self.limits);
             }
             Err(Some(code)) => {
-                let _ = peer.stream.write_all(&[code]);
+                let _ = reply(&mut peer.stream, code);
             }
             Err(None) => {}
         }
@@ -320,7 +345,7 @@ impl Relay {
         // outside the registry lock. No network I/O while holding the lock.
         let rejected = self.claim(id, peer);
         if let Err((code, mut peer)) = rejected {
-            let _ = peer.stream.write_all(&[code]);
+            let _ = reply(&mut peer.stream, code);
         }
     }
 
@@ -368,30 +393,93 @@ impl Relay {
     }
 }
 
-fn read_header(stream: &mut TcpStream, timeout: Duration) -> io::Result<(u8, RoomId)> {
-    let deadline = Instant::now() + timeout;
-    let mut header = [0; 21];
-    let mut offset = 0;
-    while offset < header.len() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        // Total wall-clock bound, not a renewable per-byte timeout.
-        stream.set_read_timeout(Some(left))?;
-        match stream.read(&mut header[offset..]) {
+// Error/status reply is best-effort and bounded independently of the
+// handshake deadline. This allows a timeout to report 0x07 without renewing
+// the time in which a host may respond with its proof.
+fn reply(stream: &mut TcpStream, code: u8) -> io::Result<()> {
+    stream.set_write_timeout(Some(Duration::from_millis(100)))?;
+    stream.write_all(&[code])
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(io::ErrorKind::TimedOut.into())
+    } else {
+        Ok(left)
+    }
+}
+
+fn read_exact_until(
+    stream: &mut TcpStream,
+    mut bytes: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        match stream.read(bytes) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => offset += n,
+            Ok(n) => bytes = &mut bytes[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
-    if &header[..4] != b"TKR1" || !matches!(header[4], b'H' | b'J') {
+    remaining(deadline).map(|_| ())
+}
+
+fn write_all_until(stream: &mut TcpStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    while !bytes.is_empty() {
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        match stream.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    remaining(deadline).map(|_| ())
+}
+
+fn read_header(stream: &mut TcpStream, deadline: Instant) -> io::Result<(u8, RoomId)> {
+    let mut header = [0; 21];
+    read_exact_until(stream, &mut header, deadline)?;
+    if &header[..4] != HEADER_MAGIC || !matches!(header[4], b'H' | b'J') {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut id = [0; 16];
     id.copy_from_slice(&header[5..]);
     Ok((header[4], id))
+}
+
+fn host_mac(key: &HostKey, id: &RoomId, challenge: &[u8; 32]) -> HostMac {
+    // RustCrypto HMAC accepts arbitrary key lengths; HostKey is fixed to 32.
+    let mut mac = HostMac::new_from_slice(key).expect("32-byte HMAC key");
+    mac.update(HOST_CONTEXT);
+    mac.update(id);
+    mac.update(challenge);
+    mac
+}
+
+fn authenticate_host(
+    stream: &mut TcpStream,
+    key: &HostKey,
+    id: &RoomId,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut challenge = [0; 32];
+    // OS CSPRNG via getrandom. Failure is fail-closed, not a fallback nonce.
+    getrandom::fill(&mut challenge).map_err(|_| io::Error::other("challenge unavailable"))?;
+    let mut message = [0; 33];
+    message[0] = CHALLENGE;
+    message[1..].copy_from_slice(&challenge);
+    write_all_until(stream, &message, deadline)?;
+    let mut proof = [0; 32];
+    read_exact_until(stream, &mut proof, deadline)?;
+    // RustCrypto's verify_slice compares MACs in constant time. Never log
+    // either the supplied proof or key, and never compare raw MACs with ==.
+    host_mac(key, id, &challenge)
+        .verify_slice(&proof)
+        .map_err(|_| io::ErrorKind::PermissionDenied.into())
 }
 
 fn wait_guest(
@@ -555,7 +643,9 @@ fn pump<S: std::borrow::BorrowMut<TcpStream>, D: std::borrow::BorrowMut<TcpStrea
                 let until = Instant::now() + pacer.reserve(Instant::now(), n);
                 while !stop.load(Ordering::Relaxed) && Instant::now() < until {
                     thread::sleep(
-                        until.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)),
+                        until
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(100)),
                     );
                 }
                 if !forward(dst, &buffer[..n], limits.idle, stop) {
@@ -572,21 +662,139 @@ fn pump<S: std::borrow::BorrowMut<TcpStream>, D: std::borrow::BorrowMut<TcpStrea
     let _ = dst.shutdown(Shutdown::Both);
 }
 
-fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
-    let bind = args.next().unwrap_or_else(|| DEFAULT_BIND.into());
-    if bind == "-h" || bind == "--help" {
-        println!("Usage: takt-relay [bind-address:port]\nDefault: {DEFAULT_BIND}\nUse an explicit non-loopback address for deployment.");
-        return ExitCode::SUCCESS;
+enum KeySource {
+    File(PathBuf),
+    Environment,
+    InsecureLocalTest,
+}
+
+enum Invocation {
+    Help,
+    Run {
+        addr: SocketAddr,
+        key_source: KeySource,
+    },
+}
+
+fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, &'static str> {
+    let mut bind = None;
+    let mut file = None;
+    let mut insecure_test = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => return Ok(Invocation::Help),
+            Some("--host-key-file") if file.is_none() => {
+                file = Some(PathBuf::from(
+                    args.next().ok_or("missing host key file path")?,
+                ));
+            }
+            Some("--insecure-local-test") if !insecure_test => insecure_test = true,
+            Some(s) if !s.starts_with('-') && bind.is_none() => {
+                bind = Some(
+                    s.parse::<SocketAddr>()
+                        .map_err(|_| "invalid bind address")?,
+                );
+            }
+            _ => return Err("invalid or repeated argument"),
+        }
     }
-    let Ok(addr) = bind.parse::<SocketAddr>() else {
-        eprintln!("Usage: takt-relay [bind-address:port] (IP literal, bracket IPv6)");
-        return ExitCode::FAILURE;
+    let addr = bind.unwrap_or_else(|| DEFAULT_BIND.parse().expect("default address"));
+    let key_source = if insecure_test {
+        if file.is_some() || !addr.ip().is_loopback() {
+            return Err("--insecure-local-test requires a loopback bind and no host key file");
+        }
+        KeySource::InsecureLocalTest
+    } else if let Some(path) = file {
+        KeySource::File(path)
+    } else {
+        KeySource::Environment
     };
-    if args.next().is_some() {
-        eprintln!("Usage: takt-relay [bind-address:port]");
-        return ExitCode::FAILURE;
+    Ok(Invocation::Run { addr, key_source })
+}
+
+fn parse_host_key(bytes: &[u8]) -> Result<HostKey, &'static str> {
+    const BAD_KEY: &str = "host key must contain exactly 64 hexadecimal characters (not all zero)";
+    if bytes.len() > 1024 {
+        return Err(BAD_KEY);
     }
+    let mut key = [0; 32];
+    let mut digits = bytes.iter().copied().filter(|b| !b.is_ascii_whitespace());
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    for byte in &mut key {
+        let hi = digits.next().and_then(nibble).ok_or(BAD_KEY)?;
+        let lo = digits.next().and_then(nibble).ok_or(BAD_KEY)?;
+        *byte = hi << 4 | lo;
+    }
+    if digits.next().is_some() || key.iter().all(|&b| b == 0) {
+        return Err(BAD_KEY);
+    }
+    Ok(key)
+}
+
+fn read_key_file(path: PathBuf) -> Result<HostKey, &'static str> {
+    // Do not print the filename, data or underlying OS error, since a mistaken
+    // invocation might contain the actual key in its filename argument.
+    const BAD_FILE: &str = "cannot read host key file (expected a small regular file)";
+    if !std::fs::metadata(&path).map_err(|_| BAD_FILE)?.is_file() {
+        return Err(BAD_FILE);
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(|_| BAD_FILE)?
+        .take(1025)
+        .read_to_end(&mut bytes)
+        .map_err(|_| BAD_FILE)?;
+    parse_host_key(&bytes)
+}
+
+fn load_key(source: KeySource) -> Result<HostKey, &'static str> {
+    match source {
+        KeySource::File(path) => read_key_file(path),
+        KeySource::Environment => {
+            let value = env::var(HOST_KEY_ENV).map_err(|_| {
+                "host key missing or invalid; supply --host-key-file or TAKT_RELAY_HOST_KEY"
+            })?;
+            parse_host_key(value.as_bytes())
+        }
+        KeySource::InsecureLocalTest => {
+            // The all-zero key is a publicly documented test fixture and may
+            // never be used for external listening. TKR2 still authenticates
+            // the response in this mode, exercising the real wire protocol.
+            if env::var_os(HOST_KEY_ENV).is_some() {
+                return Err("remove TAKT_RELAY_HOST_KEY before using --insecure-local-test");
+            }
+            Ok([0; 32])
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let (addr, key_source) = match parse_args(env::args_os().skip(1)) {
+        Ok(Invocation::Help) => {
+            println!("Usage: takt-relay [bind-address:port] [--host-key-file <path> | --insecure-local-test]\nDefault: {DEFAULT_BIND}\nHost key: 64 hexadecimal characters in file or TAKT_RELAY_HOST_KEY environment variable.\nExplicit loopback-only test mode uses an all-zero test key; never expose it.");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Invocation::Run { addr, key_source }) => (addr, key_source),
+        Err(message) => {
+            eprintln!("Relay configuration error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let host_key = match load_key(key_source) {
+        Ok(key) => key,
+        Err(message) => {
+            eprintln!("Relay configuration error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Validate admission key BEFORE binding, including for localhost.
     let listener = match TcpListener::bind(addr) {
         Ok(listener) => listener,
         Err(e) => {
@@ -596,7 +804,7 @@ fn main() -> ExitCode {
     };
     let actual = listener.local_addr().unwrap_or(addr);
     println!("Takt relay listening on {actual}");
-    if let Err(e) = Relay::new(Limits::default()).serve(listener) {
+    if let Err(e) = Relay::new(Limits::default(), host_key).serve(listener) {
         eprintln!("Relay listener stopped ({:?})", e.kind());
         return ExitCode::FAILURE;
     }
@@ -607,6 +815,8 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    const TEST_KEY: HostKey = [0x5a; 32]; // public fixture, never deployment key
 
     struct TestServer {
         address: SocketAddr,
@@ -622,7 +832,7 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_thread = stop.clone();
-            let relay = Relay::new(limits);
+            let relay = Relay::new(limits, TEST_KEY);
             let accept_relay = relay.clone();
             let thread = thread::spawn(move || {
                 while !stop_thread.load(Ordering::Relaxed) {
@@ -654,12 +864,22 @@ mod tests {
             stream
         }
 
-        fn connect(&self, role: u8, id: RoomId) -> TcpStream {
+        fn send_header(&self, role: u8, id: RoomId) -> TcpStream {
             let mut stream = self.socket();
-            let mut header = b"TKR1".to_vec();
+            let mut header = HEADER_MAGIC.to_vec();
             header.push(role);
             header.extend_from_slice(&id);
             stream.write_all(&header).unwrap();
+            stream
+        }
+
+        fn connect(&self, role: u8, id: RoomId) -> TcpStream {
+            let mut stream = self.send_header(role, id);
+            if role == b'H' {
+                let challenge = read_challenge(&mut stream);
+                let proof = host_mac(&TEST_KEY, &id, &challenge).finalize().into_bytes();
+                stream.write_all(&proof).unwrap();
+            }
             stream
         }
     }
@@ -675,6 +895,13 @@ mod tests {
         let mut data = [0; 1];
         stream.read_exact(&mut data).unwrap();
         data[0]
+    }
+
+    fn read_challenge(stream: &mut TcpStream) -> [u8; 32] {
+        assert_eq!(byte(stream), CHALLENGE);
+        let mut challenge = [0; 32];
+        stream.read_exact(&mut challenge).unwrap();
+        challenge
     }
 
     fn eventually(mut condition: impl FnMut() -> bool) {
@@ -794,11 +1021,14 @@ mod tests {
 
     #[test]
     fn global_admission_and_ipv6_quota_normalization() {
-        let relay = Relay::new(Limits {
-            sockets: 2,
-            per_ip: 1,
-            ..Limits::default()
-        });
+        let relay = Relay::new(
+            Limits {
+                sockets: 2,
+                per_ip: 1,
+                ..Limits::default()
+            },
+            TEST_KEY,
+        );
         let quota = &relay.quota;
         let a = quota.acquire("::ffff:127.0.0.1".parse().unwrap()).unwrap();
         assert!(quota.acquire("127.0.0.1".parse().unwrap()).is_none());
@@ -873,5 +1103,137 @@ mod tests {
         guest.read_exact(&mut got).unwrap();
         assert_eq!(got, payload);
         assert!(started.elapsed() >= Duration::from_millis(450));
+    }
+
+    #[test]
+    fn exact_host_mac_interoperability_vector() {
+        let key: HostKey = std::array::from_fn(|i| i as u8);
+        let id: RoomId = std::array::from_fn(|i| i as u8);
+        let challenge: [u8; 32] = std::array::from_fn(|i| 0xa0 + i as u8);
+        let expected: [u8; 32] = [
+            0x81, 0xb7, 0xbe, 0x2d, 0xc8, 0xcd, 0x75, 0x93, 0x77, 0x49, 0x79, 0x93, 0x53, 0xc8,
+            0x44, 0x8f, 0xed, 0x62, 0x28, 0x62, 0xaf, 0x4c, 0x7d, 0xca, 0xbc, 0x81, 0xad, 0x3d,
+            0x5f, 0x2b, 0x38, 0x5e,
+        ];
+        assert!(host_mac(&key, &id, &challenge)
+            .verify_slice(&expected)
+            .is_ok());
+        let mut invalid = expected;
+        invalid[31] ^= 1;
+        assert!(host_mac(&key, &id, &challenge)
+            .verify_slice(&invalid)
+            .is_err());
+    }
+
+    #[test]
+    fn wrong_key_cannot_register_room_and_guest_needs_no_key() {
+        let server = TestServer::start(Limits::default());
+        let id = [11; 16];
+        let mut host = server.send_header(b'H', id);
+        let challenge = read_challenge(&mut host);
+        let proof = host_mac(&[0x77; 32], &id, &challenge)
+            .finalize()
+            .into_bytes();
+        host.write_all(&proof).unwrap();
+        assert_eq!(byte(&mut host), UNAUTHORIZED);
+        assert!(server.relay.rooms.lock().unwrap().rooms.is_empty());
+        assert_eq!(byte(&mut server.connect(b'J', id)), MISSING);
+        let mut authorized = server.connect(b'H', id);
+        assert_eq!(byte(&mut authorized), REGISTERED);
+        let mut guest = server.connect(b'J', id);
+        assert_eq!(byte(&mut authorized), PAIRED);
+        assert_eq!(byte(&mut guest), PAIRED);
+    }
+
+    #[test]
+    fn missing_proof_times_out_and_releases_admission() {
+        let server = TestServer::start(Limits {
+            handshake: Duration::from_millis(200),
+            per_ip: 1,
+            ..Limits::default()
+        });
+        let id = [12; 16];
+        let mut host = server.send_header(b'H', id);
+        let _ = read_challenge(&mut host);
+        assert_eq!(byte(&mut host), UNAUTHORIZED);
+        eventually(|| server.relay.quota.counts.lock().unwrap().total == 0);
+        assert_eq!(byte(&mut server.connect(b'J', id)), MISSING);
+        assert_eq!(byte(&mut server.connect(b'H', id)), REGISTERED);
+    }
+
+    #[test]
+    fn captured_proof_cannot_be_replayed_on_new_challenge() {
+        let server = TestServer::start(Limits::default());
+        let id = [13; 16];
+        let mut host = server.send_header(b'H', id);
+        let first = read_challenge(&mut host);
+        let proof = host_mac(&TEST_KEY, &id, &first).finalize().into_bytes();
+        host.write_all(&proof).unwrap();
+        assert_eq!(byte(&mut host), REGISTERED);
+        host.shutdown(Shutdown::Both).unwrap();
+        eventually(|| server.relay.rooms.lock().unwrap().rooms.is_empty());
+        let mut attacker = server.send_header(b'H', id);
+        let second = read_challenge(&mut attacker);
+        assert_ne!(first, second);
+        attacker.write_all(&proof).unwrap();
+        assert_eq!(byte(&mut attacker), UNAUTHORIZED);
+        assert!(server.relay.rooms.lock().unwrap().rooms.is_empty());
+    }
+
+    #[test]
+    fn old_protocol_and_invalid_role_are_rejected() {
+        let server = TestServer::start(Limits::default());
+        let mut old = server.socket();
+        let mut header = [0; 21];
+        header[..5].copy_from_slice(b"TKR1H");
+        old.write_all(&header).unwrap();
+        assert_eq!(byte(&mut old), INVALID);
+        assert_eq!(byte(&mut server.connect(b'?', [0; 16])), INVALID);
+    }
+
+    #[test]
+    fn key_syntax_and_safe_invocation() {
+        let encoded = b"00112233445566778899AaBbCcDdEeFf00112233445566778899AABBCCDDEEFF\n";
+        let expected = [
+            0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff,
+        ];
+        let key = parse_host_key(encoded).unwrap();
+        assert_eq!(&key[..16], &expected);
+        assert_eq!(&key[16..], &expected);
+        assert!(parse_host_key(&[b'0'; 64]).is_err());
+        assert!(parse_host_key(&[b'g'; 64]).is_err());
+        assert!(parse_host_key(&[b'a'; 63]).is_err());
+        assert!(parse_host_key(&[b'a'; 65]).is_err());
+        assert!(parse_host_key(&[b'a'; 1025]).is_err());
+        let parse = |args: &[&str]| parse_args(args.iter().map(OsString::from));
+        assert!(matches!(
+            parse(&[]).unwrap(),
+            Invocation::Run {
+                key_source: KeySource::Environment,
+                ..
+            }
+        ));
+        assert!(parse(&["0.0.0.0:7443", "--insecure-local-test"]).is_err());
+        assert!(parse(&["[::]:7443", "--insecure-local-test"]).is_err());
+        assert!(parse(&["--host-key-file", "test-key", "--insecure-local-test"]).is_err());
+        assert!(parse(&["--host-key-file"]).is_err());
+        let Invocation::Run { addr, key_source } = parse(&[
+            "0.0.0.0:7443",
+            "--host-key-file",
+            "/etc/takt-relay/host.key",
+        ])
+        .unwrap() else {
+            panic!("expected service config");
+        };
+        assert_eq!(addr, "0.0.0.0:7443".parse().unwrap());
+        assert!(matches!(key_source, KeySource::File(_)));
+        assert!(matches!(
+            parse(&["127.0.0.1:0", "--insecure-local-test"]).unwrap(),
+            Invocation::Run {
+                key_source: KeySource::InsecureLocalTest,
+                ..
+            }
+        ));
     }
 }

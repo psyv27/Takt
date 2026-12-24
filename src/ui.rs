@@ -42,6 +42,9 @@ const GAMES: i32 = 22;
 const VOICE: i32 = 23;
 const GAMING: i32 = 24;
 const RELAY_ADDR: i32 = 25;
+const HOST_KEY: i32 = 26;
+// Allow pasted leading/trailing whitespace; validate exactly 64 hex characters.
+const HOST_KEY_LIMIT: usize = 128;
 const RELAY_LIMIT: usize = 300;
 const INVITE_LIMIT: usize = 1024;
 const CHANNEL_NAMES: [&str; 2] = ["общий", "игры"];
@@ -298,7 +301,7 @@ impl Connection {
     }
 }
 fn connection_from_invitation(code: &str) -> Connection {
-    if code.trim().starts_with("takt2r/") {Connection::Internet} else {Connection::Local}
+    if code.trim().starts_with("takt2r2/") || code.trim().starts_with("takt2r/") {Connection::Internet} else {Connection::Local}
 }
 fn choose_relay_default(runtime: Option<&str>, compiled: Option<&str>) -> String {
     runtime.into_iter().chain(compiled).map(str::trim)
@@ -308,6 +311,16 @@ fn choose_relay_default(runtime: Option<&str>, compiled: Option<&str>) -> String
 fn default_relay() -> String {
     let runtime = std::env::var("TAKT_RELAY_ADDR").ok();
     choose_relay_default(runtime.as_deref(), option_env!("TAKT_RELAY_ADDR"))
+}
+fn valid_host_key(key: &str) -> bool {
+    let key = key.trim();
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn default_host_key() -> String {
+    // Host authorization is runtime-only. Never bake a host secret into the
+    // distributed binary, store it on disk, or add it to an invitation.
+    let key = std::env::var("TAKT_RELAY_HOST_KEY").unwrap_or_default();
+    if valid_host_key(&key) { key.trim().to_owned() } else { String::new() }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum Gaming {
@@ -409,12 +422,13 @@ impl Layout {
         let voice_y = top + section + 107;
         let (a, b, w, h) = match id {
             GAMING => (self.width - 219, 11, 204, 32),
-            NET => (x, top + 32, sw, 30),
-            RELAY_ADDR => (x + 6, top + 89, sw - 12, 23),
-            CREATE => (x, top + 124, sw, 34),
-            CODE => (x + 6, top + 203, sw - 12, 23),
-            JOIN => (x, top + 237, sw, 34),
-            LEAVE => (x, if connected { footer - 44 } else { top + 237 }, sw, 33),
+            NET => (x, top + 29, sw, 26),
+            RELAY_ADDR => (x + 6, top + 81, sw - 12, 23),
+            HOST_KEY => (x + 6, top + 131, sw - 12, 23),
+            CREATE => (x, top + 162, sw, 31),
+            CODE => (x + 6, top + 229, sw - 12, 23),
+            JOIN => (x, top + 261, sw, 34),
+            LEAVE => (x, if connected { footer - 44 } else { top + 261 }, sw, 33),
             GENERAL => (x, top + section + 21, sw, 32),
             GAMES => (x, top + section + 57, sw, 32),
             VOICE => (x, voice_y + 24, sw, 33),
@@ -484,7 +498,7 @@ impl App {
         let (class, style) = match id {
             LOG => ("EDIT", 0x04 | 0x40 | 0x800 | 0x200000),
             INPUT | RELAY_ADDR => ("EDIT", 0x80),
-            CODE => ("EDIT", 0x80 | 0x20),
+            CODE | HOST_KEY => ("EDIT", 0x80 | 0x20),
             _ => ("BUTTON", 0x0b),
         };
         let c = CreateWindowExW(
@@ -504,11 +518,14 @@ impl App {
         assert_ne!(c, 0);
         SendMessageW(c, 0x30, self.fonts[fi], 0);
         if let Some(limit) = match id {
-            CODE => Some(INVITE_LIMIT), RELAY_ADDR => Some(RELAY_LIMIT), INPUT => Some(500), _ => None,
+            CODE => Some(INVITE_LIMIT), RELAY_ADDR => Some(RELAY_LIMIT),
+            HOST_KEY => Some(HOST_KEY_LIMIT), INPUT => Some(500), _ => None,
         } { SendMessageW(c, 0xc5, limit, 0); }
         if id == RELAY_ADDR {
             // EM_SETCUEBANNER on the native single-line edit (Win10/11).
             SendMessageW(c, 0x1501, 0, wide("домен:порт").as_ptr() as isize);
+        } else if id == HOST_KEY {
+            SendMessageW(c, 0x1501, 0, wide("64 hex-символа").as_ptr() as isize);
         }
     }
     unsafe fn new(w: H) -> Self {
@@ -546,6 +563,7 @@ impl App {
         for (id, s, fi) in [
             (NET, "", 1),
             (RELAY_ADDR, "", 0),
+            (HOST_KEY, "", 0),
             (CREATE, "Создать комнату", 1),
             (CODE, "", 2),
             (JOIN, "Войти", 1),
@@ -564,6 +582,7 @@ impl App {
             a.control(id, s, a.layout.slot(id, false), fi);
         }
         a.title(RELAY_ADDR, &default_relay());
+        a.title(HOST_KEY, &default_host_key());
         a
     }
     fn selected(&self) -> &Channel {
@@ -680,7 +699,7 @@ impl App {
         self.invalidate();
     }
     unsafe fn position(&self) {
-        for id in NET..=RELAY_ADDR {
+        for id in NET..=HOST_KEY {
             let r = self.layout.slot(id, self.mode == Mode::Connected);
             MoveWindow(
                 self.child(id),
@@ -710,8 +729,10 @@ impl App {
         for id in [JOIN, CODE] {
             self.show(id, idle);
         }
-        self.show(RELAY_ADDR, idle && self.hosting == Connection::Internet);
-        self.enable(RELAY_ADDR, idle && self.hosting == Connection::Internet);
+        for id in [RELAY_ADDR, HOST_KEY] {
+            self.show(id, idle && self.hosting == Connection::Internet);
+            self.enable(id, idle && self.hosting == Connection::Internet);
+        }
         for id in [MIC, GATE, INPUT, SEND, GENERAL, GAMES, VOICE] {
             self.show(id, linked);
         }
@@ -958,7 +979,7 @@ impl App {
         }
         let mut pos = Point {
             x: px(self.layout.rail() + 12),
-            y: px(self.layout.top + 62),
+            y: px(self.layout.top + 55),
         };
         ClientToScreen(self.w, &mut pos);
         let item = TrackPopupMenu(menu, 0x102, pos.x, pos.y, 0, self.w, null());
@@ -988,7 +1009,18 @@ impl App {
                             SetFocus(self.child(RELAY_ADDR));
                             return;
                         }
-                        Room::host_relay(address.trim())
+                        let key = get(self.child(HOST_KEY));
+                        if key.trim().is_empty() {
+                            self.line("Такт", "Для создания комнаты нужен ключ организатора сервера (64 шестнадцатеричных символа). Гостям нужен только код приглашения.");
+                            SetFocus(self.child(HOST_KEY));
+                            return;
+                        }
+                        if !valid_host_key(&key) {
+                            self.line("Такт", "Неверный формат ключа организатора: требуется ровно 64 символа 0–9 или A–F. Проверьте ключ.");
+                            SetFocus(self.child(HOST_KEY));
+                            return;
+                        }
+                        Room::host_relay(address.trim(), key.trim())
                     }
                     Connection::Local => Room::host(self.ips[self.ip]),
                 };
@@ -1158,13 +1190,15 @@ impl App {
                     sx, l.top+8, sw, 22, SUB, 0);
                 if self.mode == Mode::Idle {
                     if self.hosting == Connection::Internet {
-                        text(small, "Адрес сервера Takt", sx, l.top+65, sw, 20, SUB, 0);
-                        round(d,rect(rail+12,l.top+84,l.left-rail-24,33),6,FIELD);
+                        text(small, "Адрес сервера Takt", sx, l.top+57, sw, 20, SUB, 0);
+                        round(d,rect(rail+12,l.top+76,l.left-rail-24,32),6,FIELD);
+                        text(small, "Ключ организатора", sx, l.top+108, sw, 20, SUB, 0);
+                        round(d,rect(rail+12,l.top+126,l.left-rail-24,32),6,FIELD);
                     } else {
                         text(small, "Одна сеть или VPN", sx, l.top+65, sw, 24, SUB, 0);
                     }
-                    text(small, "ВХОД ПО КОДУ ДРУГА", sx, l.top+174, sw, 20, SUB, 0);
-                    round(d,rect(rail+12,l.top+198,l.left-rail-24,34),6,FIELD);
+                    text(small, "ВХОД ПО КОДУ ДРУГА", sx, l.top+203, sw, 20, SUB, 0);
+                    round(d,rect(rail+12,l.top+224,l.left-rail-24,32),6,FIELD);
                 } else {
                     text(small, if self.mode == Mode::Waiting && self.invite_ready() {"Поделитесь кодом лично"}
                         else if self.mode == Mode::Waiting {"Подключаем сервер…"} else {"Проверяем приглашение"},
@@ -1552,7 +1586,7 @@ pub fn run() {
                         SEND
                     } else if focus == GetDlgItem(w, CODE) {
                         JOIN
-                    } else if focus == GetDlgItem(w, RELAY_ADDR) {
+                    } else if focus == GetDlgItem(w, RELAY_ADDR) || focus == GetDlgItem(w, HOST_KEY) {
                         CREATE
                     } else {
                         0

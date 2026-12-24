@@ -342,14 +342,15 @@ impl Room {
     }
     /// Internet mode. Both clients connect out to a relay; neither opens
     /// an inbound port on the user's computer or needs a VPN.
-    pub fn host_relay(address: &str) -> Result<(Self, String)> {
+    pub fn host_relay(address: &str, host_key: &str) -> Result<(Self, String)> {
         let address = relay::RelayAddress::parse(address)?;
+        let host_key = relay::PilotKey::parse(host_key)?;
         let id: relay::RoomId = crypto::random()?;
         let key: Secret = crypto::random()?;
         let code = relay::invitation(&address, &id, &key);
         let room = Self::start(
             move |shared, notes| {
-                let socket = relay::host(&address, &id, shared, || {
+                let socket = relay::host(&address, &id, host_key, shared, || {
                     notes
                         .send(Event::RelayReady)
                         .map_err(|_| io::ErrorKind::Interrupted.into())
@@ -362,6 +363,9 @@ impl Room {
         Ok((room, code))
     }
     pub fn join(code: &str) -> Result<Self> {
+        if code.trim().starts_with(relay::LEGACY_PREFIX) {
+            return Err(relay::unsupported_invitation());
+        }
         if code.trim().starts_with(relay::PREFIX) {
             let (address, id, key) = relay::parse(code)?;
             return Ok(Self::start(
