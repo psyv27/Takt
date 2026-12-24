@@ -5,6 +5,11 @@ compile_error!("Build Takt for Windows x64.");
 mod audio;
 mod crypto;
 mod network;
+
+// Verified as a standalone prototype; not enabled in the v0.2 runtime.
+#[cfg(test)]
+#[allow(dead_code)]
+mod screen;
 mod ui;
 mod win;
 

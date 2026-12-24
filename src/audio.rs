@@ -305,6 +305,9 @@ pub fn capture(
     gate_on: impl Fn() -> bool,
     mut send: impl FnMut([u8; BLOCK]),
 ) -> io::Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
     let mut d = Device::new(true)?;
     let mut gate = Gate::default();
     while enabled() {
@@ -322,6 +325,9 @@ pub fn capture(
                 if (!gate_on() || gate.active(samples)) && enabled() {
                     send(d.codec.encode(samples)?);
                 }
+            }
+            if !enabled() {
+                break;
             }
             (*p).recorded = 0;
             check(waveInAddBuffer(d.h, p, HSIZE))?;
@@ -357,6 +363,16 @@ pub fn silent_block() -> [u8; BLOCK] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelled_capture_does_not_open_a_device() {
+        capture(
+            || false,
+            || panic!("no gating before joining"),
+            |_| panic!("no sound"),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn gsm_system_codec() {
         let mut enc = Codec::open(true).unwrap();
