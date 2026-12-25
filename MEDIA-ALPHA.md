@@ -14,7 +14,7 @@ This development milestone adds low-rate camera video and screen image streaming
 
 A watcher may request pointer guidance for an active screen share that supports it. The owner sees the named requesting account and chooses to allow or deny the request. An accepted grant is single-controller/single-stream, visible, expires within two minutes and can be revoked by either participant. Pointer coordinates are normalized, sequenced and bounded. Stopping the share, unwatching, disconnecting, access loss, denial, grant expiration or explicit revoke stops forwarding. The pointer is an overlay in the owner's Takt preview, not an injected system mouse or keyboard.
 
-**This alpha does not remotely operate the host OS or other applications.** No global mouse/keyboard injection, privileged/elevated hooks, clipboard/file access, unattended access, accessibility service, hidden capture, or arbitrary application clicks are included. A platform without a safe owner preview must advertise that it does not support granting assistance. The viewer can still request guidance on another supported peer's screen.
+**Pointer guidance itself never operates the host OS.** A separate compatible v3 [attended Windows desktop assistance](DESKTOP-ASSISTANCE.md) capability provides actual guarded mouse and keyboard input only after distinct named approval and local arm. It is restricted to a single-monitor full-screen share and the locally approved ordinary foreground app; a focus change revokes. There is no unattended, privileged, clipboard or file access. Android/Web hosts remain pointer-only; a compatible viewer can request desktop assistance from an eligible Windows host.
 
 ## Verification and deployment
 
