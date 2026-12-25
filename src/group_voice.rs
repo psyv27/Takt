@@ -151,10 +151,11 @@ impl Call {
     // A real Call handle and state, but no network, threads, or audio devices.
     // The probe establishes that UI navigation preserves/drops this exact call.
     pub fn fixture(key:ChannelKey,self_id:u64)->(Self,CallProbe){
+        Self::fixture_members(key,self_id,vec![Participant{user_id:self_id,stream_id:9,username:"alice".into(),mic:false}])
+    }
+    pub fn fixture_members(key:ChannelKey,self_id:u64,participants:Vec<Participant>)->(Self,CallProbe){
         let mut state=State::new(key,self_id);
-        state.receive(Control::Ready{key,self_id,self_stream:9,participants:vec![
-            Participant{user_id:self_id,stream_id:9,username:"alice".into(),mic:false}
-        ]}).unwrap();
+        state.receive(Control::Ready{key,self_id,self_stream:9,participants}).unwrap();
         let shared=Arc::new(Shared{alive:AtomicBool::new(true),state:Mutex::new(state),changed:Condvar::new()});
         (Self{shared:shared.clone()},CallProbe(shared))
     }

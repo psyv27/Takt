@@ -1,0 +1,393 @@
+//! Native lightweight theme and responsive layout for the Account shell.
+//! The approved Takt mockup uses a narrow server rail, channel sidebar,
+//! central chat and participant rail; no renderer/webview or fake live data.
+use super::*;
+
+pub const TITLE:u32=0x191b26;
+pub const RAIL:u32=0x12141e;
+pub const SIDE:u32=0x1b1d2b;
+pub const MAIN:u32=0x222433;
+pub const HEADER:u32=0x282c37;
+pub const ROSTER:u32=0x1a1c2b;
+pub const SELECTED:u32=0x3f414e;
+pub const INPUT_BG:u32=0x2f323f;
+pub const LINE:u32=0x484956;
+pub const ACCENT:u32=0x7d76fa;
+pub const LAVENDER:u32=0x9187ff;
+pub const TEXT:u32=0xf2f2f7;
+pub const MUTED:u32=0xb8bbc7;
+pub const DIM:u32=0x858899;
+pub fn rgb(c:u32)->u32{(c&255)<<16|c&0xff00|c>>16}
+#[derive(Clone,Copy,Debug)]
+pub struct BoxR{pub x:i32,pub y:i32,pub w:i32,pub h:i32}
+impl BoxR{
+    pub fn new(x:i32,y:i32,w:i32,h:i32)->Self{Self{x,y,w:w.max(1),h:h.max(1)}}
+    pub fn raw(self)->Rect{Rect{left:px(self.x),top:px(self.y),right:px(self.x+self.w),bottom:px(self.y+self.h)}}
+}
+#[derive(Clone,Copy)]
+pub struct Layout{
+    pub w:i32,pub h:i32,pub rail:i32,pub side:i32,pub roster:i32,pub main_x:i32,pub main_w:i32,
+    pub text_count:usize,pub voice_count:usize,
+}
+impl Layout {
+    pub fn new(w:i32,h:i32)->Self{
+        let rail=64;let side=if w>=1000{230}else{207};
+        let roster=if w>=960{212}else{0};let main_x=rail+side;
+        Self{w,h,rail,side,roster,main_x,main_w:(w-main_x-roster).max(190),text_count:0,voice_count:0}
+    }
+    pub fn roster_x(self)->i32{self.w-self.roster}
+    pub fn client(self,id:i32,signed:bool,call:bool,roster_page:bool)->BoxR{
+        let Self{w,h,rail,side,roster,main_x,main_w,text_count,voice_count}=self;
+        let sx=rail+12;let sw=side-24;let mx=main_x;let mw=main_w;
+        let right=self.roster_x();let footer=h-48;
+        let form_w=(mw-48).clamp(236,500);let form_x=mx+(mw-form_w)/2;
+        let card_w=(w-48).clamp(340,430);let card_x=(w-card_w)/2;
+        let card_y=((h-485)/2).max(8);
+        let fx=card_x+32;let fw=card_w-64;
+        let panel_y=card_y+72;
+        let voice_bottom=footer-if call{106}else{18};
+        let banner_h=if h>=600{88}else{60};
+        let text_top=48+banner_h+36;
+        let nav_space=(voice_bottom-text_top-34-40).max(68);
+        let text_cap=(nav_space*5/9).max(34);
+        let text_h=(text_count.max(1).min(200) as i32*34).min(text_cap).max(34);
+        let voice_top=text_top+text_h+32;
+        let voice_h=(voice_count.max(1).min(200) as i32*34).min((voice_bottom-voice_top-40).max(34)).max(34);
+        let join_y=(voice_top+voice_h+8).min(voice_bottom-33);
+        let bw=(sw-8)/2;
+        let rect=|x,y,w,h|BoxR::new(x,y,w,h);
+        if !signed {
+            return match id {
+                LOGIN_TITLE=>rect(fx,panel_y,fw,34),
+                LOGIN_HINT=>rect(fx,panel_y+40,fw,54),
+                DEFAULT_SERVER|SERVER=>rect(fx,panel_y+97,fw-134,30),
+                SWITCH_SERVER=>rect(fx+fw-128,panel_y+95,128,34),
+                USER_LABEL=>rect(fx,panel_y+141,fw,22),
+                USER=>rect(fx,panel_y+164,fw,30),
+                PASSWORD_LABEL=>rect(fx,panel_y+205,fw,22),
+                PASSWORD=>rect(fx,panel_y+228,fw,30),
+                LOGIN=>rect(fx,panel_y+274,fw,40),
+                REGISTER=>rect(fx,panel_y+323,fw,34),
+                STATUS=>rect(fx,panel_y+363,fw,38),
+                LEGACY=>rect(fx,panel_y+407,fw,28),
+                _=>rect(0,0,1,1),
+            };
+        }
+        match id {
+            GROUPS=>rect(7,66,rail-14,h-134),
+            RAIL_PLUS=>rect(12,h-55,40,40),
+            GROUP_LABEL=>rect(sx,7,sw,34),
+            CHANNEL_LABEL=>rect(sx,48+banner_h+7,sw,25),
+            CHANNELS=>rect(sx-3,text_top,sw+6,text_h),
+            VOICE_CHANNEL_LABEL=>rect(sx,text_top+text_h+4,sw,25),
+            VOICE_CHANNELS=>rect(sx-3,voice_top,sw+6,voice_h),
+            OPEN_CHAT=>rect(sx,join_y,sw,32),
+            ACTOR=>rect(sx+32,footer+7,sw-75,32),
+            SETTINGS=>rect(rail+side-43,footer+7,31,32),
+            VOICE_BAR=>rect(sx,footer-104,sw,36),
+            VOICE_MIC=>rect(sx,footer-68,bw,30),
+            VOICE_DEAF=>rect(sx+bw+8,footer-68,bw,30),
+            VOICE_NAV=>rect(sx,footer-34,bw,29),
+            VOICE_LEAVE=>rect(sx+bw+8,footer-34,bw,29),
+            CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE=>rect(mx+18,7,mw-126,35),
+            CHAT_REFRESH=>rect(mx+mw-100,9,84,31),
+            CHAT_BACK=>rect(mx+mw-94,9,78,31),
+            STATUS=>rect(mx+18,54,mw-36,42),
+            CHAT_HISTORY=>rect(mx+10,100,mw-20,h-185),
+            CHAT_PROMPT=>rect(mx+25,h-77,mw-132,20),
+            CHAT_INPUT=>rect(mx+25,h-56,mw-132,29),
+            CHAT_SEND=>rect(mx+mw-91,h-73,68,47),
+            CHAT_NEW=>rect(mx+mw-132,54,114,28),
+            CHAT_NOTE=>rect(mx+18,h-21,mw-35,18),
+            VOICE_NOTE=>rect(mx+24,h-48,mw-48,40),
+            EMPTY_HINT=>rect(mx+26,(h/2-10).max(105),mw-52,56),
+            ROSTER_TITLE=>if roster>0{rect(right+14,12,roster-28,35)}else{rect(mx+18,101,mw-36,27)},
+            VOICE_MEMBERS=>if roster>0{rect(right+8,60,roster-16,h-if call{171}else{79})}
+                else if roster_page {rect(mx+18,132,mw-36,h-248)}else{rect(0,0,1,1)},
+            VOICE_PEER_MUTE=>if roster>0{rect(right+12,h-99,roster-24,31)}else{rect(mx+18,h-107,mw-36,31)},
+            VOICE_VOLUME_DOWN=>if roster>0{rect(right+12,h-59,(roster-30)/2,34)}else{rect(mx+18,h-69,(mw-43)/2,31)},
+            VOICE_VOLUME_UP=>if roster>0{rect(right+18+(roster-30)/2,h-59,(roster-30)/2,34)}
+                else{rect(mx+24+(mw-43)/2,h-69,(mw-43)/2,31)},
+            SETTINGS_NOTE=>rect(form_x,104,form_w,32),
+            ROLE=>rect(form_x,137,form_w,25),
+            REFRESH=>rect(form_x,166,form_w,32),
+            LOGOUT=>rect(form_x,204,(form_w-8)/2,32),
+            LOGOUT_ALL=>rect(form_x+(form_w+8)/2,204,(form_w-8)/2,32),
+            FORGET=>rect(form_x,242,form_w,32),
+            LEGACY=>rect(form_x,280,form_w,32),
+            VALUE_LABEL=>rect(form_x,326,form_w,32),
+            VALUE=>rect(form_x,358,form_w,31),
+            CREATE_GROUP=>rect(form_x,398,(form_w-8)/2,32),
+            JOIN_GROUP=>rect(form_x+(form_w+8)/2,398,(form_w-8)/2,32),
+            CREATE_TEXT=>rect(form_x,436,(form_w-8)/2,32),
+            CREATE_VOICE=>rect(form_x+(form_w+8)/2,436,(form_w-8)/2,32),
+            CATALOG_NOTE=>rect(form_x,474,form_w,43),
+            _=>rect(0,0,1,1)
+        }
+    }
+}
+pub unsafe fn fill(d:H,r:BoxR,c:u32){SetDCBrushColor(d,rgb(c));FillRect(d,&r.raw(),GetStockObject(18));}
+pub unsafe fn rounded(d:H,r:BoxR,c:u32,radius:i32){
+    let rect=r.raw();let b=SelectObject(d,GetStockObject(18));let pen=SelectObject(d,GetStockObject(8));
+    SetDCBrushColor(d,rgb(c));RoundRect(d,rect.left,rect.top,rect.right,rect.bottom,px(radius*2),px(radius*2));
+    SelectObject(d,b);SelectObject(d,pen);
+}
+pub unsafe fn raw_fill(d:H,r:Rect,c:u32){SetDCBrushColor(d,rgb(c));FillRect(d,&r,GetStockObject(18));}
+pub unsafe fn raw_round(d:H,r:Rect,c:u32,radius:i32){
+    let b=SelectObject(d,GetStockObject(18));let pen=SelectObject(d,GetStockObject(8));
+    SetDCBrushColor(d,rgb(c));RoundRect(d,r.left,r.top,r.right,r.bottom,px(radius*2),px(radius*2));
+    SelectObject(d,b);SelectObject(d,pen);
+}
+pub unsafe fn label(d:H,font:H,s:&str,mut r:Rect,c:u32,align:u32){
+    let old=SelectObject(d,font);SetBkMode(d,1);SetTextColor(d,rgb(c));
+    DrawTextW(d,wide(s).as_ptr(),-1,&mut r,0x800|0x20|4|align|0x8000);SelectObject(d,old);
+}
+pub unsafe fn wrap(d:H,font:H,s:&str,mut r:Rect,c:u32,align:u32){
+    let old=SelectObject(d,font);SetBkMode(d,1);SetTextColor(d,rgb(c));
+    DrawTextW(d,wide(s).as_ptr(),-1,&mut r,0x800|0x10|align);SelectObject(d,old);
+}
+pub unsafe fn font(size:i32,weight:i32)->H{
+    CreateFontW(-px(size),0,0,0,weight,0,0,0,1,0,0,5,0,wide("Segoe UI").as_ptr())
+}
+pub unsafe fn waveform(d:H,cx:i32,cy:i32,color:u32){
+    for (i,h) in [11,20,29,17,9].iter().enumerate(){rounded(d,BoxR::new(cx-13+i as i32*6,cy-*h/2,3,*h),color,2);}
+}
+pub unsafe fn mountains(d:H,r:BoxR) {
+    // Original static landscape palette echoing the approved art, tiny native
+    // geometry only; this is decorative, not a live avatar or shared screen.
+    let BoxR{x,y,w,h}=r;
+    for (i,c) in [0x454174,0x56518b,0x75689f,0x9c79b2,0xc596bd].iter().enumerate() {
+        let t=i as i32*h/5;let bottom=(i as i32+1)*h/5;fill(d,BoxR::new(x,y+t,w,bottom-t),*c);
+    }
+    rounded(d,BoxR::new(x+w*78/100,y+8,22,22),0xf5dbc7,12);
+    let old=SelectObject(d,GetStockObject(18));let pen=SelectObject(d,GetStockObject(8));
+    for (color,contour) in [
+        (0x7b6aaf,&[(0,55),(12,45),(21,64),(39,16),(47,28),(56,9),(73,44),(85,26),(100,54)][..]),
+        (0x4c4a82,&[(0,52),(10,59),(23,33),(34,46),(44,28),(55,57),(72,36),(84,50),(100,32)][..]),
+        (0x282c50,&[(0,66),(12,61),(23,75),(40,64),(54,80),(66,66),(81,75),(94,51),(100,61)][..]),
+    ] {
+        let mut points=[Point::default();12];let mut n=0;
+        for &(u,v) in contour{points[n]=Point{x:px(x+w*u/100),y:px(y+h*v/100)};n+=1;}
+        points[n]=Point{x:px(x+w),y:px(y+h)};points[n+1]=Point{x:px(x),y:px(y+h)};
+        SetDCBrushColor(d,rgb(color));Polygon(d,points.as_ptr(),(n+2) as i32);
+    }
+    // Simple dark pine silhouettes in the foreground.
+    for (at,height) in [(2,29),(10,20),(23,17),(74,19),(88,25),(96,32)] {
+        let cx=x+w*at/100;let bottom=y+h;
+        SetDCBrushColor(d,rgb(0x171b36));
+        let points=[Point{x:px(cx),y:px(bottom-height)},Point{x:px(cx-7),y:px(bottom)},Point{x:px(cx+7),y:px(bottom)}];
+        Polygon(d,points.as_ptr(),3);
+    }
+    SelectObject(d,old);SelectObject(d,pen);
+}
+pub fn initials(name:&str)->String{
+    let words=name.split_whitespace().filter(|s|s.chars().next().is_some_and(char::is_alphanumeric)).collect::<Vec<_>>();
+    let text=if words.len()>1{
+        words.iter().filter_map(|s|s.chars().next()).take(2).flat_map(char::to_uppercase).collect::<String>()
+    }else{words.first().map(|s|s.chars().take(2).flat_map(char::to_uppercase).collect()).unwrap_or_default()};
+    if text.is_empty(){"?".to_owned()}else{text.chars().take(2).collect()}
+}
+pub fn avatar_color(name:&str)->u32{
+    let choices=[0x514d92,0x4a6279,0x8a526c,0x39776f,0x6f568e,0x945c4d];
+    let hash=name.bytes().fold(0usize,|acc,b|acc.wrapping_mul(31).wrapping_add(b as usize));
+    choices[hash%choices.len()]
+}
+pub unsafe fn avatar(d:H,rect:Rect,font:H,name:&str){
+    raw_round(d,rect,avatar_color(name),100);label(d,font,&initials(name),rect,TEXT,1);
+}
+pub unsafe fn button(item:&Draw){
+    let id=item.id as i32;let disabled=item.state&4!=0;let pressed=item.state&1!=0;
+    let primary=matches!(id,LOGIN|OPEN_CHAT|CHAT_SEND);let danger=id==VOICE_LEAVE||id==LOGOUT_ALL;
+    let bg=if disabled{0x303240}else if pressed{0x514a91}else if primary{ACCENT}else if danger{0x943c51}else if id==SETTINGS||id==RAIL_PLUS{0x353746}else{0x353743};
+    let fg=if disabled{DIM}else{TEXT};
+    raw_round(item.dc,item.rect,bg,7);
+    let mut buf=[0u16;256];let n=GetWindowTextW(item.hwnd,buf.as_mut_ptr(),buf.len() as i32).max(0) as usize;
+    let text=String::from_utf16_lossy(&buf[..n]);
+    let f=SendMessageW(item.hwnd,0x31,0,0) as H;
+    label(item.dc,f,&text,item.rect,fg,1);
+    if item.state&16!=0&&item.state&0x200==0{
+        let mut r=item.rect;r.left+=px(3);r.top+=px(3);r.right-=px(3);r.bottom-=px(3);DrawFocusRect(item.dc,&r);
+    }
+}
+#[repr(C)]
+pub struct Measure{pub kind:u32,pub id:u32,pub item:u32,pub width:u32,pub height:u32,pub data:usize}
+pub struct ChatRow {
+    pub message_id:u64,pub username:String,pub timestamp:String,pub body:String,pub own:bool,pub continuation:bool,
+}
+pub fn split_message(body:&str,width:i32)->Vec<String>{
+    // Win32 owner-drawn rows are limited to 255 physical pixels. Preserve
+    // long multiline/Unicode messages by splitting into continuation rows.
+    let line=(width.saturating_sub(90)/14).max(12) as usize;
+    let max_chars=line*3;
+    let chars=body.chars().collect::<Vec<_>>();
+    let mut start=0;let mut out=Vec::new();
+    while start<chars.len(){
+        let mut end=(start+max_chars).min(chars.len());let mut breaks=0;
+        for i in start..end{if chars[i]=='\n'{breaks+=1;if breaks==3{end=i+1;break;}}}
+        if end<chars.len()&&chars[end-1]!='\n'&&!chars[end-1].is_whitespace(){
+            if let Some(i)=(start+max_chars.min(end-start)/2..end).rev().find(|i|chars[*i].is_whitespace()){end=i+1;}
+        }
+        out.push(chars[start..end].iter().collect());start=end;
+    }
+    if out.is_empty(){out.push(String::new());}out
+}
+unsafe fn list_text(item:&Draw)->String{
+    if item.item==u32::MAX{return String::new()}
+    let n=SendMessageW(item.hwnd,0x18a,item.item as usize,0);
+    if !(0..=1024).contains(&n){return String::new()}
+    let mut buf=vec![0u16;n as usize+1];let len=SendMessageW(item.hwnd,0x189,item.item as usize,buf.as_mut_ptr() as isize);
+    if len<0 || len as usize>n as usize{String::new()}else{String::from_utf16_lossy(&buf[..len as usize])}
+}
+#[link(name="user32")]
+extern "system"{
+    fn GetDC(w:H)->H;
+    fn ReleaseDC(w:H,d:H)->i32;
+}
+pub unsafe fn measure_row(w:H,row:&ChatRow)->u32{
+    let d=GetDC(w);if d==0{return px(70) as u32}
+    let f=SendMessageW(w,0x31,0,0) as H;
+    let old=SelectObject(d,f);
+    let mut r=Rect::default();GetClientRect(w,&mut r);
+    r.right=(r.right-px(74)).max(px(90));r.bottom=0;
+    let body_width=r.right;
+    DrawTextW(d,wide(&row.body).as_ptr(),-1,&mut r,0x800|0x10|0x400);
+    SelectObject(d,old);ReleaseDC(w,d);
+    let chars_per_line=(body_width/px(8)).max(1) as usize;
+    let lines=row.body.lines().map(|line|line.chars().count().max(1).div_ceil(chars_per_line)).sum::<usize>().max(1);
+    // Native list items have a platform height ceiling. Message text is
+    // bounded separately; fallback calculation covers normal wrapping even
+    // if an offscreen DC reports an incomplete measured rectangle.
+    let padding=if row.continuation{px(12)}else{px(49)};
+    (r.bottom.max(px((lines.min(50)*20) as i32))+padding).max(px(if row.continuation{32}else{70})).min(255) as u32
+}
+pub unsafe fn measure(w:H,item:&mut Measure){
+    item.height=match item.id as i32{
+        GROUPS=>px(59) as u32,
+        CHANNELS|VOICE_CHANNELS=>px(34) as u32,
+        VOICE_MEMBERS=>px(53) as u32,
+        CHAT_HISTORY if item.data!=0=>measure_row(GetDlgItem(w,CHAT_HISTORY),&*(item.data as *const ChatRow)),
+        _=>px(38) as u32
+    };
+}
+pub unsafe fn list(item:&Draw,bold:H,small:H){
+    let id=item.id as i32;
+    let background=if id==GROUPS{RAIL}else if id==CHAT_HISTORY{MAIN}else if id==VOICE_MEMBERS{ROSTER}else{SIDE};
+    raw_fill(item.dc,item.rect,background);
+    if item.item==u32::MAX{return}
+    let use_font=SendMessageW(item.hwnd,0x31,0,0) as H;
+    let selected=item.state&1!=0;
+    let r=item.rect;
+    if id==CHAT_HISTORY {
+        if selected{raw_round(item.dc,r,0x2b2d40,5);}
+        if item.data==0{return}
+        let row=&*(item.data as *const ChatRow);
+        if row.continuation{
+            wrap(item.dc,use_font,&row.body,Rect{left:r.left+px(65),top:r.top+px(4),right:r.right-px(8),bottom:r.bottom-px(4)},TEXT,0);
+            return;
+        }
+        let ar=Rect{left:r.left+px(10),top:r.top+px(10),right:r.left+px(52),bottom:r.top+px(52)};
+        avatar(item.dc,ar,bold,&row.username);
+        let header=Rect{left:r.left+px(65),top:r.top+px(7),right:r.right-px(7),bottom:r.top+px(28)};
+        let mut name_size=header;
+        let old=SelectObject(item.dc,bold);
+        DrawTextW(item.dc,wide(&row.username).as_ptr(),-1,&mut name_size,0x800|0x20|0x400);
+        SelectObject(item.dc,old);
+        let name_right=(name_size.right+px(8)).min(header.right-px(63));
+        label(item.dc,bold,&row.username,Rect{right:name_right,..header},if row.own{LAVENDER}else{0xc9bbff},0);
+        label(item.dc,small,&row.timestamp,Rect{left:name_right+px(3),..header},MUTED,0);
+        let body=Rect{left:r.left+px(65),top:r.top+px(30),right:r.right-px(8),bottom:r.bottom-px(10)};
+        wrap(item.dc,use_font,&row.body,body,TEXT,0);return;
+    }
+    let value=list_text(item);
+    if id==GROUPS {
+        let width=px(44).min(r.right-r.left-px(4));let left=(r.left+r.right-width)/2;let top=r.top+px(6);
+        if selected{raw_round(item.dc,Rect{left:r.left,top:r.top+px(9),right:r.left+px(3),bottom:r.bottom-px(9)},TEXT,2);}
+        let ar=Rect{left,top,right:left+width,bottom:top+width};
+        raw_round(item.dc,ar,if selected{ACCENT}else{avatar_color(&value)},if selected{12}else{100});
+        label(item.dc,bold,&initials(&value),ar,TEXT,1);
+    }else if id==VOICE_MEMBERS{
+        if selected{raw_round(item.dc,Rect{left:r.left+px(2),top:r.top+px(2),right:r.right-px(2),bottom:r.bottom-px(2)},SELECTED,7);}
+        let (name,detail)=value.split_once("    ·    ").unwrap_or((&value,""));
+        let ar=Rect{left:r.left+px(4),top:r.top+px(8),right:r.left+px(39),bottom:r.top+px(43)};
+        avatar(item.dc,ar,bold,name);
+        label(item.dc,bold,name,Rect{left:r.left+px(46),top:r.top+px(4),right:r.right-px(3),bottom:r.top+px(25)},TEXT,0);
+        label(item.dc,small,detail,Rect{left:r.left+px(46),top:r.top+px(26),right:r.right-px(3),bottom:r.bottom-px(4)},MUTED,0);
+    }else{
+        let row=Rect{left:r.left+px(2),top:r.top+px(2),right:r.right-px(2),bottom:r.bottom-px(2)};
+        if selected{raw_round(item.dc,row,SELECTED,6);}
+        let label_rect=Rect{left:r.left+px(10),top:r.top,right:r.right-px(6),bottom:r.bottom};
+        label(item.dc,if selected{bold}else{use_font},&value,label_rect,if selected{TEXT}else{MUTED},0);
+    }
+}
+pub unsafe fn background(p:&Panel,d:H){
+    let l=p.layout;let signed=p.user.is_some();let call=p.voice.is_some();let h=l.h;let w=l.w;let form=p.settings_open;
+    fill(d,BoxR::new(0,0,w,h),if signed&&p.voice_page&&!form{0x131521}else if signed{MAIN}else{RAIL});
+    if !signed{
+        let cw=(w-48).clamp(340,430);let x=(w-cw)/2;let y=((h-485)/2).max(8);
+        rounded(d,BoxR::new(x-1,y-1,cw+2,(h-y-8).min(520)),LINE,17);
+        rounded(d,BoxR::new(x,y,cw,(h-y-8).min(520)),SIDE,16);
+        rounded(d,BoxR::new(w/2-24,y+12,48,48),ACCENT,24);waveform(d,w/2,y+36,TEXT);
+        for id in [SERVER,USER,PASSWORD]{
+            if id==SERVER&&!p.custom_server{continue}let r=l.client(id,false,false,false);
+            rounded(d,BoxR::new(r.x-2,r.y-2,r.w+4,r.h+4),INPUT_BG,7);
+        }
+        return;
+    }
+    fill(d,BoxR::new(0,0,l.rail,h),RAIL);
+    fill(d,BoxR::new(l.rail,0,l.side,h),SIDE);
+    fill(d,BoxR::new(l.main_x,0,l.main_w,48),HEADER);
+    fill(d,BoxR::new(l.main_x,48,l.main_w,1),LINE);
+    if l.roster>0{fill(d,BoxR::new(l.roster_x(),0,l.roster,h),ROSTER);}
+    rounded(d,BoxR::new(10,9,44,44),ACCENT,22);waveform(d,32,31,TEXT);
+    fill(d,BoxR::new(17,59,30,1),LINE);
+    let banner_h=if h>=600{88}else{60};mountains(d,BoxR::new(l.rail,48,l.side,banner_h));
+    fill(d,BoxR::new(l.rail,h-48,l.side,48),TITLE);
+    fill(d,BoxR::new(l.rail,h-49,l.side,1),LINE);
+    if let Some(user)=&p.user{avatar(d,BoxR::new(l.rail+10,h-41,32,32).raw(),p.bold,&user.username);}
+    if call{fill(d,BoxR::new(l.rail+7,h-155,l.side-14,1),LINE);}
+    if form{
+        let v=l.client(VALUE,true,call,p.voice_page);
+        rounded(d,BoxR::new(v.x-3,v.y-3,v.w+6,v.h+6),INPUT_BG,8);
+    } else if p.chat.is_some()&&!p.voice_page{
+        rounded(d,BoxR::new(l.main_x+13,h-79,l.main_w-26,57),INPUT_BG,11);
+    }else if p.voice_page{
+        // Active account call only: participant cards represent actual roster.
+        if let Some(snapshot)=p.voice.as_ref().and_then(|v|v.last.as_ref()){
+            let members=&snapshot.participants;
+            if l.roster>0 && !members.is_empty(){
+                let cards=(members.len().min(3)) as i32;
+                let width=(l.main_w-36-(cards-1)*10)/cards;
+                for (i,person) in members.iter().take(3).enumerate(){
+                    let r=BoxR::new(l.main_x+18+i as i32*(width+10),(h/2-83).max(110),width,150);
+                    rounded(d,r,0x323444,12);
+                    let a=(width-55)/2;
+                    avatar(d,BoxR::new(r.x+a,r.y+22,55,55).raw(),p.bold,&person.member.username);
+                    label(d,p.bold,&person.member.username,BoxR::new(r.x+4,r.y+87,r.w-8,24).raw(),TEXT,1);
+                    label(d,p.small,if person.member.mic{"Микрофон вкл."}else{"Микрофон выкл."},BoxR::new(r.x+4,r.y+113,r.w-8,22).raw(),MUTED,1);
+                }
+            }
+        }
+    }else{
+        rounded(d,BoxR::new(l.main_x+l.main_w/2-26,h/2-75,52,52),0x39375a,26);
+        waveform(d,l.main_x+l.main_w/2,h/2-49,LAVENDER);
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::split_message;
+    #[test]
+    fn message_continuations_preserve_unicode_whitespace_and_blank_lines() {
+        let input = "Привет 🎮
+
+друзья
+".repeat(70) + &"宽".repeat(400);
+        for width in [120, 350, 840] {
+            let rows = split_message(&input,width);
+            assert!(rows.len()>1);
+            assert_eq!(rows.concat(),input);
+            assert!(rows.iter().all(|r| !r.is_empty()));
+        }
+        assert_eq!(split_message("",100),vec![String::new()]);
+    }
+}
