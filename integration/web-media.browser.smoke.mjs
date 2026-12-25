@@ -24,7 +24,8 @@ async function until(fn,label,timeout=12000) {
   do {const result=await fn();if(result)return result;await delay(40);}while(Date.now()<end);
   throw new Error('Timed out: '+label);
 }
-test('real Chromium media: synthetic camera/display, native JPEG viewers, pointer consent and cleanup',
+for(const mobileEntry of [false,true]) test(
+ `real Chromium ${mobileEntry?'fresh mobile touch':'desktop'} media: synthetic camera/display, native JPEG viewers, pointer consent and cleanup`,
  {skip:!browser,timeout:120000},async()=>{
   assert.ok(existsSync(browser));
   const tempRoot=realpathSync(tmpdir());
@@ -135,19 +136,29 @@ test('real Chromium media: synthetic camera/display, native JPEG viewers, pointe
     async function gesture(selector) {
       const point=await evaluate('(()=>{const el=document.querySelector('+JSON.stringify(selector)+');if(!el||el.disabled)return null;el.scrollIntoView({block:"nearest"});const r=el.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})()');
       assert.ok(point,'gesture target missing or disabled: '+selector);
-      await send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
-      await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+      if(mobileEntry&&await evaluate('window.innerWidth<=760')) {
+        await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+      }else{
+        await send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+        await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+      }
     }
     async function capture(name) {
-      if(!screenshots)return;
+      if(!screenshots||mobileEntry)return;
       await when('!document.querySelector("#notice").textContent','notification cleared for screenshot');
       await delay(160);
       const data=await send('Page.captureScreenshot',{format:'png',fromSurface:true});
       writeFileSync(join(screenshots,name),Buffer.from(data.data,'base64'));
     }
     await send('Runtime.enable');await send('Page.enable');
+    if(mobileEntry){
+      await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:2,mobile:true});
+      await send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    }
     await when('Boolean(document.querySelector("#auth")&&!document.querySelector("#auth").hidden)','login page');
-    await fill('#username',web.username);await fill('#password',web.password);await click('#submit-auth');
+    await fill('#username',web.username);await fill('#password',web.password);
+    if(mobileEntry)await gesture('#submit-auth');else await click('#submit-auth');
     await has('#content','Свои · тест видео');
     // Camera uses Chromium's actual fake-camera getUserMedia. Screen uses a
     // generated canvas MediaStream in place of the platform chooser; no
@@ -165,9 +176,21 @@ test('real Chromium media: synthetic camera/display, native JPEG viewers, pointe
         const stream=cv.captureStream(5);window.__streams.push(stream);return stream;
       }});
     })()`);
-    await gesture('button.voice-link');
+    if(mobileEntry){
+      await gesture('#content .open-chat');
+      await when('Boolean(document.querySelector("#chat-message"))','fresh mobile chat');
+      await gesture('#open-menu');
+      await when('document.querySelector("#drawer").open','mobile channel drawer');
+      await gesture('#drawer button.voice-link');
+    }else await gesture('button.voice-link');
     await when('voice.snapshot()?.phase==="ready"&&media.snapshot().phase==="ready"','audio and visual sockets ready');
     assert.equal(await evaluate('window.__cameraCalls+window.__displayCalls+window.__audioCalls'),0);
+    if(mobileEntry){
+      await gesture('.voice-room-controls button[aria-label="Включить микрофон"]');
+      await when('voice.snapshot()?.micOn===true&&window.__audioCalls===1','mobile touch mic permission and server ack');
+      await gesture('.voice-room-controls button[aria-label="Выключить микрофон"]');
+      await when('voice.snapshot()?.micOn===false','mobile touch mute');
+    }
     assert.ok(await evaluate('media.session.ws.protocol==="takt.media.jpeg.v1"&&!media.session.ws.url.includes("?")'));
     await gesture('button[aria-label="Качество видео"]');
     await has('#modal','Качество видео');
@@ -188,6 +211,7 @@ test('real Chromium media: synthetic camera/display, native JPEG viewers, pointe
     assert.equal(cameraFrame[17],255);assert.equal(cameraFrame[18],216);
     assert.equal(p2.frames.length,0,'nonwatching native receives no frames');
     await when('media.snapshot().source.sent>=2','camera encoder active');
+    if(mobileEntry)await send('Emulation.setTouchEmulationEnabled',{enabled:false});
     await send('Emulation.setDeviceMetricsOverride',{width:1536,height:1024,deviceScaleFactor:1,mobile:false});
     await capture('Takt-Web-Camera.png');
     // Camera remains active during real same-community text navigation;
@@ -293,7 +317,7 @@ test('real Chromium media: synthetic camera/display, native JPEG viewers, pointe
     await action(a,'member.remove',{communityId:cid,userId:webId});
     await when('media.snapshot().source===null&&media.snapshot().phase!=="ready"','revocation stops browser capture');
     assert.ok(await evaluate('window.__streams.every(s=>s.getTracks().every(t=>t.readyState==="ended"))'));
-    assert.equal(await evaluate('window.__audioCalls'),0,'visual feature never asks for microphone');
+    assert.equal(await evaluate('window.__audioCalls'),mobileEntry?1:0,'only explicit mic gesture may request microphone, never visual feature');
     await evaluate('window.__timers.forEach(clearInterval)');
     assert.deepEqual(exceptions,[]);
     await send('Browser.close').catch(()=>{});
