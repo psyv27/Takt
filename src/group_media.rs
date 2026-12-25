@@ -1,7 +1,7 @@
 //! Native media transport, separate from low-latency voice. One local
 //! source, one watched remote frame, bounded controls and latest-only JPEG.
 //! All capture stems from explicit UI preview; no server action can start it.
-use crate::{accounts::{self,ChannelKey,Error,MediaTicket,MediaSender,MediaIncoming},media_protocol::{self as wire,Control,Format,Kind,Request,Grant,Pointer,Stream,Roster},screen::Frame,video_capture::Preview,video_codec};
+use crate::{accounts::{self,ChannelKey,Error,MediaTicket,MediaSender,MediaIncoming},media_protocol::{self as wire,Control,Format,Kind,Request,Grant,Pointer,Stream,Roster},screen::Frame,video_capture::Preview,video_codec::{self,WireProfile},video_quality::{Adaptive,Stats,Window}};
 use std::{collections::VecDeque,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant}};
 
 const MAX_COMMANDS:usize=20;
@@ -16,10 +16,10 @@ pub struct Snapshot{
     pub publishing:Option<u32>,pub starting:bool,pub stopping:bool,
     pub watched:Option<u32>,pub remote:Option<Arc<Frame>>,
     pub request:Option<Request>,pub pending:bool,pub grant:Option<Grant>,pub pointer:Option<(u16,u16)>,
-    pub sequence:u64,
+    pub sequence:u64,pub version:u8,pub tx:Option<Stats>,pub rx:Option<Stats>,
 }
 struct State{
-    key:ChannelKey,self_id:u64,ready:bool,roster:Roster,status:&'static str,sequence:u64,
+    key:ChannelKey,self_id:u64,ready:bool,roster:Roster,status:&'static str,sequence:u64,version:u8,tx:Option<Stats>,rx:Option<Stats>,
     started:Instant,last_ping:Instant,commands:VecDeque<String>,pongs:VecDeque<u32>,
     phase:Phase,source:Option<Arc<Preview>>,generation:u64,
     watch_wanted:Option<u32>,watched:Option<u32>,remote:Option<(Arc<Frame>,Instant)>,last_remote:Option<u32>,
@@ -27,9 +27,10 @@ struct State{
     grant:Option<(Grant,Instant)>,pointer:Option<(Pointer,Instant)>,last_pointer:Option<u32>,input_seq:u32,last_input:Option<Instant>,
 }
 impl State{
-    fn new(key:ChannelKey,id:u64)->Self{
+    #[cfg(test)] fn new(key:ChannelKey,id:u64)->Self{Self::new_version(key,id,1)}
+    fn new_version(key:ChannelKey,id:u64,version:u8)->Self{
         let now=Instant::now();
-        Self{key,self_id:id,ready:false,roster:Roster{people:vec![],streams:vec![]},status:"Подключение к видео…",sequence:0,
+        Self{key,self_id:id,ready:false,version,tx:None,rx:None,roster:Roster{people:vec![],streams:vec![]},status:"Подключение к видео…",sequence:0,
             started:now,last_ping:now,commands:VecDeque::with_capacity(MAX_COMMANDS),pongs:VecDeque::with_capacity(4),
             phase:Phase::Idle,source:None,generation:0,watch_wanted:None,watched:None,remote:None,last_remote:None,
             request:None,approved:None,pending:None,grant:None,pointer:None,last_pointer:None,input_seq:0,last_input:None}
@@ -51,7 +52,7 @@ impl State{
             watched:self.watched,remote:self.remote.as_ref().filter(|(_,at)|at.elapsed()<FRAME_AGE).map(|(f,_)|f.clone()),
             request:self.request.as_ref().map(|(r,_)|r.clone()),pending:self.pending.is_some(),
             grant:self.grant.filter(|(_,at)|Instant::now()<*at).map(|(g,_)|g),
-            pointer:self.pointer.filter(|(_,at)|at.elapsed()<Duration::from_secs(2)).map(|(p,_)|(p.x,p.y)),sequence:self.sequence}
+            pointer:self.pointer.filter(|(_,at)|at.elapsed()<Duration::from_secs(2)).map(|(p,_)|(p.x,p.y)),sequence:self.sequence,version:self.version,tx:self.tx,rx:self.rx}
     }
     fn clear_assistance(&mut self)->Result<(),Error>{
         // Local state is removed before notifying peers/server.
@@ -61,7 +62,7 @@ impl State{
         self.changed();Ok(())
     }
     fn stop_stream(&mut self)->Result<(),Error>{
-        self.generation=self.generation.wrapping_add(1);self.source=None;
+        self.generation=self.generation.wrapping_add(1);self.source=None;self.tx=None;
         self.clear_assistance()?;
         match self.phase{
             Phase::Starting{format,..}=>self.phase=Phase::Starting{format,cancelled:true},
@@ -74,7 +75,7 @@ impl State{
         if !self.ready||self.watch_wanted==stream{return Ok(())}
         if stream.is_some_and(|id|self.stream(id).is_none_or(|s|s.owner==self.self_id)){return Ok(())}
         self.clear_assistance()?;
-        let old=self.watch_wanted.take();self.watched=None;self.remote=None;self.last_remote=None;
+        let old=self.watch_wanted.take();self.watched=None;self.remote=None;self.last_remote=None;self.rx=None;
         if let Some(old)=old{self.critical(wire::watch(old,false))?;}
         if let Some(id)=stream{self.critical(wire::watch(id,true))?;}
         self.watch_wanted=stream;self.status(if stream.is_some(){"Подключение к трансляции…"}else{"Просмотр остановлен."});Ok(())
@@ -98,8 +99,8 @@ impl State{
     }
     fn receive(&mut self,c:Control)->Result<(),Error>{
         match c{
-            Control::Ready{key,self_id,roster}=>{
-                if self.ready||key!=self.key||self_id!=self.self_id{return Err(Error::Protocol)}
+            Control::Ready{key,self_id,roster,version}=>{
+                if self.ready||key!=self.key||self_id!=self.self_id||version!=self.version{return Err(Error::Protocol)}
                 self.ready=true;self.last_ping=Instant::now();self.apply_roster(roster)?;self.status("Видео готово.");
             }
             Control::Ping(n)=>{
@@ -109,7 +110,7 @@ impl State{
             Control::Roster(r)=>{if !self.ready{return Err(Error::Protocol)}self.apply_roster(r)?;}
             Control::Started{stream,format}=>{
                 let Phase::Starting{format:f,cancelled}=self.phase else{return Err(Error::Protocol)};
-                if (format.kind,format.width,format.height,format.fps)!=(f.kind,f.width,f.height,f.fps){return Err(Error::Protocol)}
+                if (format.kind,format.width,format.height,format.fps,format.profile)!=(f.kind,f.width,f.height,f.fps,f.profile){return Err(Error::Protocol)}
                 if cancelled||self.source.is_none(){self.phase=Phase::Stopping(stream);self.critical(wire::stop(stream))?;}
                 else{self.phase=Phase::Live{stream,format:f};self.status("В эфире · видео доступно участникам.");}
             }
@@ -172,7 +173,7 @@ impl State{
         if self.request.as_ref().is_some_and(|(_,at)|now>=*at){if let Some((r,_))=self.request.take(){self.critical(wire::answer(&r,false))?;}self.changed();}
         if self.pending.is_some_and(|(_,_,at)|now>=at){self.pending=None;self.changed();}
         if self.grant.is_some_and(|(_,at)|now>=at){self.clear_assistance()?;self.status("Разрешение указателя истекло.");}
-        if self.remote.as_ref().is_some_and(|(_,at)|at.elapsed()>=FRAME_AGE){self.remote=None;self.changed();}
+        if self.remote.as_ref().is_some_and(|(_,at)|at.elapsed()>=FRAME_AGE){self.remote=None;self.rx=None;self.changed();}
         if self.pointer.is_some_and(|(_,at)|at.elapsed()>=Duration::from_secs(2)){self.pointer=None;self.changed();}
         Ok(())
     }
@@ -190,17 +191,19 @@ impl Shared{
 pub struct MediaCall{shared:Arc<Shared>}
 impl MediaCall{
     pub fn start(ticket:MediaTicket)->Result<Self,Error>{
-        let shared=Arc::new(Shared{alive:AtomicBool::new(true),state:Mutex::new(State::new(ticket.key,ticket.self_id))});
+        let shared=Arc::new(Shared{alive:AtomicBool::new(true),state:Mutex::new(State::new_version(ticket.key,ticket.self_id,ticket.version))});
         let worker=shared.clone();thread::Builder::new().name("takt-media".into()).spawn(move||run(ticket,worker)).map_err(|_|Error::Transport)?;
         Ok(Self{shared})
     }
     pub fn snapshot(&self)->Snapshot{self.shared.state.lock().unwrap().snapshot(self.shared.active())}
     pub fn publish(&self,source:Arc<Preview>)->bool{
         if !self.shared.active()||source.stopping(){return false}
-        let Some(frame)=source.frame()else{return false};let (width,height)=frame.dimensions();let (_,_,fps,_)=source.profile.caps();
-        let format=Format{kind:if source.target.camera(){Kind::Camera}else{Kind::Screen},width,height,fps,control:!source.target.camera()};
+        let Some(frame)=source.frame()else{return false};let (width,height)=frame.dimensions();let plan=source.plan;
+        let format=Format{kind:if source.target.camera(){Kind::Camera}else{Kind::Screen},width,height,fps:plan.fps,control:!source.target.camera(),profile:plan.wire};
         let mut s=self.shared.state.lock().unwrap();
-        if !s.ready||s.phase!=Phase::Idle||!s.enqueue(wire::start(format)){return false}
+        if !s.ready||s.phase!=Phase::Idle||!plan.wire.dimensions(width,height)||
+            (s.version==1&&plan.wire!=WireProfile::Legacy){return false}
+        let version=s.version;if !s.enqueue(wire::start_for(version,format)){return false}
         s.generation=s.generation.wrapping_add(1);s.source=Some(source);s.phase=Phase::Starting{format,cancelled:false};s.status("Ожидание разрешения начать эфир…");true
     }
     pub fn stop_publish(&self){let result=self.shared.state.lock().unwrap().stop_stream();if result.is_err(){self.shared.stop("Видео остановлено.");}}
@@ -245,10 +248,10 @@ impl MediaProbe{
 #[cfg(test)]
 impl MediaCall{
     pub fn fixture(key:ChannelKey,self_id:u64,roster:Roster,preview:Option<Arc<Preview>>)->(Self,MediaProbe){
-        let mut state=State::new(key,self_id);state.receive(Control::Ready{key,self_id,roster}).unwrap();
+        let mut state=State::new(key,self_id);state.receive(Control::Ready{key,self_id,roster,version:1}).unwrap();
         if let Some(preview)=preview{
             let stream=state.roster.streams.iter().find(|s|s.owner==self_id).expect("fixture own stream");
-            let f=Format{kind:stream.kind,width:stream.width,height:stream.height,fps:stream.fps,control:stream.control};
+            let f=Format{kind:stream.kind,width:stream.width,height:stream.height,fps:stream.fps,control:stream.control,profile:stream.profile};
             state.phase=Phase::Live{stream:stream.id,format:f};state.source=Some(preview);state.status("В эфире · видео доступно участникам.");
         }
         let shared=Arc::new(Shared{alive:AtomicBool::new(true),state:Mutex::new(state)});
@@ -257,8 +260,8 @@ impl MediaCall{
 }
 impl Drop for MediaCall{fn drop(&mut self){self.shared.stop("Видео отключено.");}}
 fn send_loop(mut sender:MediaSender,shared:Arc<Shared>){
-    let mut generation=0u64;let mut seq=0u32;let mut last_send=Instant::now()-Duration::from_secs(1);
-    let mut last_frame:Option<Arc<Frame>>=None;let mut quality=55u32;let mut pacing=Duration::ZERO;
+    let mut generation=0u64;let mut seq=0u32;let mut next=Instant::now();
+    let mut last_frame:Option<Arc<Frame>>=None;let mut adaptive:Option<Adaptive>=None;let mut stats=Window::new();
     let result=(||->Result<(),Error>{
         while shared.active(){
             let (pongs,commands,live,expired)={
@@ -272,44 +275,37 @@ fn send_loop(mut sender:MediaSender,shared:Arc<Shared>){
             for n in pongs{if shared.active(){sender.text(&format!(r#"{{"type":"pong","n":{n}}}"#))?;}}
             for cmd in commands{
                 if cmd.starts_with("{\"type\":\"input\""){
-                    let s=shared.state.lock().unwrap();
-                    if !s.grant.is_some_and(|(g,at)|g.controller==s.self_id&&Instant::now()<at){continue}
+                    let s=shared.state.lock().unwrap();if !s.grant.is_some_and(|(g,at)|g.controller==s.self_id&&Instant::now()<at){continue}
                 }
                 if shared.active(){sender.text(&cmd)?;}
             }
             if let Some((stream,format,epoch,source))=live{
-                if generation!=epoch{generation=epoch;seq=0;last_frame=None;quality=55;pacing=Duration::ZERO;last_send=Instant::now()-Duration::from_secs(1);}
-                let (_,_,fps,kbps)=source.profile.caps();
-                let period=Duration::from_millis(1000/u64::from(fps));
-                if last_send.elapsed()>=period.max(pacing){
+                if generation!=epoch{
+                    generation=epoch;seq=0;last_frame=None;adaptive=Some(Adaptive::new(source.plan));next=Instant::now();stats=Window::new();
+                }
+                let a=adaptive.as_mut().ok_or(Error::Protocol)?;
+                if Instant::now()>=next{
                     if let Some(frame)=source.frame().filter(|f|last_frame.as_ref().is_none_or(|old|!Arc::ptr_eq(old,f))){
-                        last_frame=Some(frame.clone());
-                        // Token budget below server cap, never queue old images.
-                        let rate=kbps.min(620).max(64)*1000/8;
-                        let budget=(rate/u32::from(fps)) as usize;
-                        let mut encoded=video_codec::encode(&frame,quality);
-                        if encoded.is_none(){
-                            quality=quality.saturating_sub(12).max(15);encoded=video_codec::encode(&frame,quality);
-                        }
-                        if let Some(bytes)=encoded{
-                            // Detailed screen frames can exceed one fixed-frame
-                            // budget; lower quality and actual frame cadence
-                            // instead of dropping every frame indefinitely.
-                            if bytes.len()>budget{quality=quality.saturating_sub(6).max(15);}
-                            else if quality<78{quality=(quality+2).min(78);}
-                            pacing=Duration::from_millis(((bytes.len() as u64*1000).div_ceil(u64::from(rate))).max(1));
+                        last_frame=Some(frame.clone());let tick=Instant::now();
+                        if let Some(encoded)=a.encode(&frame){
                             let allowed={let s=shared.state.lock().unwrap();
                                 shared.active()&&s.generation==epoch&&s.live()==Some((stream,format))&&!source.stopping()&&s.commands.is_empty()&&s.pongs.is_empty()};
                             if allowed{
-                                sender.binary(&wire::client_frame(stream,seq,&bytes).ok_or(Error::Protocol)?)?;
-                                seq=seq.checked_add(1).ok_or(Error::Protocol)?;
-                            }
-                        }else{pacing=period;}
-                        last_send=Instant::now();
+                                let packet=wire::client_frame_for(format.profile,stream,seq,&encoded.jpeg).ok_or(Error::Protocol)?;
+                                sender.binary(&packet)?;seq=seq.checked_add(1).ok_or(Error::Protocol)?;
+                                stats.frame(encoded.jpeg.len(),encoded.quality,encoded.elapsed);
+                                // Pace from completed write. Never burst or
+                                // accumulate old frames under network pressure.
+                                next=(tick+a.period()).max(Instant::now()+a.byte_delay(encoded.jpeg.len()));
+                            }else{stats.drop_frame();next=Instant::now()+a.period();}
+                        }else{stats.drop_frame();next=Instant::now()+a.period();}
                     }
                 }
-            }else{last_frame=None;}
-            thread::sleep(Duration::from_millis(20));
+                if let Some(metrics)=stats.poll(){
+                    let mut s=shared.state.lock().unwrap();if s.generation==epoch&&s.live()==Some((stream,format)){s.tx=Some(metrics);s.changed();}
+                }
+            }else{last_frame=None;adaptive=None;}
+            thread::sleep(Duration::from_millis(5));
         }
         Ok(())
     })();
@@ -323,21 +319,28 @@ fn run(ticket:MediaTicket,shared:Arc<Shared>){
     shared.state.lock().unwrap().started=Instant::now();
     let s=shared.clone();let writer=thread::Builder::new().name("takt-media-send".into()).spawn(move||send_loop(send,s));
     let Ok(writer)=writer else{shared.stop("Не удалось запустить видео.");return};
+    let version=shared.state.lock().unwrap().version;let mut rx_stats=Window::new();let mut rx_stream=None;
     while shared.active(){
         let incoming=recv.next();if !shared.active(){break}
         let result=match incoming{
-            Ok(MediaIncoming::Text(bytes))=>wire::control(&bytes).and_then(|c|shared.state.lock().unwrap().receive(c)),
+            Ok(MediaIncoming::Text(bytes))=>wire::control_for(version,&bytes).and_then(|c|shared.state.lock().unwrap().receive(c)),
             Ok(MediaIncoming::Binary(bytes))=>{
                 if let Some(f)=wire::frame(&bytes){
                     // Decode outside the state lock, revalidate exact watched
                     // stream/incarnation and sequence after JPEG processing.
                     let expected={let s=shared.state.lock().unwrap();
-                        s.stream(f.stream).filter(|st|s.watched==Some(f.stream)&&st.owner==f.owner&&f.owner!=s.self_id&&s.last_remote.is_none_or(|n|f.seq>n)).map(|st|(st.width,st.height))};
-                    if let Some(size)=expected{
+                        s.stream(f.stream).filter(|st|s.watched==Some(f.stream)&&st.owner==f.owner&&f.owner!=s.self_id&&s.last_remote.is_none_or(|n|f.seq>n)).map(|st|((st.width,st.height),st.profile))};
+                    if let Some((size,profile))=expected{
+                        if f.jpeg.len()>profile.max_jpeg(){shared.stop("Кадр превышает лимит профиля.");break}
+                        let began=Instant::now();
                         if let Some(frame)=video_codec::decode(f.jpeg,size){
                             let mut s=shared.state.lock().unwrap();
                             if s.watched==Some(f.stream)&&s.stream(f.stream).is_some_and(|st|st.owner==f.owner&&(st.width,st.height)==size)&&s.last_remote.is_none_or(|n|f.seq>n){
-                                s.remote=Some((Arc::new(frame),Instant::now()));s.last_remote=Some(f.seq);s.changed();
+                                s.remote=Some((Arc::new(frame),Instant::now()));s.last_remote=Some(f.seq);
+                                if rx_stream!=Some(f.stream){rx_stream=Some(f.stream);rx_stats=Window::new();s.rx=None;}
+                                rx_stats.frame(f.jpeg.len(),0,began.elapsed());
+                                if let Some(metrics)=rx_stats.poll(){s.rx=Some(metrics);}
+                                s.changed();
                             }
                         }else{shared.stop("Некорректный кадр видео.");break}
                     }
@@ -355,11 +358,11 @@ fn run(ticket:MediaTicket,shared:Arc<Shared>){
 mod tests{
     use super::*;
     fn roster()->Roster{Roster{people:vec![wire::Person{id:1,username:"alice".into()},wire::Person{id:2,username:"bobby".into()}],
-        streams:vec![Stream{id:7,owner:1,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0}]}}
+        streams:vec![Stream{id:7,owner:1,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0,profile:crate::video_codec::WireProfile::Legacy}]}}
     #[test]fn pointer_requires_current_local_consent_and_stops_immediately(){
         let key=ChannelKey{community:1,channel:2};let mut s=State::new(key,1);
-        s.receive(Control::Ready{key,self_id:1,roster:roster()}).unwrap();
-        let f=Format{kind:Kind::Screen,width:320,height:180,fps:2,control:true};
+        s.receive(Control::Ready{key,self_id:1,roster:roster(),version:1}).unwrap();
+        let f=Format{kind:Kind::Screen,width:320,height:180,fps:2,control:true,profile:crate::video_codec::WireProfile::Legacy};
         s.phase=Phase::Live{stream:7,format:f};
         let g=Grant{stream:7,id:9,owner:1,controller:2,expires:120};
         s.receive(Control::Granted(g)).unwrap();assert!(s.grant.is_none());assert!(s.commands.pop_back().unwrap().contains("revoke"));
@@ -375,8 +378,8 @@ mod tests{
     }
     #[test]fn cancelled_start_never_sends_frames_and_late_ack_stops(){
         let key=ChannelKey{community:1,channel:2};let mut s=State::new(key,1);
-        s.receive(Control::Ready{key,self_id:1,roster:Roster{people:roster().people,streams:vec![]}}).unwrap();
-        let f=Format{kind:Kind::Camera,width:320,height:180,fps:2,control:false};
+        s.receive(Control::Ready{key,self_id:1,roster:Roster{people:roster().people,streams:vec![]},version:1}).unwrap();
+        let f=Format{kind:Kind::Camera,width:320,height:180,fps:2,control:false,profile:crate::video_codec::WireProfile::Legacy};
         s.phase=Phase::Starting{format:f,cancelled:false};s.stop_stream().unwrap();
         s.receive(Control::Started{stream:44,format:f}).unwrap();assert_eq!(s.phase,Phase::Stopping(44));assert!(s.source.is_none());
         assert!(s.commands.iter().any(|c|c.contains(r#""streamId":44"#)));
@@ -388,10 +391,11 @@ mod external_wire_test {
     use super::*;
     use crate::accounts::{Origin,Secret,Session,MediaReceiver};
     fn var(name:&str)->String{std::env::var(name).expect("set the isolated voice test fixture environment")}
-    fn next_control(tx:&mut MediaSender,rx:&mut MediaReceiver,mut accept:impl FnMut(Control)->bool){
+    fn next_control(tx:&mut MediaSender,rx:&mut MediaReceiver,accept:impl FnMut(Control)->bool){next_control_for(1,tx,rx,accept);}
+    fn next_control_for(version:u8,tx:&mut MediaSender,rx:&mut MediaReceiver,mut accept:impl FnMut(Control)->bool){
         for _ in 0..32{
             match rx.next().unwrap(){
-                MediaIncoming::Text(bytes)=>match wire::control(&bytes).unwrap(){
+                MediaIncoming::Text(bytes)=>match wire::control_for(version,&bytes).unwrap(){
                     Control::Ping(n)=>tx.text(&format!(r#"{{"type":"pong","n":{n}}}"#)).unwrap(),
                     other=>if accept(other){return},
                 },
@@ -409,11 +413,11 @@ mod external_wire_test {
         let a=Session::login(origin.clone(),&var("TAKT_VOICE_TEST_USER_A"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_A")),false).unwrap();
         let b=Session::login(origin,&var("TAKT_VOICE_TEST_USER_B"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_B")),false).unwrap();
         assert_ne!(a.user.id,b.user.id);
-        let (mut atx,mut arx)=accounts::media_connect(a.media_ticket(key).unwrap()).unwrap();
+        let (mut atx,mut arx)=accounts::media_connect(a.media_ticket_v1(key).unwrap()).unwrap();
         next_control(&mut atx,&mut arx,|c|matches!(c,Control::Ready{key:k,self_id,..}if k==key&&self_id==a.user.id));
-        let (mut btx,mut brx)=accounts::media_connect(b.media_ticket(key).unwrap()).unwrap();
+        let (mut btx,mut brx)=accounts::media_connect(b.media_ticket_v1(key).unwrap()).unwrap();
         next_control(&mut btx,&mut brx,|c|matches!(c,Control::Ready{key:k,self_id,..}if k==key&&self_id==b.user.id));
-        let fmt=Format{kind:Kind::Screen,width:320,height:180,fps:3,control:true};
+        let fmt=Format{kind:Kind::Screen,width:320,height:180,fps:3,control:true,profile:crate::video_codec::WireProfile::Legacy};
         atx.text(&wire::start(fmt)).unwrap();let mut stream=0;
         next_control(&mut atx,&mut arx,|c|match c{Control::Started{stream:id,format}=>{assert_eq!((format.kind,format.width,format.height,format.fps),(fmt.kind,fmt.width,fmt.height,fmt.fps));stream=id;true},_=>false});
         assert_ne!(stream,0);
@@ -455,4 +459,63 @@ mod external_wire_test {
         next_control(&mut atx,&mut arx,|c|matches!(c,Control::Stopped(id)if id==stream));
         atx.shutdown();btx.shutdown();let _=a.logout(false);let _=b.logout(false);
     }
+    #[test]
+    #[ignore="requires trusted isolated v2 media server with two fixture accounts"]
+    fn isolated_winhttp_media_v2_moving_hd_and_legacy_visibility_roundtrip(){
+        use crate::{video_capture::Profile,video_quality::{Adaptive,synthetic_moving}};
+        let origin=Origin::parse(&var("TAKT_VOICE_TEST_ORIGIN")).unwrap();
+        let key=ChannelKey{community:var("TAKT_VOICE_TEST_COMMUNITY").parse().unwrap(),channel:var("TAKT_VOICE_TEST_CHANNEL").parse().unwrap()};
+        let a=Session::login(origin.clone(),&var("TAKT_VOICE_TEST_USER_A"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_A")),false).unwrap();
+        let b=Session::login(origin,&var("TAKT_VOICE_TEST_USER_B"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_B")),false).unwrap();
+        let at=a.media_ticket(key).unwrap();let bt=b.media_ticket(key).unwrap();
+        assert_eq!((at.version,bt.version),(2,2));
+        let(mut atx,mut arx)=accounts::media_connect(at).unwrap();
+        next_control_for(2,&mut atx,&mut arx,|c|matches!(c,Control::Ready{key:k,self_id,version:2,..}if k==key&&self_id==a.user.id));
+        let(mut btx,mut brx)=accounts::media_connect(bt).unwrap();
+        next_control_for(2,&mut btx,&mut brx,|c|matches!(c,Control::Ready{key:k,self_id,version:2,..}if k==key&&self_id==b.user.id));
+        let plan=Profile::High.plan(2,false);
+        let fmt=Format{kind:Kind::Screen,width:plan.width,height:plan.height,fps:plan.fps,control:true,profile:plan.wire};
+        atx.text(&wire::start_for(2,fmt)).unwrap();let mut stream=0;
+        next_control_for(2,&mut atx,&mut arx,|c|match c{Control::Started{stream:id,format}=>{
+            assert_eq!((format.width,format.height,format.fps,format.profile),(1280,720,8,WireProfile::Screen));stream=id;true},_=>false});
+        next_control_for(2,&mut btx,&mut brx,|c|matches!(c,Control::Roster(r)if r.streams.iter().any(|s|s.id==stream&&s.profile==WireProfile::Screen)));
+        btx.text(&wire::watch(stream,true)).unwrap();
+        next_control_for(2,&mut btx,&mut brx,|c|matches!(c,Control::Watching{stream:id,enabled:true}if id==stream));
+        let begin=Instant::now();let mut seq=0u32;let mut adaptive=Adaptive::new(plan);let mut bytes=0usize;let mut n=0u32;
+        while begin.elapsed()<Duration::from_secs(5){
+            let tick=Instant::now();let frame=synthetic_moving(plan.width,plan.height,n);n+=1;
+            let Some(coded)=adaptive.encode(&frame)else{thread::sleep(adaptive.period());continue};
+            atx.binary(&wire::client_frame_for(fmt.profile,stream,seq,&coded.jpeg).unwrap()).unwrap();
+            loop{match brx.next().unwrap(){
+                MediaIncoming::Binary(data)=>{let f=wire::frame(&data).unwrap();assert_eq!((f.owner,f.stream,f.seq),(a.user.id,stream,seq));
+                    assert_eq!(f.jpeg,coded.jpeg);assert!(video_codec::decode(f.jpeg,(1280,720)).is_some());break}
+                MediaIncoming::Text(data)=>if let Control::Ping(i)=wire::control_for(2,&data).unwrap(){btx.text(&format!(r#"{{"type":"pong","n":{i}}}"#)).unwrap();},
+                _=>panic!("v2 viewer closed"),
+            }}
+            seq+=1;bytes+=coded.jpeg.len();
+            thread::sleep(adaptive.delay(coded.jpeg.len()).saturating_sub(tick.elapsed()));
+        }
+        let secs=begin.elapsed().as_secs_f64();println!("Native WSS 720p moving fixture: {seq} frames, {:.2} fps, {:.1} kbps, {secs:.2}s",f64::from(seq)/secs,bytes as f64*8.0/secs/1000.0);
+        assert!(seq>=8);
+        btx.shutdown();drop(btx);drop(brx);
+        next_control_for(2,&mut atx,&mut arx,|c|matches!(c,Control::Roster(r)if !r.people.iter().any(|p|p.id==b.user.id)));
+        let(mut btx,mut brx)=accounts::media_connect(b.media_ticket_v1(key).unwrap()).unwrap();
+        next_control_for(1,&mut btx,&mut brx,|c|match c{Control::Ready{roster,..}=>{assert!(roster.streams.is_empty());true},_=>false});
+        atx.text(&wire::stop(stream)).unwrap();next_control_for(2,&mut atx,&mut arx,|c|matches!(c,Control::Stopped(id)if id==stream));
+        let f=Format{kind:Kind::Screen,width:640,height:360,fps:5,control:true,profile:WireProfile::Legacy};
+        atx.text(&wire::start_for(2,f)).unwrap();let mut shared_stream=0;
+        next_control_for(2,&mut atx,&mut arx,|c|match c{Control::Started{stream:id,format}=>{assert_eq!(format.profile,WireProfile::Legacy);shared_stream=id;true},_=>false});
+        next_control_for(1,&mut btx,&mut brx,|c|matches!(c,Control::Roster(r)if r.streams.iter().any(|s|s.id==shared_stream&&s.profile==WireProfile::Legacy)));
+        btx.text(&wire::watch(shared_stream,true)).unwrap();
+        next_control_for(1,&mut btx,&mut brx,|c|matches!(c,Control::Watching{stream:id,enabled:true}if id==shared_stream));
+        let jpeg=video_codec::encode(&synthetic_moving(640,360,1),40).unwrap();
+        atx.binary(&wire::client_frame_for(WireProfile::Legacy,shared_stream,0,&jpeg).unwrap()).unwrap();
+        loop{match brx.next().unwrap(){
+            MediaIncoming::Binary(data)=>{let f=wire::frame(&data).unwrap();assert_eq!(f.stream,shared_stream);assert_eq!(f.jpeg,jpeg);break}
+            MediaIncoming::Text(data)=>if let Control::Ping(i)=wire::control_for(1,&data).unwrap(){btx.text(&format!(r#"{{"type":"pong","n":{i}}}"#)).unwrap();},
+            _=>panic!("legacy viewer closed"),
+        }}
+        atx.shutdown();btx.shutdown();let _=a.logout(false);let _=b.logout(false);
+    }
+
 }

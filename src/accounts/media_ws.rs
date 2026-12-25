@@ -3,7 +3,8 @@
 //! A one-time media ticket is the only credential given to this module.
 use super::*;
 use std::{sync::Arc, time::Duration};
-const MAX_FRAME:usize=crate::video_codec::MAX_JPEG+17;
+const MAX_FRAME:usize=98_304+17;
+const LEGACY_FRAME:usize=49_152+17;
 const MAX_TEXT:usize=4096;
 const BINARY: u32 = 0;
 const BINARY_FRAGMENT: u32 = 1;
@@ -28,6 +29,7 @@ struct Socket {
     websocket: Handle,
     _connection: Handle,
     _session: Handle,
+    max_frame:usize,
 }
 unsafe impl Send for Socket {}
 unsafe impl Sync for Socket {}
@@ -44,7 +46,7 @@ fn upgrade_status(status:u32)->Error {
         _=>Error::Protocol,
     }
 }
-unsafe fn exact_protocol(req:&Handle)->Result<(),Error> {
+unsafe fn exact_protocol(req:&Handle,protocol:&str)->Result<(),Error> {
     let name=wide("Sec-WebSocket-Protocol");
     let mut value=[0u16;80];
     let mut len=(value.len()*2) as u32;
@@ -52,7 +54,7 @@ unsafe fn exact_protocol(req:&Handle)->Result<(),Error> {
     check(WinHttpQueryHeaders(req.0,65535,name.as_ptr(),value.as_mut_ptr().cast(),&mut len,&mut index))?;
     if len%2!=0 || len as usize/2>value.len() {return Err(Error::Protocol)}
     let actual=String::from_utf16(&value[..len as usize/2]).map_err(|_|Error::Protocol)?;
-    if actual.trim_end_matches('\0')!=MEDIA_SUBPROTOCOL {return Err(Error::Protocol)}
+    if actual.trim_end_matches('\0')!=protocol {return Err(Error::Protocol)}
     len=(value.len()*2) as u32;
     let duplicate=WinHttpQueryHeaders(req.0,65535,name.as_ptr(),value.as_mut_ptr().cast(),&mut len,&mut index);
     if duplicate!=0 || GetLastError()!=12150 {return Err(Error::Protocol)}
@@ -68,11 +70,11 @@ unsafe fn exact_protocol(req:&Handle)->Result<(),Error> {
 }
 fn authorization_headers(ticket:&MediaTicket)->Secret {
     Secret(format!("Authorization: TaktMedia {}\r\nOrigin: {}\r\nX-Takt: 1\r\nSec-WebSocket-Protocol: {}\r\nCache-Control: no-store\r\n",
-        ticket.ticket.0,ticket.origin.text(),MEDIA_SUBPROTOCOL))
+        ticket.ticket.0,ticket.origin.text(),media_subprotocol(ticket.version)))
 }
 pub fn connect(ticket:MediaTicket)->Result<(Sender,Receiver),Error> {
     if ticket.issued.elapsed()>=Duration::from_secs(15) {return Err(Error::VoiceTicket)}
-    let path=media_path(ticket.key)?;
+    let path=media_path(ticket.key)?;let protocol=media_subprotocol(ticket.version);let max_frame=if ticket.version==2{MAX_FRAME}else{LEGACY_FRAME};
     unsafe {
         let web=Handle::new(WinHttpOpen(wide("Takt Media/1").as_ptr(),1,null(),null(),0))?;
         web.option(84,0x2000)?; // TLS 1.3 only
@@ -97,16 +99,16 @@ pub fn connect(ticket:MediaTicket)->Result<(Sender,Receiver),Error> {
         let mut len=4u32;
         check(WinHttpQueryHeaders(req.0,19|0x2000_0000,null(),(&mut status as *mut u32).cast(),&mut len,null_mut()))?;
         if status!=101 { return Err(upgrade_status(status)); }
-        exact_protocol(&req)?;
+        exact_protocol(&req,protocol)?;
         let websocket=Handle::new(WinHttpWebSocketCompleteUpgrade(req.0,0))?;
         drop(req);
-        let inner=Arc::new(Socket{websocket,_connection:conn,_session:web});
+        let inner=Arc::new(Socket{websocket,_connection:conn,_session:web,max_frame});
         Ok((Sender{inner:inner.clone(),shut:false},Receiver{inner}))
     }
 }
 impl Sender {
     fn send(&mut self,kind:u32,bytes:&[u8])->Result<(),Error> {
-        if self.shut || bytes.len()>MAX_FRAME || (kind==TEXT&&bytes.len()>MAX_TEXT) {return Err(Error::Protocol)}
+        if self.shut || bytes.len()>self.inner.max_frame || (kind==TEXT&&bytes.len()>MAX_TEXT) {return Err(Error::Protocol)}
         if unsafe{WinHttpWebSocketSend(self.inner.websocket.0,kind,bytes.as_ptr().cast(),bytes.len() as u32)}!=0 {
             return Err(Error::Transport)
         }
@@ -155,7 +157,7 @@ impl Receiver {
                 return Ok(Incoming::Close(close_reason(code,&reason[..used as usize])))
             }
             let is_text=match kind {TEXT|TEXT_FRAGMENT=>true,BINARY|BINARY_FRAGMENT=>false,_=>return Err(Error::Protocol)};
-            if text.is_some_and(|previous|previous!=is_text) || n as usize>buffer.len() || result.len()+n as usize>if is_text{MAX_TEXT}else{MAX_FRAME} {
+            if text.is_some_and(|previous|previous!=is_text) || n as usize>buffer.len() || result.len()+n as usize>if is_text{MAX_TEXT}else{self.inner.max_frame} {
                 return Err(Error::Protocol)
             }
             text=Some(is_text);
@@ -164,7 +166,7 @@ impl Receiver {
                 return Ok(if is_text {Incoming::Text(result)} else {Incoming::Binary(result)})
             }
             // A zero-length fragment cannot consume unbounded work.
-            if n==0 || result.len()==if is_text{MAX_TEXT}else{MAX_FRAME} {return Err(Error::Protocol)}
+            if n==0 || result.len()==if is_text{MAX_TEXT}else{self.inner.max_frame} {return Err(Error::Protocol)}
         }
     }
 }
@@ -173,7 +175,7 @@ mod tests{
     use super::*;
     #[test] fn media_headers_use_ephemeral_ticket_and_no_cookie(){
         let t=MediaTicket{origin:Origin::parse("https://example.test:8443").unwrap(),ticket:Secret("a".repeat(43)),
-            key:ChannelKey{community:4,channel:5},self_id:7,issued:std::time::Instant::now()};
+            key:ChannelKey{community:4,channel:5},self_id:7,version:1,issued:std::time::Instant::now()};
         let h=authorization_headers(&t);
         assert!(h.0.starts_with("Authorization: TaktMedia "));
         assert!(h.0.contains("Sec-WebSocket-Protocol: takt.media.jpeg.v1"));

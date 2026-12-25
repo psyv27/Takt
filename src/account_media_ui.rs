@@ -9,14 +9,15 @@ pub struct MediaUi{
     pub snapshot:Option<MediaSnapshot>,pub profile:Profile,pub preview:Option<Arc<Preview>>,
     pub preview_frame:Option<Arc<Frame>>,pub chooser:bool,pub sources:Vec<Target>,
     pub source:Option<usize>,pub selected_stream:Option<u32>,pub stream_rows:Vec<u32>,
-    pub prefer_local:bool,pub status:String,pub overlay:H,#[cfg_attr(test,allow(dead_code))] pub overlay_text:String,pub hotkey_owner:H,
+    pub prefer_local:bool,pub status:String,pub preview_fps:u32,pub overlay:H,#[cfg_attr(test,allow(dead_code))] pub overlay_text:String,pub hotkey_owner:H,
 }
 impl Default for MediaUi{
     fn default()->Self{Self{page:false,key:None,ticket_pending:false,call:None,snapshot:None,profile:Profile::Auto,preview:None,
         preview_frame:None,chooser:false,sources:Vec::new(),source:None,selected_stream:None,stream_rows:Vec::new(),prefer_local:true,
-        status:"Камера и экран выключены.".into(),overlay:0,overlay_text:String::new(),hotkey_owner:0}}
+        status:"Камера и экран выключены.".into(),preview_fps:0,overlay:0,overlay_text:String::new(),hotkey_owner:0}}
 }
 impl MediaUi{
+    pub fn version(&self)->u8{self.snapshot.as_ref().map(|s|s.version).unwrap_or(2)}
     pub fn ready(&self)->bool{self.snapshot.as_ref().is_some_and(|s|s.active&&s.ready)}
     pub fn publishing(&self)->bool{self.snapshot.as_ref().is_some_and(|s|s.publishing.is_some()||s.starting||s.stopping)}
     pub fn live(&self)->bool{self.snapshot.as_ref().is_some_and(|s|s.publishing.is_some())}
@@ -115,15 +116,32 @@ impl Panel{
         self.set(MEDIA_STATUS,&if m.live()&&m.hotkey_owner!=0{format!("{status} · Ctrl+Shift+F9")}else{status.into()});
         for id in [MEDIA_TITLE,MEDIA_CAMERA,MEDIA_SCREEN,MEDIA_PROFILE,MEDIA_INFO,MEDIA_STREAM_TITLE,MEDIA_STREAMS]{self.show(id,page);}
         for id in [MEDIA_CAMERA,MEDIA_SCREEN]{self.enable(id,page&&m.ready()&&m.preview.as_ref().is_none_or(|p|p.done())&&!m.publishing());}
-        self.enable(MEDIA_PROFILE,page&&!capturing);
-        self.set(MEDIA_PROFILE,match m.profile{Profile::Auto=>"Авто · 360p",Profile::Economy=>"Эконом · 180p",Profile::Balanced=>"Баланс · 360p",Profile::High=>"Детали · 540p"});
+        self.enable(MEDIA_PROFILE,page&&m.ready()&&!capturing);
+        self.set(MEDIA_PROFILE,m.profile.title(m.version()));
         let detail=if let Some(s)=m.snapshot.as_ref().and_then(|s|s.request.as_ref()){
             format!("{} просит указатель. Только видимая аннотация, без управления ПК.",s.name)
         }else if let Some(g)=m.snapshot.as_ref().and_then(|s|s.grant){
             let name=m.snapshot.as_ref().and_then(|s|s.roster.people.iter().find(|p|p.id==g.controller)).map(|p|p.username.as_str()).unwrap_or("Участник");
             format!("Указатель: {name} · Esc отзывает разрешение. Управление ПК недоступно.")
-        }else if m.status.is_empty(){m.profile.label().into()}else{
-            format!("{} · {} · TLS, не E2EE",m.status,m.profile.label())
+        }else{
+            let camera=m.preview.as_ref().map(|p|p.target.camera()).or_else(||m.source.and_then(|i|m.sources.get(i)).map(|t|t.camera())).unwrap_or(false);
+            let plan=m.profile.plan(m.version(),camera);
+            let fmt_fps=|n:u32|format!("{}.{:01}",n/10,n%10);
+            if m.showing_local()&&m.live(){
+                if let Some(tx)=m.snapshot.as_ref().and_then(|s|s.tx){
+                    let (w,h)=m.preview_frame.as_ref().map(|f|f.dimensions()).unwrap_or((plan.width,plan.height));
+                    format!("Эфир {w}×{h} · {} / {} кадр/с · {} кбит/с JPEG · Q{} · пропущено {}/с · TLS, не E2EE",
+                        fmt_fps(tx.fps_x10),plan.fps,tx.kbps,tx.quality,tx.dropped)
+                }else{format!("В эфире · {} · измерение качества…",m.profile.label(m.version(),camera))}
+            }else if !m.showing_local()&&m.snapshot.as_ref().is_some_and(|s|s.watched.is_some()){
+                let s=m.snapshot.as_ref().unwrap();
+                let stream=s.roster.streams.iter().find(|v|Some(v.id)==s.watched);
+                if let (Some(v),Some(rx))=(stream,s.rx){
+                    format!("Просмотр {}×{} · {} / {} кадр/с · {} кбит/с JPEG · TLS, не E2EE",v.width,v.height,fmt_fps(rx.fps_x10),v.fps,rx.kbps)
+                }else{"Просмотр · измерение качества…".into()}
+            }else if m.preview.is_some()&&m.preview_fps>0{
+                format!("Локально {} кадр/с · {} · ничего не отправляется",fmt_fps(m.preview_fps),m.profile.label(m.version(),camera))
+            }else{format!("{} · {} · TLS, не E2EE",m.status,m.profile.label(m.version(),camera))}
         };
         self.set(MEDIA_INFO,&detail);
         self.show(MEDIA_SOURCES,page&&m.chooser);
@@ -181,6 +199,7 @@ impl Panel{
         }
     }
     pub(super) unsafe fn close_media(&mut self){
+        KillTimer(self.w,MEDIA_TIMER);
         if let Some(p)=&self.media.preview{p.stop();}
         if let Some(call)=&self.media.call{call.revoke();call.stop_publish();}
         let profile=self.media.profile;let mut next=MediaUi::default();next.profile=profile;self.media=next;
@@ -226,7 +245,13 @@ impl Panel{
             !self.user.as_ref().is_some_and(|u|u.id==ticket.self_id)||
             !self.voice.as_ref().is_some_and(|v|v.key==ticket.key&&v.last.as_ref().is_some_and(|s|s.ready&&s.active)){return}
         self.media.ticket_pending=false;
-        match MediaCall::start(ticket){Ok(call)=>{self.media.call=Some(call);self.media.status="Подключение к видео…".into();},Err(e)=>self.media.status=e.message().into()}
+        match MediaCall::start(ticket){
+            Ok(call)=>{
+                if SetTimer(self.w,MEDIA_TIMER,33,0)==0{self.media.status="Не удалось запустить таймер видео.".into();drop(call);}
+                else{self.media.call=Some(call);self.media.status="Подключение к видео…".into();}
+            },
+            Err(e)=>self.media.status=e.message().into()
+        }
         self.enable_controls();
     }
     unsafe fn choose_sources(&mut self,camera:bool){
@@ -251,7 +276,7 @@ impl Panel{
             else{"Показать выбранный экран или окно только вам? Кадры пока не отправляются. Содержимое может включать личные данные."};
         if !self.confirm(disclosure){return}
         if self.media.preview.as_ref().is_some_and(|p|!p.done()){return}
-        match Preview::start(target,self.media.profile){
+        match Preview::start(target,self.media.profile,self.media.version()){
             Ok(preview)=>{self.media.preview=Some(Arc::new(preview));self.media.preview_frame=None;self.media.chooser=false;
                 self.media.prefer_local=true;self.media.status="Локальный предпросмотр · ничего не отправляется.".into();}
             Err(e)=>{self.media.status=e.into();}
@@ -277,7 +302,7 @@ impl Panel{
         match id{
             MEDIA_CAMERA=>self.choose_sources(true),
             MEDIA_SCREEN=>self.choose_sources(false),
-            MEDIA_PROFILE=>{if self.media.preview.is_none()&&!self.media.publishing(){self.media.profile=self.media.profile.next();self.enable_controls();}},
+            MEDIA_PROFILE=>{if self.media.preview.is_none()&&!self.media.publishing(){self.media.profile=self.media.profile.next(self.media.version());self.enable_controls();}},
             MEDIA_PREVIEW=>self.start_preview(),
             MEDIA_START=>{
                 let Some(preview)=self.media.preview.clone().filter(|p|p.frame().is_some()&&!p.stopping())else{return true};
@@ -310,14 +335,18 @@ impl Panel{
         true
     }
     pub(super) unsafe fn media_tick(&mut self){
-        let mut redraw=false;
+        let mut controls=false;let mut frame_changed=false;
         if let Some(p)=self.media.preview.as_ref(){
             let frame=p.frame();let changed=match (&frame,&self.media.preview_frame){(Some(a),Some(b))=>!Arc::ptr_eq(a,b),(None,None)=>false,_=>true};
-            if changed{self.media.preview_frame=frame;redraw=true;}
+            if changed{
+                controls|=frame.is_some()!=self.media.preview_frame.is_some();
+                self.media.preview_frame=frame;frame_changed=true;
+            }
+            let fps=p.fps_x10();if fps!=self.media.preview_fps{self.media.preview_fps=fps;controls=true;}
             if p.done(){
-                let error=p.error();self.media.preview=None;self.media.preview_frame=None;
+                let error=p.error();self.media.preview=None;self.media.preview_frame=None;self.media.preview_fps=0;
                 if let Some(c)=&self.media.call{c.stop_publish();}
-                self.media.status=error.unwrap_or("Захват остановлен.").into();redraw=true;
+                self.media.status=error.unwrap_or("Захват остановлен.").into();controls=true;
             }
         }
         if let Some(snapshot)=self.media.call.as_ref().map(MediaCall::snapshot){
@@ -331,7 +360,17 @@ impl Panel{
             if self.media.snapshot.as_ref().is_none_or(|old|old.sequence!=snapshot.sequence){
                 let roster_changed=self.media.snapshot.as_ref().is_none_or(|old|old.roster!=snapshot.roster);
                 let status_changed=self.media.snapshot.as_ref().is_none_or(|old|old.status!=snapshot.status);
+                controls|=roster_changed||status_changed||self.media.snapshot.as_ref().is_none_or(|old|
+                    old.ready!=snapshot.ready||old.watched!=snapshot.watched||old.publishing!=snapshot.publishing||
+                    old.starting!=snapshot.starting||old.stopping!=snapshot.stopping||old.pending!=snapshot.pending||
+                    old.request!=snapshot.request||old.grant!=snapshot.grant||old.tx!=snapshot.tx||old.rx!=snapshot.rx);
+                frame_changed|=self.media.snapshot.as_ref().is_none_or(|old|old.pointer!=snapshot.pointer||
+                    match (&old.remote,&snapshot.remote){(Some(a),Some(b))=>!Arc::ptr_eq(a,b),(None,None)=>false,_=>true});
                 if status_changed{self.media.status=snapshot.status.into();}
+                if snapshot.ready&&snapshot.version==1&&self.media.preview.is_none()&&
+                    !matches!(self.media.profile,Profile::Economy|Profile::Compatibility){
+                    self.media.profile=Profile::Compatibility;self.media.status="Сервер v1 · режим совместимости.".into();controls=true;
+                }
                 if roster_changed{
                     let list=self.child(MEDIA_STREAMS);SendMessageW(list,0x184,0,0);self.media.stream_rows.clear();
                     for stream in &snapshot.roster.streams{
@@ -346,12 +385,15 @@ impl Panel{
                     if let (Some(c),Some(r))=(&self.media.call,&snapshot.request){c.answer(r.id,false);}
                 }
                 let hidden_preview=!self.media.page&&self.media.preview.is_some()&&snapshot.publishing.is_none()&&!snapshot.starting&&!snapshot.stopping;
-                self.media.snapshot=Some(snapshot);redraw=true;
+                self.media.snapshot=Some(snapshot);
                 if hidden_preview{self.stop_media_capture();}
-
             }
         }
-        self.sync_overlay();if redraw{self.enable_controls();}
+        self.sync_overlay();
+        if controls{self.enable_controls();}
+        else if frame_changed&&self.media.page&&!self.settings_open{
+            let r=self.layout.media_canvas().raw();InvalidateRect(self.w,&r,0);
+        }
     }
     pub(super) unsafe fn media_pointer(&self,x:i32,y:i32){
         if !self.media.page||self.media.showing_local()||self.media.chooser{return}

@@ -102,6 +102,7 @@ const MEDIA_REVOKE:i32=187;
 const MEDIA_VIEW_TOGGLE:i32=188;
 const LAST_CONTROL:i32=MEDIA_VIEW_TOGGLE;
 const VOICE_TIMER:usize=18;
+const MEDIA_TIMER:usize=19;
 const TIMER: usize = 17;
 
 enum Operation {
@@ -620,11 +621,21 @@ impl Panel {
             Some(s) if s.mic_pending=>"МИКРОФОН: ВЫКЛ. (ожидание…)",
             _=>"МИКРОФОН: ВЫКЛ."
         };
-        if let Some(v)=self.voice.as_ref(){self.set(VOICE_BAR,&format!("{mic_status}\r\n{}{}",if ready{""}else{"Подключение · "},v.label));}
+        if let Some(v)=self.voice.as_ref(){
+            let hd=if snapshot.is_some_and(|s|s.ready&&s.codec==crate::voice_protocol::Codec::Wide){" · HD"}else{""};
+            self.set(VOICE_BAR,&format!("{mic_status}{hd}\r\n{}{}",if ready{""}else{"Подключение · "},v.label));
+        }
         if let Some(s)=snapshot{
             self.set(VOICE_MIC,if s.desired&&s.mic_pending{"Отмена вкл."}else if s.desired{"Микр.: вкл."}else if s.mic_pending{"Ожидание…"}else{"Микр.: выкл."});
             self.set(VOICE_DEAF,if s.deaf{"Звук: выкл."}else{"Звук: вкл."});
         }else{self.set(VOICE_MIC,"Микр.: выкл.");self.set(VOICE_DEAF,"Звук: вкл.");}
+        if audio_page{
+            if let Some(s)=snapshot.filter(|s|s.ready){
+                let rate=|r:Option<u32>|r.map(|n|format!("{n} Гц")).unwrap_or_else(||"выкл.".into());
+                self.set(AUDIO_NOTE,&format!("Канал: {} кГц / 40 мс · вход: {} · выход: {} · джиттер ≈{} мс. Смена микрофона выключает его.",
+                    s.codec.rate()/1000,rate(s.input_hz),rate(s.output_hz),s.jitter_ms));
+            }else{self.set(AUDIO_NOTE,"Смена микрофона выключает его. Включите вручную. При недоступном выводе используется устройство Windows по умолчанию.");}
+        }
         let selected_id=self.voice.as_ref().and_then(|v|v.selected);
         let peer=snapshot.and_then(|s|s.participants.iter().find(|p|Some(p.member.user_id)==selected_id&&p.member.user_id!=s.self_id));
         for id in [VOICE_PEER_TITLE,VOICE_PEER_MUTE,VOICE_SLIDER,VOICE_GAIN_TEXT]{
@@ -753,7 +764,6 @@ impl Panel {
         self.render_idle_roster();self.enable_controls();
     }
     unsafe fn voice_tick(&mut self){
-        self.media_tick();
         let Some(snapshot)=self.voice.as_ref().and_then(|v|v.call.as_ref()).map(Call::snapshot)else{return};
         if !snapshot.active{
             self.close_voice();
@@ -788,7 +798,7 @@ impl Panel {
         // Don't overwrite a pending text request or history status on every
         // roster/mic event; the persistent bar still shows the microphone.
         if self.voice_page || status_changed {
-            if !self.pending || snapshot.status!="Голос подключён." { self.status(snapshot.status); }
+            if !self.pending || snapshot.status!=snapshot.codec.ready_status() { self.status(snapshot.status); }
         }
         if let Some(view)=self.voice.as_mut(){view.last=Some(snapshot);}
         self.enable_controls();
@@ -1312,12 +1322,13 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             if legacy!=0 { DestroyWindow(legacy); }
             return 0;
         }
-        0x2 => { RENDER_CONTEXT.with(|c|c.set((false,false,false))); KillTimer(w,TIMER); KillTimer(w,VOICE_TIMER); PANEL.with(|p| { if let Ok(mut state)=p.try_borrow_mut() { state.take(); } }); return 0; }
+        0x2 => { RENDER_CONTEXT.with(|c|c.set((false,false,false))); KillTimer(w,TIMER); KillTimer(w,VOICE_TIMER); KillTimer(w,MEDIA_TIMER); PANEL.with(|p| { if let Ok(mut state)=p.try_borrow_mut() { state.take(); } }); return 0; }
         0x111 | 0x113 => {
             PANEL.with(|p| {
                 if let Ok(mut state)=p.try_borrow_mut() { if let Some(a)=state.as_mut() {
                     if msg==0x113 && wp==TIMER { a.tick(); }
                     else if msg==0x113 && wp==VOICE_TIMER { a.voice_tick(); }
+                    else if msg==0x113 && wp==MEDIA_TIMER { a.media_tick(); }
                     else if msg==0x111 { a.command((wp & 0xffff) as i32,wp>>16); }
                 } }
             }); return 0;
@@ -1606,7 +1617,7 @@ mod independent_voice_ui_tests {
             let key=p.voice.as_ref().unwrap().key;
             let target=Target::Camera(crate::video_camera::CameraInfo{name:"Synthetic camera".into(),key:"fixture-only".into()});
             let preview=Arc::new(Preview::fixture(target,Profile::Economy,Frame::from_bgrx(320,180,vec![32;320*180*4].into_boxed_slice()).unwrap()));
-            let roster=Roster{people:vec![Person{id:3,username:"alice".into()}],streams:vec![Stream{id:7,owner:3,kind:Kind::Camera,width:320,height:180,fps:2,control:false,controller:0}]};
+            let roster=Roster{people:vec![Person{id:3,username:"alice".into()}],streams:vec![Stream{id:7,owner:3,kind:Kind::Camera,width:320,height:180,fps:2,control:false,controller:0,profile:crate::video_codec::WireProfile::Legacy}]};
             let(call,probe)=MediaCall::fixture(key,3,roster,Some(preview.clone()));
             p.media.call=Some(call);p.media.key=Some(key);p.media.page=true;p.media.preview=Some(preview.clone());
             p.media_tick();assert!(probe.snapshot().active&&probe.snapshot().publishing==Some(7)&&visible(&p,MEDIA_STOP));
@@ -1832,9 +1843,9 @@ mod approved_theme_render {
         }else if mode==1||mode==2{
             let target=Target::Monitor{monitor:0,device:"Fixture display".into(),rect:Rect{left:0,top:0,right:640,bottom:360}};
             (Some(Arc::new(Preview::fixture(target,Profile::Economy,fixture_frame()))),
-                vec![Stream{id:7,owner:1,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0}])
+                vec![Stream{id:7,owner:1,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0,profile:crate::video_codec::WireProfile::Legacy}])
         }else{
-            (None,vec![Stream{id:7,owner:2,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0}])
+            (None,vec![Stream{id:7,owner:2,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0,profile:crate::video_codec::WireProfile::Legacy}])
         };
         let roster=Roster{people:vec![Person{id:1,username:"alex".into()},Person{id:2,username:"mira".into()}],streams};
         let(call,probe)=MediaCall::fixture(key,1,roster,if mode==1||mode==2{preview.clone()}else{None});

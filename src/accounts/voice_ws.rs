@@ -43,7 +43,7 @@ fn upgrade_status(status:u32)->Error {
         _=>Error::Protocol,
     }
 }
-unsafe fn exact_protocol(req:&Handle)->Result<(),Error> {
+unsafe fn exact_protocol(req:&Handle,protocol:&str)->Result<(),Error> {
     let name=wide("Sec-WebSocket-Protocol");
     let mut value=[0u16;80];
     let mut len=(value.len()*2) as u32;
@@ -51,7 +51,7 @@ unsafe fn exact_protocol(req:&Handle)->Result<(),Error> {
     check(WinHttpQueryHeaders(req.0,65535,name.as_ptr(),value.as_mut_ptr().cast(),&mut len,&mut index))?;
     if len%2!=0 || len as usize/2>value.len() {return Err(Error::Protocol)}
     let actual=String::from_utf16(&value[..len as usize/2]).map_err(|_|Error::Protocol)?;
-    if actual.trim_end_matches('\0')!=VOICE_SUBPROTOCOL {return Err(Error::Protocol)}
+    if actual.trim_end_matches('\0')!=protocol {return Err(Error::Protocol)}
     len=(value.len()*2) as u32;
     let duplicate=WinHttpQueryHeaders(req.0,65535,name.as_ptr(),value.as_mut_ptr().cast(),&mut len,&mut index);
     if duplicate!=0 || GetLastError()!=12150 {return Err(Error::Protocol)}
@@ -67,11 +67,11 @@ unsafe fn exact_protocol(req:&Handle)->Result<(),Error> {
 }
 fn authorization_headers(ticket:&VoiceTicket)->Secret {
     Secret(format!("Authorization: TaktVoice {}\r\nOrigin: {}\r\nX-Takt: 1\r\nSec-WebSocket-Protocol: {}\r\nCache-Control: no-store\r\n",
-        ticket.ticket.0,ticket.origin.text(),VOICE_SUBPROTOCOL))
+        ticket.ticket.0,ticket.origin.text(),voice_subprotocol(ticket.version)))
 }
 pub fn connect(ticket:VoiceTicket)->Result<(Sender,Receiver),Error> {
     if ticket.issued.elapsed()>=Duration::from_secs(15) {return Err(Error::VoiceTicket)}
-    let path=voice_path(ticket.key)?;
+    let path=voice_path(ticket.key)?;let protocol=voice_subprotocol(ticket.version);
     unsafe {
         let web=Handle::new(WinHttpOpen(wide("Takt Voice/1").as_ptr(),1,null(),null(),0))?;
         web.option(84,0x2000)?; // TLS 1.3 only
@@ -96,7 +96,7 @@ pub fn connect(ticket:VoiceTicket)->Result<(Sender,Receiver),Error> {
         let mut len=4u32;
         check(WinHttpQueryHeaders(req.0,19|0x2000_0000,null(),(&mut status as *mut u32).cast(),&mut len,null_mut()))?;
         if status!=101 { return Err(upgrade_status(status)); }
-        exact_protocol(&req)?;
+        exact_protocol(&req,protocol)?;
         let websocket=Handle::new(WinHttpWebSocketCompleteUpgrade(req.0,0))?;
         drop(req);
         let inner=Arc::new(Socket{websocket,_connection:conn,_session:web});
@@ -172,7 +172,7 @@ mod tests {
     use super::*;
     #[test] fn media_headers_are_same_origin_and_ticket_only(){
         let ticket=VoiceTicket{origin:Origin::parse("https://example.test:8443").unwrap(),ticket:Secret("a".repeat(43)),
-            key:ChannelKey{community:4,channel:5},self_id:7,issued:std::time::Instant::now()};
+            key:ChannelKey{community:4,channel:5},self_id:7,version:1,issued:std::time::Instant::now()};
         let header=authorization_headers(&ticket);
         assert!(header.0.starts_with("Authorization: TaktVoice "));
         assert!(header.0.contains("\r\nOrigin: https://example.test:8443\r\n"));

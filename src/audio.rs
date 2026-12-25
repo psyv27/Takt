@@ -423,6 +423,7 @@ pub fn capture_pcm(
 ) -> io::Result<()> {
     capture_pcm_on(None,enabled,gate_on,send)
 }
+#[cfg(test)]
 pub fn capture_pcm_on(choice:Option<&str>,enabled:impl Fn()->bool,gate_on:impl Fn()->bool,mut send:impl FnMut(Pcm))->io::Result<()>{
     capture_frames(false,Some(choice),enabled,gate_on,|samples,_|{send(*samples);Ok(())})
 }
@@ -496,27 +497,145 @@ impl Speaker {
         Ok(())
     }
 }
-// One output device for the already mixed account voice PCM. Each slot
-// belongs to WinMM until returned, never overwrite an in-flight buffer.
-pub struct PcmSpeaker(Device,Target);
-impl PcmSpeaker {
-    pub fn open_on(choice:Option<&str>)->io::Result<Self>{
-        let t=target(false,choice)?;
-        Device::open_target(false,false,&t,||true).map(|d|Self(d,t))
+// Versioned account voice uses a separate, stable variable-rate PCM ring.
+// Keep the private legacy GSM 8 kHz path untouched. Native 16k preferred for
+// wideband; allow common device rates through the explicit FIR resampler.
+use crate::audio_resample::{DcBlocker,Resampler};
+pub type VoicePcm=Vec<i16>;
+fn voice_format(rate:u32)->Format{
+    Format{tag:1,channels:1,hz:rate,avg:rate*2,align:2,bits:16,extra:0,samples:0}
+}
+fn rate_candidates(network:u32,input:bool)->[u32;5]{
+    if network==16000||input{[16000,48000,44100,32000,8000]}
+    else{[8000,16000,48000,44100,32000]}
+}
+struct VoiceSlot{hdr:std::cell::UnsafeCell<WaveHeader>,pcm:std::cell::UnsafeCell<Box<[i16]>>}
+struct VoiceDevice{input:bool,h:usize,ev:usize,slots:Vec<Box<VoiceSlot>>,index:usize,rate:u32}
+impl Drop for VoiceDevice{
+    fn drop(&mut self){unsafe{
+        if self.h!=0{
+            if self.input{waveInReset(self.h);}else{waveOutReset(self.h);}
+            for b in self.slots.drain(..){
+                let rc=if self.input{waveInUnprepareHeader(self.h,b.hdr.get(),HSIZE)}else{waveOutUnprepareHeader(self.h,b.hdr.get(),HSIZE)};
+                if rc!=0{std::mem::forget(b);}
+            }
+            if self.input{waveInClose(self.h);}else{waveOutClose(self.h);}
+        }
+        if self.ev!=0{CloseHandle(self.ev);}
+    }}
+}
+impl VoiceDevice{
+    fn open(input:bool,t:&Target,network:u32,enabled:&impl Fn()->bool)->io::Result<Self>{
+        if !enabled(){return Err(io::Error::other("Отменено"))}
+        let slot_count=if input{4}else{2}; // ≤80 ms queued account playback
+        let mut d=Self{input,h:0,ev:0,slots:Vec::with_capacity(slot_count),index:0,rate:0};
+        unsafe{
+            // Query format capability only; no device is opened before the
+            // user/roster capture gate and target validation.
+            for rate in rate_candidates(network,input){
+                let fmt=voice_format(rate);
+                let rc=if input{waveInOpen(std::ptr::null_mut(),t.id,&fmt,0,0,1)}
+                    else{waveOutOpen(std::ptr::null_mut(),t.id,&fmt,0,0,1)};
+                if rc==0{d.rate=rate;break}
+            }
+            if d.rate==0{return Err(io::Error::other("Нет поддерживаемого формата PCM"))}
+            if !enabled(){return Err(io::Error::other("Отменено"))}
+            let fmt=voice_format(d.rate);
+            if input{
+                d.ev=CreateEventW(0,0,0,null());if d.ev==0{return Err(io::Error::last_os_error())}
+                check(waveInOpen(&mut d.h,t.id,&fmt,d.ev,0,0x50000))?;
+            }else{check(waveOutOpen(&mut d.h,t.id,&fmt,0,0,0))?;}
+            if t.key.is_some(){
+                let mut id=MAPPER;
+                check(if input{waveInGetID(d.h,&mut id)}else{waveOutGetID(d.h,&mut id)})?;
+                if id!=t.id||!still_present(input,t){return Err(io::Error::other("Аудиоустройство изменилось"))}
+            }
+            if !enabled(){return Err(io::Error::other("Отменено"))}
+            let samples=(d.rate*40/1000) as usize;
+            for _ in 0..slot_count{
+                let b=Box::new(VoiceSlot{hdr:std::cell::UnsafeCell::new(zeroed()),pcm:std::cell::UnsafeCell::new(vec![0i16;samples].into_boxed_slice())});
+                let p=b.hdr.get();(*p).data=(&mut *b.pcm.get()).as_mut_ptr();(*p).len=(samples*2) as u32;
+                check(if input{waveInPrepareHeader(d.h,p,HSIZE)}else{waveOutPrepareHeader(d.h,p,HSIZE)})?;
+                d.slots.push(b);
+                if input{check(waveInAddBuffer(d.h,p,HSIZE))?;}
+            }
+            if input{
+                if !enabled(){return Err(io::Error::other("Отменено"))}
+                check(waveInStart(d.h))?;
+            }
+        }
+        Ok(d)
     }
-    pub fn available(&self)->bool{still_present(false,&self.1)}
-    pub fn play(&mut self, data: &Pcm) -> io::Result<()> {
-        let d = &mut self.0;
-        let s = &d.slots[d.index];
-        let p = s.hdr.get();
-        unsafe {
-            if read_volatile(addr_of!((*p).flags)) & 16 != 0 { return Ok(()); }
-            *s.pcm.get() = *data;
-            check(waveOutWrite(d.h, p, HSIZE))?;
+    fn advance(&mut self){self.index=(self.index+1)%self.slots.len();}
+}
+pub fn capture_voice_on(choice:Option<&str>,network:u32,enabled:impl Fn()->bool,mut on_rate:impl FnMut(u32),mut send:impl FnMut(VoicePcm))->io::Result<()>{
+    if !enabled(){return Ok(())}
+    let selected=target(true,choice)?;
+    if !enabled(){return Ok(())}
+    let mut d=VoiceDevice::open(true,&selected,network,&enabled)?;
+    let mut resample=Resampler::new(d.rate,network).ok_or_else(||io::Error::other("Неверный формат PCM"))?;
+    on_rate(d.rate);let mut dc=DcBlocker::new(network);
+    let mut checked=std::time::Instant::now();let mut tail=0u8;
+    while enabled(){
+        if checked.elapsed()>=std::time::Duration::from_millis(750){
+            checked=std::time::Instant::now();
+            if !still_present(true,&selected){return Err(io::Error::other("Микрофон отключён"))}
+        }
+        let slot=&d.slots[d.index];let p=slot.hdr.get();
+        unsafe{
+            if read_volatile(addr_of!((*p).flags))&1==0{
+                if WaitForSingleObject(d.ev,100)==u32::MAX{return Err(io::Error::last_os_error())}
+                continue
+            }
+            if (*p).recorded==(*p).len&&enabled(){
+                let samples=&*slot.pcm.get();
+                if let Some(mut frame)=resample.process(samples){
+                    dc.process(&mut frame);
+                    let power: i64=frame.iter().map(|&x|i64::from(x)*i64::from(x)).sum();
+                    let active=if power>180*180*frame.len() as i64{tail=8;true}else if tail>0{tail-=1;true}else{false};
+                    if active&&enabled(){send(frame);}
+                }
+            }
+            if !enabled(){break}
+            (*p).recorded=0;check(waveInAddBuffer(d.h,p,HSIZE))?;
         }
         d.advance();
-        Ok(())
     }
+    Ok(())
+}
+pub struct VoiceSpeaker{d:VoiceDevice,target:Target,resample:Resampler}
+impl VoiceSpeaker{
+    pub fn open_on(choice:Option<&str>,network:u32)->io::Result<Self>{
+        let t=target(false,choice)?;let d=VoiceDevice::open(false,&t,network,&||true)?;
+        let resample=Resampler::new(network,d.rate).ok_or_else(||io::Error::other("Неверный формат PCM"))?;
+        Ok(Self{d,target:t,resample})
+    }
+    pub fn available(&self)->bool{still_present(false,&self.target)}
+    pub fn rate(&self)->u32{self.d.rate}
+    pub fn play(&mut self,pcm:&[i16])->io::Result<bool>{
+        let d=&mut self.d;let slot=&d.slots[d.index];let p=slot.hdr.get();
+        unsafe{
+            if read_volatile(addr_of!((*p).flags))&16!=0{
+                // No stale backlog; resampler history must not bridge a gap.
+                self.resample.reset();return Ok(false)
+            }
+            let samples=self.resample.process(pcm).ok_or_else(||io::Error::other("Неверный PCM кадр"))?;
+            (&mut *slot.pcm.get()).copy_from_slice(&samples);
+            check(waveOutWrite(d.h,p,HSIZE))?;
+        }
+        d.advance();Ok(true)
+    }
+}
+#[test]fn account_voice_cancelled_prevents_any_device_open(){
+    capture_voice_on(Some("fixture-not-device"),16000,||false,|_|panic!("opened"),|_|panic!("captured")).unwrap();
+    assert_eq!(rate_candidates(16000,true)[0],16000);
+    // WAVE_FORMAT_QUERY: no capture/playback, only default capability.
+    unsafe{for rate in [8000,16000,48000]{
+        let f=voice_format(rate);
+        let i=waveInOpen(std::ptr::null_mut(),MAPPER,&f,0,0,1);
+        let o=waveOutOpen(std::ptr::null_mut(),MAPPER,&f,0,0,1);
+        println!("WinMM PCM {rate} Hz metadata query (0=supported): in {i}, out {o}");
+    }}
 }
 #[cfg(test)]
 pub fn silent_block() -> [u8; BLOCK] {

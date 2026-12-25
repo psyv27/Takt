@@ -116,7 +116,7 @@ const MAX_RAW: usize = 1920 * 1080 * 4;
 pub struct Frame { width: u32, height: u32, pixels: Box<[u8]> }
 impl Frame {
     pub fn from_bgrx(width: u32, height: u32, pixels: Box<[u8]>) -> Option<Self> {
-        if width == 0 || width > 1920 || height == 0 || height > 1080 { return None; }
+        if width == 0 || width > 1920 || height == 0 || height > 1920 { return None; }
         let need = width as usize * height as usize * 4;
         if need > MAX_RAW || pixels.len() != need { return None; }
         Some(Self { width, height, pixels })

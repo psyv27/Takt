@@ -104,7 +104,7 @@ pub fn list()->Result<Vec<CameraInfo>,CameraError>{
 }
 #[derive(Clone,Copy)] struct Spec{w:u32,h:u32,stride:i32}
 unsafe fn copy_sample(sample:P,spec:Spec)->Option<Frame>{
-    if sample.is_null()||spec.w==0||spec.h==0||spec.w>1920||spec.h>1080{return None}
+    if sample.is_null()||spec.w==0||spec.h==0||spec.w>1920||spec.h>1920||spec.w*spec.h>1920*1080{return None}
     let mut p=null_mut();
     if invoke!(sample,41,(*mut P),&mut p)<0{return None}
     let buffer=Com::new(p)?;
@@ -161,7 +161,7 @@ struct Source(Com);
 impl Drop for Source{fn drop(&mut self){unsafe{invoke!(self.0.0,12,());}}} // IMFMediaSource::Shutdown
 pub struct CameraReader{reader:Com,source:Source,state:Arc<CallbackState>,_platform:Platform}
 impl CameraReader{
-    pub fn open(info:&CameraInfo,want:(u32,u32),cancel:&AtomicBool)->Result<Self,CameraError>{
+    pub fn open(info:&CameraInfo,want:(u32,u32),desired_fps:u8,cancel:&AtomicBool)->Result<Self,CameraError>{
         if cancel.load(Ordering::Acquire){return Err("Камера отменена.")}
         let platform=Platform::start()?;
         unsafe{
@@ -184,9 +184,11 @@ impl CameraReader{
                 let mut p=null_mut();if invoke!(reader.0,5,(u32,u32,*mut P),FIRST_VIDEO,i,&mut p)<0{break}
                 let Some(t)=Com::new(p)else{continue};let Some(size)=get64(t.0,&SIZE)else{continue};
                 let(w,h)=((size>>32) as u32,size as u32);
-                if w==0||h==0||w>1920||h>1080{continue}
+                if w==0||h==0||w>1920||h>1920||w*h>1920*1080{continue}
                 let rate=get64(t.0,&RATE);
-                let score=u64::from(w.abs_diff(want.0))+u64::from(h.abs_diff(want.1))*2;
+                let native_fps=rate.map(|r|if r as u32>0{(r>>32) as u32/(r as u32)}else{0}).unwrap_or(0);
+                let slow=u32::from(desired_fps).saturating_sub(native_fps);
+                let score=u64::from(w.abs_diff(want.0))+u64::from(h.abs_diff(want.1))*2+u64::from(slow)*1000;
                 if best.as_ref().is_none_or(|b|score<b.0){best=Some((score,t,size,rate));}
             }
             let (_,native,size,rate)=best.ok_or("Нет поддерживаемого формата камеры.")?;
@@ -201,7 +203,7 @@ impl CameraReader{
             let got=Com::new(got).ok_or("Нет итогового формата камеры.")?;
             let size=get64(got.0,&SIZE).ok_or("Нет размера видео.")?;
             let(w,h)=((size>>32) as u32,size as u32);
-            if w==0||h==0||w>1920||h>1080{return Err("Слишком большой формат камеры.")}
+            if w==0||h==0||w>1920||h>1920||w*h>1920*1080{return Err("Слишком большой формат камеры.")}
             let stride=get32(got.0,&STRIDE).map(|v|v as i32).unwrap_or(-(w as i32*4));
             *state.spec.lock().unwrap()=Some(Spec{w,h,stride});
             if cancel.load(Ordering::Acquire){return Err("Камера отменена.")}

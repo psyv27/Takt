@@ -3,9 +3,28 @@
 use crate::screen::Frame;
 use std::{ffi::c_void,ptr::null_mut,slice,sync::OnceLock};
 
-pub const MAX_JPEG:usize=49_152;
-pub const MAX_DIM:u32=960;
-pub const MAX_PIXELS:u32=518_400;
+pub const MAX_JPEG:usize=98_304;
+pub const MAX_DIM:u32=1280;
+pub const MAX_PIXELS:u32=921_600;
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum WireProfile{#[default] Legacy,Motion,Screen}
+impl WireProfile{
+    pub fn text(self)->&'static str{match self{Self::Legacy=>"legacy",Self::Motion=>"motion",Self::Screen=>"screen"}}
+    pub fn parse(s:&str)->Option<Self>{match s{"legacy"=>Some(Self::Legacy),"motion"=>Some(Self::Motion),"screen"=>Some(Self::Screen),_=>None}}
+    pub fn limits(self)->(u32,u32,u8,usize,u32){
+        match self{
+            Self::Legacy=>(960,518_400,5,49_152,80*1024),
+            Self::Motion=>(960,518_400,12,65_536,160*1024),
+            Self::Screen=>(1280,921_600,8,98_304,160*1024),
+        }
+    }
+    pub fn dimensions(self,w:u32,h:u32)->bool{
+        let(dim,area,_,_,_)=self.limits();w>0&&h>0&&w<=dim&&h<=dim&&w.checked_mul(h).is_some_and(|a|a<=area)
+    }
+    pub fn max_jpeg(self)->usize{self.limits().3}
+    pub fn max_fps(self)->u8{self.limits().2}
+    pub fn rate(self)->u32{self.limits().4}
+}
 pub fn dimensions_ok(w:u32,h:u32)->bool{w>0&&h>0&&w<=MAX_DIM&&h<=MAX_DIM&&w.checked_mul(h).is_some_and(|n|n<=MAX_PIXELS)}
 pub fn jpeg_dimensions(bytes:&[u8])->Option<(u32,u32)> {
     if !(12..=MAX_JPEG).contains(&bytes.len())||bytes[..2]!=[0xff,0xd8]||bytes[bytes.len()-2..]!=[0xff,0xd9]{return None}
@@ -147,9 +166,25 @@ pub fn fit(w:u32,h:u32,max_w:u32,max_h:u32)->Option<(u32,u32)>{
 pub fn resize(frame:&Frame,w:u32,h:u32)->Option<Frame>{
     if !dimensions_ok(w,h){return None}
     let (sw,sh)=frame.dimensions();let mut data=vec![0u8;(w*h*4) as usize];
-    for y in 0..h{let sy=y*sh/h;for x in 0..w{let sx=x*sw/w;let a=((sy*sw+sx)*4) as usize;let b=((y*w+x)*4) as usize;
-        data[b..b+4].copy_from_slice(&frame.pixels()[a..a+4]);
-    }}
+    // Pixel-area averaging, not point sampling. Preserve fine camera detail
+    // without introducing aliasing when reducing a native 1080p source.
+    let denom=u64::from(sw)*u64::from(sh);
+    for y in 0..h{
+        let y0=y*sh;let y1=(y+1)*sh;
+        for x in 0..w{
+            let x0=x*sw;let x1=(x+1)*sw;let mut sum=[0u64;3];
+            for sy in y0/h..y1.div_ceil(h){
+                let wy=y1.min((sy+1)*h)-y0.max(sy*h);
+                for sx in x0/w..x1.div_ceil(w){
+                    let wx=x1.min((sx+1)*w)-x0.max(sx*w);let weight=u64::from(wx)*u64::from(wy);
+                    let a=((sy*sw+sx)*4) as usize;
+                    for k in 0..3{sum[k]+=u64::from(frame.pixels()[a+k])*weight;}
+                }
+            }
+            let b=((y*w+x)*4) as usize;
+            for k in 0..3{data[b+k]=((sum[k]+denom/2)/denom) as u8;}
+        }
+    }
     Frame::from_bgrx(w,h,data.into_boxed_slice())
 }
 #[cfg(test)]
@@ -162,7 +197,18 @@ mod tests{
         assert_eq!(jpeg_dimensions(&jpeg),Some((320,180)));assert!(jpeg.len()<MAX_JPEG);
         let decoded=decode(&jpeg,(320,180)).unwrap();assert_eq!(decoded.dimensions(),(320,180));
         assert!(decode(&jpeg,(960,540)).is_none());assert!(jpeg_dimensions(&jpeg[..jpeg.len()-1]).is_none());
-        assert!(!dimensions_ok(961,540));assert!(!dimensions_ok(960,960));
+        assert!(!WireProfile::Legacy.dimensions(961,540));assert!(!WireProfile::Motion.dimensions(960,960));
+        assert!(WireProfile::Screen.dimensions(720,1280));assert!(!WireProfile::Screen.dimensions(1280,721));
         assert_eq!(fit(1920,1080,960,540),Some((960,540)));
     }
+    #[test]fn area_scaling_removes_checker_alias_and_preserves_portrait(){
+        let mut raw=vec![0u8;8*8*4];
+        for y in 0..8{for x in 0..8{let p=(y*8+x)*4;let v=if (x+y)%2==0{0}else{255};raw[p..p+3].fill(v);}}
+        let frame=Frame::from_bgrx(8,8,raw.into_boxed_slice()).unwrap();
+        let small=resize(&frame,4,4).unwrap();assert!(small.pixels().chunks_exact(4).all(|v|v[0]==128&&v[1]==128&&v[2]==128));
+        let portrait=Frame::from_bgrx(720,1280,vec![80;720*1280*4].into_boxed_slice()).unwrap();
+        let jpeg=encode(&portrait,65).unwrap();assert_eq!(jpeg_dimensions(&jpeg),Some((720,1280)));
+        assert!(decode(&jpeg,(720,1280)).is_some());
+    }
+
 }

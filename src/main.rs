@@ -3,6 +3,7 @@
 compile_error!("Build Takt for Windows x64.");
 
 mod audio;
+mod audio_resample;
 mod voice_protocol;
 mod group_voice;
 mod account_json;
@@ -14,6 +15,7 @@ mod network;
 #[allow(dead_code)]
 mod screen;
 mod video_codec;
+mod video_quality;
 mod video_camera;
 mod video_capture;
 mod media_protocol;

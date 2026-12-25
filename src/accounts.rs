@@ -96,7 +96,7 @@ pub enum Error {
     Session, InvalidRequest, NameTaken, BadLogin, Forbidden, NotFound,
     Limited, ActionLimited, MessageLimited, HistoryLimited, Busy, InvalidInvite, AlreadyMember,
     LimitReached, InvalidMessage, Entropy, NonceConflict, MessageExpired, Other,
-    VoiceTicket, VoiceBusy, VoiceLimited, VoiceUnavailable,
+    VoiceTicket, VoiceBusy, VoiceLimited, VoiceUnavailable, UnsupportedMediaVersion,
 }
 impl Error {
     pub fn message(self) -> &'static str {
@@ -128,6 +128,7 @@ impl Error {
             Self::VoiceTicket => "Голосовой билет истёк или недействителен. Войдите в канал снова.",
             Self::VoiceBusy => "Вы уже в голосовом канале или канал заполнен.",
             Self::VoiceLimited => "Превышен лимит голосового сервера. Повторите позже.",
+            Self::UnsupportedMediaVersion => "Версия медиа не поддерживается.",
             Self::VoiceUnavailable => "Голосовой сервер пока недоступен.",
         }
     }
@@ -185,6 +186,11 @@ fn read_session_cookie(header: &str) -> Result<Secret, Error> {
     Ok(Secret(token.to_owned()))
 }
 
+fn unsupported_ticket_version(path:&str,body:Option<&str>,status:u32,json:&Json)->bool{
+    status==400&&body==Some(r#"{"version":2}"#)&&
+        (path.ends_with("/voice-ticket")||path.ends_with("/media-ticket"))&&
+        json.get("error").and_then(Json::text)==Some("invalid_request")
+}
 struct Response { json: Json, cookie: Option<Secret> }
 
 fn request(origin: &Origin, path: &str, body: Option<&str>, cookie: Option<&Secret>, want_cookie: bool) -> Result<Response, Error> {
@@ -260,12 +266,15 @@ fn request(origin: &Origin, path: &str, body: Option<&str>, cookie: Option<&Secr
             data.extend_from_slice(&buf[..read as usize]);
         }
         let parsed = account_json::parse(&data);
-        if path.ends_with("/voice-ticket") {
+        if path.ends_with("/voice-ticket")||path.ends_with("/media-ticket") {
             for b in &mut data { std::ptr::write_volatile(b, 0); }
             for b in &mut buf { std::ptr::write_volatile(b, 0); }
         }
         let json = parsed.ok_or(Error::Protocol)?;
-        if status != 200 { return Err(Error::from_response(status, &json)); }
+        if status != 200 {
+            if unsupported_ticket_version(path,body,status,&json){return Err(Error::UnsupportedMediaVersion)}
+            return Err(Error::from_response(status, &json));
+        }
         Ok(Response { json, cookie: session_cookie })
     }
 }
@@ -283,6 +292,8 @@ pub struct ChannelKey { pub community: u64, pub channel: u64 }
 
 pub const MESSAGE_LIMIT: usize = 500;
 pub const VOICE_SUBPROTOCOL: &str = "takt.voice.pcmu.v1";
+pub const VOICE_SUBPROTOCOL_V2:&str="takt.voice.pcmu16.v2";
+pub fn voice_subprotocol(version:u8)->&'static str{if version==2{VOICE_SUBPROTOCOL_V2}else{VOICE_SUBPROTOCOL}}
 fn voice_path(key: ChannelKey) -> Result<String, Error> {
     if !valid_id(key.community) || !valid_id(key.channel) { return Err(Error::InvalidRequest); }
     Ok(format!("/api/communities/{}/channels/{}/voice",key.community,key.channel))
@@ -292,6 +303,7 @@ pub struct VoiceTicket {
     ticket: Secret,
     pub key: ChannelKey,
     pub self_id: u64,
+    pub version:u8,
     issued: std::time::Instant,
 }
 mod voice_ws;
@@ -300,15 +312,35 @@ pub use voice_ws::{Incoming as VoiceIncoming, Sender as VoiceSender, connect as 
 pub use voice_ws::Receiver as VoiceReceiver;
 
 pub const MEDIA_SUBPROTOCOL:&str="takt.media.jpeg.v1";
+pub const MEDIA_SUBPROTOCOL_V2:&str="takt.media.jpeg.v2";
+pub fn media_subprotocol(version:u8)->&'static str{if version==2{MEDIA_SUBPROTOCOL_V2}else{MEDIA_SUBPROTOCOL}}
 fn media_path(key:ChannelKey)->Result<String,Error>{
     if !valid_id(key.community)||!valid_id(key.channel){return Err(Error::InvalidRequest)}
     Ok(format!("/api/communities/{}/channels/{}/media",key.community,key.channel))
 }
-pub struct MediaTicket{origin:Origin,ticket:Secret,pub key:ChannelKey,pub self_id:u64,issued:std::time::Instant}
+pub struct MediaTicket{origin:Origin,ticket:Secret,pub key:ChannelKey,pub self_id:u64,pub version:u8,issued:std::time::Instant}
 mod media_ws;
 pub use media_ws::{Incoming as MediaIncoming,Sender as MediaSender,connect as media_connect};
 #[cfg(test)] pub use media_ws::Receiver as MediaReceiver;
 
+// Retry with a fresh v1 ticket only after an explicit old-server 400
+// invalid_request on the v2 ticket POST. Never downgrade on TLS/auth/rate,
+// transport, wrong subprotocol, or malformed success.
+fn negotiate_ticket(prefer_v2:bool,mut post:impl FnMut(&str)->Result<Json,Error>)->Result<(Secret,std::time::Instant,u8),Error>{
+    let mut version=if prefer_v2{2}else{1};
+    let mut issued=std::time::Instant::now();
+    let mut response=post(if version==2{r#"{"version":2}"#}else{"{}"});
+    if version==2&&matches!(response,Err(Error::UnsupportedMediaVersion)){
+        version=1;issued=std::time::Instant::now();response=post("{}");
+    }
+    let Json::Object(mut object)=response? else{return Err(Error::Protocol)};
+    let Some(Json::Text(ticket))=object.remove("ticket")else{return Err(Error::Protocol)};
+    let ticket=Secret(ticket);
+    if !valid_token(&ticket.0)||object.get("expiresIn").and_then(Json::number)!=Some(15)||
+        (version==2&&(object.len()!=2||object.get("version").and_then(Json::number)!=Some(2)))||
+        (version==1&&object.len()!=1){return Err(Error::Protocol)}
+    Ok((ticket,issued,version))
+}
 pub const HISTORY_LIMIT: usize = 50;
 
 pub struct Message {
@@ -468,28 +500,23 @@ impl Session {
         if r.get("communityId").and_then(Json::number)!=Some(selected) { return Err(Error::Protocol); }
         Ok(())
     }
-    pub fn voice_ticket(&self,key:ChannelKey)->Result<VoiceTicket,Error> {
-        let path = format!("{}-ticket", voice_path(key)?);
-        let issued=std::time::Instant::now();
-        let result=request(&self.origin,&path,Some("{}"),Some(&self.token),false)?;
-        let Json::Object(mut object)=result.json else {return Err(Error::Protocol)};
-        let Some(Json::Text(ticket))=object.remove("ticket") else {return Err(Error::Protocol)};
-        let ticket=Secret(ticket);
-        if !valid_token(&ticket.0) || object.get("expiresIn").and_then(Json::number)!=Some(15) {
-            return Err(Error::Protocol)
-        }
-        Ok(VoiceTicket{origin:self.origin.clone(),ticket,key,self_id:self.user.id,issued})
+    fn request_versioned_ticket(&self,path:&str,prefer_v2:bool)->Result<(Secret,std::time::Instant,u8),Error>{
+        negotiate_ticket(prefer_v2,|body|request(&self.origin,path,Some(body),Some(&self.token),false).map(|r|r.json))
     }
-    pub fn media_ticket(&self,key:ChannelKey)->Result<MediaTicket,Error>{
+    fn voice_ticket_mode(&self,key:ChannelKey,prefer_v2:bool)->Result<VoiceTicket,Error>{
+        let path=format!("{}-ticket",voice_path(key)?);
+        let(ticket,issued,version)=self.request_versioned_ticket(&path,prefer_v2)?;
+        Ok(VoiceTicket{origin:self.origin.clone(),ticket,key,self_id:self.user.id,issued,version})
+    }
+    pub fn voice_ticket(&self,key:ChannelKey)->Result<VoiceTicket,Error>{self.voice_ticket_mode(key,true)}
+    #[cfg(test)] pub fn voice_ticket_v1(&self,key:ChannelKey)->Result<VoiceTicket,Error>{self.voice_ticket_mode(key,false)}
+    fn media_ticket_mode(&self,key:ChannelKey,prefer_v2:bool)->Result<MediaTicket,Error>{
         let path=format!("{}-ticket",media_path(key)?);
-        let issued=std::time::Instant::now();
-        let result=request(&self.origin,&path,Some("{}"),Some(&self.token),false)?;
-        let Json::Object(mut object)=result.json else{return Err(Error::Protocol)};
-        let Some(Json::Text(ticket))=object.remove("ticket")else{return Err(Error::Protocol)};
-        let ticket=Secret(ticket);
-        if !valid_token(&ticket.0)||object.get("expiresIn").and_then(Json::number)!=Some(15)||object.len()!=1{return Err(Error::Protocol)}
-        Ok(MediaTicket{origin:self.origin.clone(),ticket,key,self_id:self.user.id,issued})
+        let(ticket,issued,version)=self.request_versioned_ticket(&path,prefer_v2)?;
+        Ok(MediaTicket{origin:self.origin.clone(),ticket,key,self_id:self.user.id,issued,version})
     }
+    pub fn media_ticket(&self,key:ChannelKey)->Result<MediaTicket,Error>{self.media_ticket_mode(key,true)}
+    #[cfg(test)] pub fn media_ticket_v1(&self,key:ChannelKey)->Result<MediaTicket,Error>{self.media_ticket_mode(key,false)}
     pub fn messages(&self,key:ChannelKey)->Result<Vec<Message>,Error> {
         history(&self.get(&message_path(key)?)?)
     }
@@ -591,4 +618,20 @@ mod tests {
             assert_eq!(Error::from_response(status,&j),expected);
         }
     }
+    #[test] fn exact_ticket_fallback_and_strict_version(){
+        let path="/api/communities/1/channels/2/voice-ticket";
+        let invalid=account_json::parse(br#"{"error":"invalid_request"}"#).unwrap();
+        assert!(unsupported_ticket_version(path,Some(r#"{"version":2}"#),400,&invalid));
+        for status in [401,403,404,413,415,429,503]{assert!(!unsupported_ticket_version(path,Some(r#"{"version":2}"#),status,&invalid));}
+        let make=|version:Option<u8>|account_json::parse(format!(r#"{{"ticket":"{}","expiresIn":15{}}}"#,"a".repeat(43),version.map(|v|format!(r#","version":{v}"#)).unwrap_or_default()).as_bytes()).unwrap();
+        let mut calls=Vec::new();
+        let (_,_,v)=negotiate_ticket(true,|body|{calls.push(body.to_owned());if calls.len()==1{Err(Error::UnsupportedMediaVersion)}else{Ok(make(None))}}).unwrap();
+        assert_eq!(v,1);assert_eq!(calls,[r#"{"version":2}"#,"{}"]);
+        assert_eq!(negotiate_ticket(true,|_|Ok(make(Some(2)))).unwrap().2,2);
+        assert!(matches!(negotiate_ticket(true,|_|Ok(make(None))),Err(Error::Protocol)));
+        for err in [Error::InvalidRequest,Error::Session,Error::Limited,Error::Transport,Error::NotFound]{
+            let mut n=0;assert!(negotiate_ticket(true,|_|{n+=1;Err(err)}).is_err());assert_eq!(n,1);
+        }
+    }
+
 }

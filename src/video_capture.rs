@@ -20,13 +20,39 @@ impl Target{
     pub fn size(&self)->Option<(u32,u32)>{match self{Self::Camera(_)=>None,Self::Monitor{rect,..}=>rect_size(*rect),Self::Window{width,height,..}=>Some((*width,*height))}}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Profile{Auto,Economy,Balanced,High}
+pub enum Profile{Auto,Economy,Balanced,High,Compatibility}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Plan{pub width:u32,pub height:u32,pub fps:u8,pub kbps:u32,pub wire:video_codec::WireProfile}
 impl Profile{
-    pub fn next(self)->Self{match self{Self::Auto=>Self::Economy,Self::Economy=>Self::Balanced,Self::Balanced=>Self::High,Self::High=>Self::Auto}}
-    pub fn caps(self)->(u32,u32,u8,u32){match self{
-        Self::Auto=>(640,360,4,480),Self::Economy=>(320,180,2,160),Self::Balanced=>(640,360,3,384),Self::High=>(960,540,5,620),
-    }}
-    pub fn label(self)->&'static str{match self{Self::Auto=>"Авто · до 360p/4 · 480 кбит/с",Self::Economy=>"Эконом · 180p/2 · 160 кбит/с",Self::Balanced=>"Баланс · 360p/3 · 384 кбит/с",Self::High=>"Детали · 540p/5 · 620 кбит/с"}}
+    pub fn next(self,version:u8)->Self{
+        if version==1{return match self{Self::Economy=>Self::Compatibility,_=>Self::Economy}}
+        match self{Self::Auto=>Self::Economy,Self::Economy=>Self::Balanced,Self::Balanced=>Self::High,Self::High=>Self::Compatibility,Self::Compatibility=>Self::Auto}
+    }
+    pub fn plan(self,version:u8,camera:bool)->Plan{
+        use video_codec::WireProfile::*;
+        let(w,h,fps,kbps,wire)=match (self,version,camera){
+            (Self::Economy,_,_)=>(320,180,3,256,Legacy),
+            (Self::Compatibility,_,_)|(_,1,_)=>(640,360,5,620,Legacy),
+            (Self::Auto,_,_)=>(640,360,8,960,Motion),
+            (Self::Balanced,_,_)=>(854,480,10,1150,Motion),
+            (Self::High,_,true)=>(960,540,12,1240,Motion),
+            (Self::High,_,false)=>(1280,720,8,1240,Screen),
+        };
+        Plan{width:w,height:h,fps,kbps,wire}
+    }
+    pub fn title(self,version:u8)->&'static str{
+        if version==1&&self!=Self::Economy{return "Совместимость";}
+        match self{Self::Auto=>"Авто · 360p/8",Self::Economy=>"Эконом · 180p/3",Self::Balanced=>"Плавно · 480p/10",Self::High=>"Детали · до 720p",Self::Compatibility=>"Совместимость"}
+    }
+    pub fn label(self,version:u8,camera:bool)->String{
+        let p=self.plan(version,camera);
+        format!("до {}p/{} кадр/с · {} кбит/с · {}",p.height,p.fps,p.kbps,if p.wire==video_codec::WireProfile::Legacy{"совместимо со старыми"}else{"только новые клиенты"})
+    }
+}
+fn fit_plan(w:u32,h:u32,p:Plan)->Option<(u32,u32)>{
+    let (bw,bh)=if h>w{(p.height,p.width)}else{(p.width,p.height)};
+    let size=video_codec::fit(w,h,bw,bh)?;
+    p.wire.dimensions(size.0,size.1).then_some(size)
 }
 #[repr(C)] struct MonitorEx{size:u32,monitor:Rect,work:Rect,flags:u32,device:[u16;32]}
 #[repr(C)] struct BitmapInfo{size:u32,width:i32,height:i32,planes:u16,bits:u16,compression:u32,image_size:u32,xppm:i32,yppm:i32,used:u32,important:u32,colors:[u32;1]}
@@ -154,51 +180,61 @@ fn capture_screen(target:&Target,size:(u32,u32))->Result<Frame,&'static str>{
     }
 }
 #[derive(Default)]
-struct Slot{latest:Option<Arc<Frame>>,done:bool,error:Option<&'static str>}
-pub struct Preview{cancel:Arc<AtomicBool>,slot:Arc<Mutex<Slot>>,pub profile:Profile,pub target:Target}
+struct Slot{latest:Option<Arc<Frame>>,done:bool,error:Option<&'static str>,fps_x10:u32}
+pub struct Preview{cancel:Arc<AtomicBool>,slot:Arc<Mutex<Slot>>,pub plan:Plan,pub target:Target}
 impl Preview{
     /// Local button only; caller must have selected target and shown the
     /// capture disclosure. No network here. A stopped generation cannot
     /// publish a late frame even if a driver completes slowly.
-    pub fn start(target:Target,profile:Profile)->Result<Self,&'static str>{
+    pub fn start(target:Target,profile:Profile,version:u8)->Result<Self,&'static str>{
+        let plan=profile.plan(version,target.camera());
         let cancel=Arc::new(AtomicBool::new(false));let slot=Arc::new(Mutex::new(Slot::default()));
         let c=cancel.clone();let s=slot.clone();let t=target.clone();
         thread::Builder::new().name("takt-video-capture".into()).spawn(move||{
-            let result=produce(&t,profile,&c,&s);
+            let result=produce(&t,plan,&c,&s);
             let mut state=s.lock().unwrap();state.latest=None;state.done=true;
             if !c.load(Ordering::Acquire){state.error=result.err();}
         }).map_err(|_|"Не удалось запустить захват.")?;
-        Ok(Self{cancel,slot,profile,target})
+        Ok(Self{cancel,slot,plan,target})
     }
     #[cfg(test)]
     pub fn fixture(target:Target,profile:Profile,frame:Frame)->Self{
-        Self{cancel:Arc::new(AtomicBool::new(false)),slot:Arc::new(Mutex::new(Slot{latest:Some(Arc::new(frame)),done:false,error:None})),profile,target}
+        Self{cancel:Arc::new(AtomicBool::new(false)),slot:Arc::new(Mutex::new(Slot{latest:Some(Arc::new(frame)),done:false,error:None,fps_x10:0})),plan:profile.plan(1,target.camera()),target}
     }
     pub fn stop(&self){self.cancel.store(true,Ordering::Release);self.slot.lock().unwrap().latest=None;}
     pub fn frame(&self)->Option<Arc<Frame>>{
         if self.cancel.load(Ordering::Acquire){return None}
         self.slot.lock().unwrap().latest.clone()
     }
+    pub fn fps_x10(&self)->u32{self.slot.lock().unwrap().fps_x10}
     pub fn done(&self)->bool{self.slot.lock().unwrap().done}
     pub fn error(&self)->Option<&'static str>{self.slot.lock().unwrap().error}
     pub fn stopping(&self)->bool{self.cancel.load(Ordering::Acquire)}
 }
 impl Drop for Preview{fn drop(&mut self){self.stop();}}
-fn produce(target:&Target,profile:Profile,cancel:&AtomicBool,slot:&Mutex<Slot>)->Result<(),&'static str>{
-    let(w,h,fps,_)=profile.caps();
-    let camera=if let Target::Camera(info)=target{Some(CameraReader::open(info,(w,h),cancel)?)}else{None};
-    let mut size=target.size().and_then(|(sw,sh)|video_codec::fit(sw,sh,w,h));
-    let period=Duration::from_millis(1000/u64::from(fps));
+fn produce(target:&Target,plan:Plan,cancel:&AtomicBool,slot:&Mutex<Slot>)->Result<(),&'static str>{
+    let camera=if let Target::Camera(info)=target{Some(CameraReader::open(info,(plan.width,plan.height),plan.fps,cancel)?)}else{None};
+    let mut size=target.size().and_then(|(sw,sh)|fit_plan(sw,sh,plan));
+    let period=Duration::from_secs_f64(1.0/f64::from(plan.fps));
+    let mut next=Instant::now();let mut measure=next;let mut frames=0u32;let mut fps_x10=0;
     while !cancel.load(Ordering::Acquire){
-        let begin=Instant::now();
         let frame=if let Some(camera)=&camera{
             let Some(raw)=camera.next(cancel)?else{break};
-            let (rw,rh)=raw.dimensions();let (ow,oh)=*size.get_or_insert(video_codec::fit(rw,rh,w,h).ok_or("Неверный размер камеры.")?);
+            let (rw,rh)=raw.dimensions();let (ow,oh)=*size.get_or_insert(fit_plan(rw,rh,plan).ok_or("Неверный размер камеры.")?);
             if (rw,rh)==(ow,oh){raw}else{video_codec::resize(&raw,ow,oh).ok_or("Ошибка масштабирования камеры.")?}
         }else{capture_screen(target,size.ok_or("Неверный размер источника.")?)?};
         if cancel.load(Ordering::Acquire){break}
-        if let Ok(mut s)=slot.try_lock(){if !cancel.load(Ordering::Acquire){s.latest=Some(Arc::new(frame));}}
-        while !cancel.load(Ordering::Acquire)&&begin.elapsed()<period{thread::sleep(Duration::from_millis(20));}
+        frames+=1;let now=Instant::now();if now.duration_since(measure)>=Duration::from_secs(1){
+            fps_x10=(frames as f64*10.0/now.duration_since(measure).as_secs_f64()).round() as u32;
+            frames=0;measure=now;
+        }
+        if let Ok(mut s)=slot.try_lock(){if !cancel.load(Ordering::Acquire){s.latest=Some(Arc::new(frame));s.fps_x10=fps_x10;}}
+        next+=period;if now>next+period{next=now+period;}
+        // Accurate 8/10/12 fps scheduling, without burst catch-up or a busy loop.
+        while !cancel.load(Ordering::Acquire){
+            let remaining=next.saturating_duration_since(Instant::now());if remaining==Duration::ZERO{break}
+            thread::sleep(remaining.min(Duration::from_millis(8)));
+        }
     }
     Ok(())
 }
@@ -208,8 +244,14 @@ mod tests{
     #[test]fn metadata_no_capture_and_profile_caps(){
         // Metadata only, never call Preview::start/capture_screen here.
         let targets=screens();println!("Screen/window chooser metadata count: {} (no captures)",targets.len());
-        for p in [Profile::Auto,Profile::Economy,Profile::Balanced,Profile::High]{
-            let(w,h,f,k)=p.caps();assert!(video_codec::dimensions_ok(w,h)&&f<=5&&k<=640);
+        for p in [Profile::Auto,Profile::Economy,Profile::Balanced,Profile::High,Profile::Compatibility]{
+            for version in [1,2]{for camera in [false,true]{
+                let p=p.plan(version,camera);
+                assert!(p.wire.dimensions(p.width,p.height)&&p.fps<=p.wire.max_fps()&&p.kbps*1000/8<=p.wire.rate());
+                if version==1{assert_eq!(p.wire,video_codec::WireProfile::Legacy);}
+                if camera{assert_ne!(p.wire,video_codec::WireProfile::Screen);}
+            }}
+
         }
         assert_eq!(rect_size(Rect{left:-1920,top:0,right:0,bottom:1080}),Some((1920,1080)));
     }
