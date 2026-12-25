@@ -1,99 +1,74 @@
-# Такт 0.2.0-alpha.4 · Ветка разработки accounts-v1
+# Takt
 
-Экспериментальная версия лёгкого голосового и текстового чата для двоих на Windows 10/11 x64. Продолжение исходной версии 0.1.0, архив которой сохранён отдельно. Нативное приложение Rust без браузерного интерфейса; сервер использует RustCrypto HMAC/SHA-256 и системный источник случайности. Клиент не требует установки службы. Сборка не подписана.
+Takt is a small chat app for Windows and Android. Join a community to exchange text messages across devices, or open a private room for a two-person voice call on Windows. This is an alpha for a closed pilot.
 
-## Новый этап: аккаунты и сообщества (в разработке)
+## Download
 
-В `accounts/` находится независимый от relay HTTPS-сервис на Node.js 24.15.0+ и SQLite. Он хранит аккаунты, сообщества, названия текстовых и голосовых каналов, членство, роли и одноразовые приглашения. Пароли проверяются через Argon2id, сессии ограничены и отзываются; единственный глобальный владелец устанавливается локально интерактивной командой, а не через публичную регистрацию.
+| Platform | Latest build | Installation |
+| --- | --- | --- |
+| Windows 10 or 11, x64 | [Download Takt for Windows](https://github.com/psyv27/Takt/releases/latest/download/Takt-Windows-x64.exe) | Save the portable EXE and open it. No installer or background service is required. |
+| Android 10 or later | [Download Takt for Android](https://github.com/psyv27/Takt/releases/latest/download/Takt-Android.apk) | Open the APK on your phone and review the Android installation prompt. |
 
-В текстовых каналах участники могут обмениваться сообщениями. Клиент запрашивает последние 50 сообщений. **Сервер хранит читаемый текст в SQLite**, а TLS защищает передачу. Сквозное шифрование личных комнат TKR2 действует отдельно. Групповой голос пока недоступен. Подробности приведены в [описании чата](COMMUNITY-CHAT.md).
+[All releases](https://github.com/psyv27/Takt/releases) · [SHA-256 checksums](https://github.com/psyv27/Takt/releases/latest/download/SHA256SUMS.txt) · [Build history](https://github.com/psyv27/Takt/actions)
 
-### Takt для Android
+Sign in to GitHub with access to this private repository before downloading. Use the EXE or APK under **Assets**. The source archives contain code. The Windows binary is unsigned. Check the Android signing note on each release before updating. A different signing key can require a fresh install, which clears local app data.
 
-[Исходники нативного клиента и инструкция по сборке](android/README.md) рассчитаны на Android 10 и новее. Сборка APK и проверка на телефоне пока не выполнены. Для мобильного браузера добавлена установка веб-приложения на главный экран. Обе версии используют один сервер Accounts. Для тестов с телефона предусмотрено [подключение по USB или локальной сети](deploy/ANDROID.md).
+## Choose how to connect
 
-Сервис аккаунтов в этой ветке не развёрнут публично. Не используйте тестовый сертификат или пробную SQLite-базу как рабочие. Для эксплуатации нужны отдельная база и системное доверие к сертификату, резервные копии и проверка доступа.
+- **Community text chat on Windows and Android** requires the HTTPS address of a Takt Accounts server. Ask your pilot organizer for the address and a community invitation. Sign in or register, join with the invitation, then open a text channel. The app shows the latest 50 messages. TLS protects messages in transit. The server stores readable text.
+- **Private rooms on Windows** work without an account. Both people need compatible builds. For Internet mode, the host enters the relay address and organizer key, creates a room, and shares only the invitation. The guest pastes the invitation and joins. For a local connection, select a shared LAN or VPN address instead.
 
-В исходниках нативного клиента добавлена отдельная кнопка «Аккаунт»: адрес HTTPS, вход/регистрация, выход, список сообществ и каналов, создание сообщества/каналов и принятие приглашения. Запросы обрабатываются в отдельном потоке через WinHTTP, с системной проверкой сертификата и TLS 1.3. Сессия хранится только в памяти процесса; гостевой режим не зависит от аккаунта. **Нативная сборка этой интеграции ещё не подтверждена**: см. текущий раздел в `TEST-REPORT.md`.
+The Accounts address and the relay address serve different purposes. A relay alone cannot provide Android chat. Group voice, screen sharing and remote control are not available in the current pilot.
 
-Веб-панель по адресу Accounts API поддерживает также управление участниками, ролями и приглашениями, блокировки аккаунтов, отзыв пользовательских сессий и журнал административных действий. Полная инструкция закрытого staging на Ubuntu: `deploy/ACCOUNTS.md`. Сертификат должен быть доверенным на клиенте; не отключайте проверку TLS ради подключения.
+## Your first Windows call
 
-Для передачи проверенного серверного кандидата оператору можно создать ZIP с фиксированным списком файлов, внутренним манифестом и внешним SHA-256:
+1. Send the single-use invitation privately. It contains a secret and expires after five minutes.
+2. Join voice when you are ready. The microphone starts muted. Use **Ctrl + Alt + M** if the shortcut is available, or click the microphone button.
+3. Leave voice to keep chatting, or leave the room to end the session. You will need a new invitation next time.
 
-```powershell
-New-Item -ItemType Directory -Path .\dist -Force
-.\scripts\package-accounts.ps1 -Release accounts-pilot-001 -OutputDirectory .\dist
-```
+Use headphones to prevent feedback. Voice uses the default Windows devices and narrowband GSM audio. If the start of quiet words gets cut off, disable silence suppression. Private room messages stay in memory. The experimental encrypted transport has not had an independent audit. Avoid using the pilot for sensitive conversations.
 
-Упаковщик не перезаписывает существующие выпуски, не включает секреты, SQLite, тестовую инфраструктуру, relay и нативные EXE. Это архив исходников Accounts для закрытой проверки, не готовый Windows-клиент и не автоматическое развёртывание.
+## Build from source
 
-## Как начать
+### Windows x64
 
-1. Распакуйте архив и откройте Takt.exe на обоих компьютерах. Используйте одну версию на обоих устройствах: новые интернет-приглашения начинаются с `takt2r2/`; локальные приглашения этой проверенной ветки — `takt2a2/`. Старые приглашения `takt1/`, промежуточные `takt2/` и интернет-приглашения `takt2r/` не совместимы.
-2. По умолчанию выбран режим «Через интернет». Создатель указывает адрес доступного сервера Takt (домен:порт) и скрытый ключ организатора, выданный администратором, нажимает «Создать комнату» и после регистрации копирует код. Друг вставляет приглашение целиком и входит без VPN или проброса портов на домашних ПК. Настройка адреса и ключ организатора нужны только создателю; приглашение уже содержит адрес для гостя, но не ключ организатора. Для проверки на одном ПК используйте `takt-relay 127.0.0.1:7443 --insecure-local-test` и тестовый ключ из 64 нулей; этот режим не предназначен для публичного сервера.
-3. Локальный режим остаётся как дополнительный вариант: в меню можно выбрать IPv4-адрес частной сети, VPN или loopback. Передавайте приглашение только другу по доверенному каналу; в нём содержится секретный ключ для одного входа (пять минут).
-4. Текстовые каналы «#общий» и «#игры» независимы от голосового подключения. Голос подключается отдельной кнопкой; при входе микрофон выключен. Выход из голоса сохраняет комнату и чат.
-5. Для выхода из общей комнаты используйте действие выхода из комнаты. Новая встреча требует приглашения.
-
-## Голос и игровой режим
-
-- Микрофон включается только при подключении к голосу. Ctrl + Alt + M переключает микрофон, если сочетание зарегистрировано и доступно. Для избежания акустической обратной связи при проверке на одном ПК не включайте оба микрофона.
-- Пропуск тишины прекращает отправку звуковых кадров в паузах. Если начало тихих фраз пропадает, можно его отключить. Эхоподавления нет: лучше пользоваться наушниками. Звук идёт через стандартные устройства Windows и системный GSM 6.10 по 8 кГц (узкополосная речь).
-- Игровой режим ограничивает ненужную перерисовку; это не обещание конкретной экономии ОЗУ или FPS. Замеры на реальных игровых ПК остаются обязательными.
-
-## Демонстрация экрана
-
-Внешний запуск «Быстрой поддержки» Microsoft удалён. Встроенная трансляция и управление компьютером пока не готовы. Исходник `src/screen.rs` содержит отдельный прототип для будущей версии 0.3: профили качества, логику адаптации к бюджету сети, ограниченную очередь кадра и одноразовый локальный захват с явным согласием. Он не подключён к интерфейсу, сети или рабочей сборке 0.2; модульные тесты включены в тестовую сборку. Это ещё не демонстрация экрана.
-
-## Ограничения и безопасность
-
-- Два участника: Интернет-режим через центральный TCP-ретранслятор или локальное прямое соединение. Оба клиента делают исходящие соединения к публично доступному адресу сервера, поэтому домашний VPN и проброс портов для интернет-режима не нужны. Развёрнутый пилотный relay и новый сервис аккаунтов — разные процессы; текущая разработка не изменяет публичный relay. В личных комнатах нет группового голоса, серверной истории или встроенного удалённого ввода. См. `deploy/RELAY.md`.
-- Программа не изменяет правила брандмауэра. Не отключайте брандмауэр и не открывайте порт роутера в интернет. При проблеме со звуком проверьте стандартное аудиоустройство, разрешение настольных приложений на микрофон и наличие кодека GSM в Windows.
-- Создание интернет-комнаты требует отдельного случайного 256-битного ключа организатора. Сервер проверяет HMAC-ответ на случайный вызов и не получает сам ключ по сети; ключ не включается в приглашения. Приглашение содержит независимый случайный ключ 256 бит. Для каждой стороны из ключа и случайных значений выводится отдельный ключ через HMAC-SHA-256; записи шифруются AES-256-GCM через Windows CNG. Это экспериментальный протокол без независимого аудита и прямой секретности. Для конфиденциальных разговоров пользуйтесь проверенным решением.
-- Сообщения личных комнат находятся в памяти текущего сеанса; аудио не записывается на диск. Скопированный код может остаться в буфере обмена. После использования замените его другим содержимым.
-- Счётчики приложения не включают заголовки TCP/IP, подтверждения, повторы и накладные расходы VPN. При непрерывной речи один GSM-кадр 40 мс занимает 65 байт; с оформлением протокола версии 0.2, 88 байт, или 7,92 МБ/ч в одном направлении до накладных расходов сети.
-
-## Сборка и проверка из исходников
-
-Комплексная проверка на Windows, без установки программ, изменения системы или подключения к боевому серверу:
-
-```powershell
-.\scripts\verify.ps1
-```
-
-Скрипт находит Node.js 24.15.0+ (или принимает `-NodePath`), запускает тесты аккаунтов и интеграционный тест перезапуска HTTPS-сервиса с временной базой. Если доступен `cargo` (или его путь указан через `-CargoPath`), он также выполняет штатные Rust-тесты и release-сборку с существующим кешем зависимостей. Для обязательной проверки нативной сборки используйте `-RequireClientBuild`: отсутствие `cargo` будет ошибкой, а не пропуском. Пропущенные аппаратные/ignored-тесты запускаются отдельно.
-
-Дополнительная экспериментальная проверка веб-интерфейса требует запуска отдельного headless Chromium/Chrome/Edge с тестовым профилем (не входит в обязательный набор):
-
-```powershell
-$env:TAKT_TEST_BROWSER = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
-node --test integration/browser.smoke.mjs
-```
-
-Для команды нужен именно Node.js 24.15.0+. Тест применяет только кратковременный loopback-сертификат и не добавляет его в системное хранилище. В среде текущей разработки оба браузера завершались при запуске crashpad до открытия страницы; прохождение сценария через браузер пока не подтверждено.
-
-На Windows x64 с установленным Rust и Windows GNU или MSVC toolchain:
+Install a stable Rust toolchain with the Windows linker and SDK. From the repository root, run:
 
 ```powershell
 cargo fetch --locked
-cargo test --release --offline --locked -- --nocapture
-cargo build --release --offline --locked --bins
+cargo test --locked --release -- --test-threads=1
+cargo build --locked --release --bin takt
 ```
 
-Результат `target\\release\\takt.exe` (если указан отдельный target, под соответствующей папкой). Для сборки и проверки отдельного серверного приложения на Linux:
+The portable client is written to `target/release/takt.exe`. The Accounts panel uses WinHTTP and needs system support for TLS 1.3 and a trusted server certificate. Some Windows 10 systems can only use the private-room features.
 
-```bash
-cargo fetch --locked
-cargo test --offline --locked --bin takt-relay
-cargo build --release --offline --locked --bin takt-relay
-./target/release/takt-relay 127.0.0.1:7443 --insecure-local-test
+### Android
+
+Open [android/](android/) as a Gradle project. Use JDK 17, Gradle 8.9 and Android SDK platform 35. Follow the [Android build guide](android/README.md) for a local debug APK. The mobile browser version can also be installed from a trusted HTTPS origin using the browser's home-screen option.
+
+### Servers and tests
+
+The Accounts service uses Node.js 24.15 or later, SQLite and Argon2id. The owner is initialized interactively. Registration cannot create a global owner. The service listens on loopback by default. For a phone test, use USB forwarding or explicitly select a private network address with a matching certificate.
+
+```sh
+node --test accounts/*.test.mjs integration/*.test.mjs
+cargo test --locked --bin takt-relay
+cargo build --locked --release --bin takt-relay
 ```
 
-Для отдельной проверки алгоритмов экрана на Linux:
+On Windows, `./scripts/verify.ps1 -RequireClientBuild` runs the server tests and the offline Rust build with cached dependencies. Hardware tests and browser checks are separate. See [test notes](TEST-REPORT.md), [community chat](COMMUNITY-CHAT.md), [Accounts deployment](deploy/ACCOUNTS.md), [phone setup](deploy/ANDROID.md) and [relay deployment](deploy/RELAY.md).
 
-```bash
-rustc --edition=2021 --test src/screen.rs -o screen-tests
-./screen-tests
-```
+## Automatic releases
 
-См. `TEST-REPORT.md` для проверок этой сборки. Для публичного подключения требуется размещение ретранслятора и тест из двух разных сетей. Испытания на двух Windows ПК и измерения FPS, ЦП и ОЗУ в игре ещё необходимы.
+The [release workflow](.github/workflows/releases.yml) builds both clients and runs the Accounts tests on pushes to `feature/accounts-v1` and, once integrated, `main`. Publication requires all three jobs to pass. Each release identifies its commit and includes the EXE, APK and a checksum file. Only the publishing job has write access to repository contents.
+
+For consistent Android updates, configure all four GitHub Actions secrets below. Keep a secure backup of the signing key outside the repository.
+
+| Secret | Value |
+| --- | --- |
+| `TAKT_ANDROID_KEYSTORE_BASE64` | Base64-encoded signing keystore |
+| `TAKT_ANDROID_KEY_ALIAS` | Alias of the private signing key |
+| `TAKT_ANDROID_STORE_PASSWORD` | Keystore password |
+| `TAKT_ANDROID_KEY_PASSWORD` | Key password |
+
+With no signing secrets, each run generates a temporary preview key and labels the release accordingly. Partial configuration fails the signing step. Release APKs trust system certificate authorities. Use a separate debug build for tests with a user-installed CA.

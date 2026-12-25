@@ -19,7 +19,14 @@ jobs:
           gradle-version: '8.9'
           cache-disabled: true
       - name: Install Android SDK components
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$manager" ]]; then
+            manager=$(find "$sdk/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)
+          fi
+          test -x "$manager"
+          "$manager" --sdk_root="$sdk" "platforms;android-35" "build-tools;35.0.0"
       - name: Test and build
         working-directory: android
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
