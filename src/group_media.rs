@@ -1,10 +1,26 @@
 //! Native media transport, separate from low-latency voice. One local
 //! source, one watched remote frame, bounded controls and latest-only JPEG.
 //! All capture stems from explicit UI preview; no server action can start it.
-use crate::{accounts::{self,ChannelKey,Error,MediaTicket,MediaSender,MediaIncoming},media_protocol::{self as wire,Control,Format,Kind,Request,Grant,Pointer,Stream,Roster},screen::Frame,video_capture::Preview,video_codec::{self,WireProfile},video_quality::{Adaptive,Stats,Window}};
+use crate::{accounts::{self,ChannelKey,Error,MediaTicket,MediaSender,MediaIncoming},media_protocol::{self as wire,Control,Format,Kind,Request,Grant,Pointer,Stream,Roster,DesktopGrant,DesktopEvent,DesktopInput},screen::Frame,video_capture::Preview,video_codec::{self,WireProfile},video_quality::{Adaptive,Stats,Window}};
 use std::{collections::VecDeque,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant}};
 
 const MAX_COMMANDS:usize=20;
+const DESKTOP_FRESH:Duration=Duration::from_millis(1100);
+const INPUT_FRESH:Duration=Duration::from_millis(200);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct DesktopStatus{pub grant:DesktopGrant,pub deadline:Instant,pub arm_deadline:Instant,pub armed:bool,pub arm_sent:bool}
+#[derive(Default)]
+struct DesktopState{
+    request:Option<(Request,Instant)>,approved:Option<(Request,Instant)>,
+    pending:Option<(u32,Option<u64>,Instant)>,grant:Option<DesktopStatus>,
+    received:VecDeque<(DesktopInput,Instant)>,outgoing:VecDeque<(DesktopGrant,u32,DesktopEvent,Instant)>,
+    last_seq:Option<u32>,next_seq:u32,last_move:Option<Instant>,sent_frame:Option<Instant>,rate:VecDeque<(Instant,DesktopEvent)>,
+}
+impl DesktopState{
+    fn engaged(&self)->bool{self.request.is_some()||self.approved.is_some()||self.pending.is_some()||self.grant.is_some()}
+    fn reset_permission(&mut self){self.request=None;self.approved=None;self.pending=None;self.grant=None;self.received.clear();self.outgoing.clear();self.last_seq=None;self.next_seq=0;self.last_move=None;self.rate.clear();}
+    fn frame_fresh(&self)->bool{self.sent_frame.is_some_and(|t|t.elapsed()<=DESKTOP_FRESH)}
+}
 const READY_TIMEOUT:Duration=Duration::from_secs(8);
 const PING_TIMEOUT:Duration=Duration::from_secs(20);
 const FRAME_AGE:Duration=Duration::from_secs(5);
@@ -17,6 +33,7 @@ pub struct Snapshot{
     pub watched:Option<u32>,pub remote:Option<Arc<Frame>>,
     pub request:Option<Request>,pub pending:bool,pub grant:Option<Grant>,pub pointer:Option<(u16,u16)>,
     pub sequence:u64,pub version:u8,pub tx:Option<Stats>,pub rx:Option<Stats>,
+    pub desktop_request:Option<Request>,pub desktop_pending:bool,pub desktop_owner_wait:bool,pub desktop_grant:Option<DesktopStatus> ,pub remote_fresh:bool,
 }
 struct State{
     key:ChannelKey,self_id:u64,ready:bool,roster:Roster,status:&'static str,sequence:u64,version:u8,tx:Option<Stats>,rx:Option<Stats>,
@@ -24,7 +41,7 @@ struct State{
     phase:Phase,source:Option<Arc<Preview>>,generation:u64,
     watch_wanted:Option<u32>,watched:Option<u32>,remote:Option<(Arc<Frame>,Instant)>,last_remote:Option<u32>,
     request:Option<(Request,Instant)>,approved:Option<Request>,pending:Option<(u32,Option<u64>,Instant)>,
-    grant:Option<(Grant,Instant)>,pointer:Option<(Pointer,Instant)>,last_pointer:Option<u32>,input_seq:u32,last_input:Option<Instant>,
+    desktop:DesktopState,grant:Option<(Grant,Instant)>,pointer:Option<(Pointer,Instant)>,last_pointer:Option<u32>,input_seq:u32,last_input:Option<Instant>,
 }
 impl State{
     #[cfg(test)] fn new(key:ChannelKey,id:u64)->Self{Self::new_version(key,id,1)}
@@ -33,7 +50,7 @@ impl State{
         Self{key,self_id:id,ready:false,version,tx:None,rx:None,roster:Roster{people:vec![],streams:vec![]},status:"Подключение к видео…",sequence:0,
             started:now,last_ping:now,commands:VecDeque::with_capacity(MAX_COMMANDS),pongs:VecDeque::with_capacity(4),
             phase:Phase::Idle,source:None,generation:0,watch_wanted:None,watched:None,remote:None,last_remote:None,
-            request:None,approved:None,pending:None,grant:None,pointer:None,last_pointer:None,input_seq:0,last_input:None}
+            request:None,approved:None,pending:None,desktop:DesktopState::default(),grant:None,pointer:None,last_pointer:None,input_seq:0,last_input:None}
     }
     fn changed(&mut self){self.sequence=self.sequence.wrapping_add(1);}
     fn status(&mut self,status:&'static str){self.status=status;self.changed();}
@@ -52,9 +69,31 @@ impl State{
             watched:self.watched,remote:self.remote.as_ref().filter(|(_,at)|at.elapsed()<FRAME_AGE).map(|(f,_)|f.clone()),
             request:self.request.as_ref().map(|(r,_)|r.clone()),pending:self.pending.is_some(),
             grant:self.grant.filter(|(_,at)|Instant::now()<*at).map(|(g,_)|g),
-            pointer:self.pointer.filter(|(_,at)|at.elapsed()<Duration::from_secs(2)).map(|(p,_)|(p.x,p.y)),sequence:self.sequence,version:self.version,tx:self.tx,rx:self.rx}
+            pointer:self.pointer.filter(|(_,at)|at.elapsed()<Duration::from_secs(2)).map(|(p,_)|(p.x,p.y)),sequence:self.sequence,version:self.version,tx:self.tx,rx:self.rx,
+            desktop_request:self.desktop.request.as_ref().map(|(r,_)|r.clone()),desktop_pending:self.desktop.pending.is_some()||self.desktop.approved.is_some(),desktop_owner_wait:self.desktop.approved.is_some(),
+            desktop_grant:self.desktop.grant.filter(|g|Instant::now()<g.deadline),
+            remote_fresh:self.remote.as_ref().is_some_and(|(_,at)|at.elapsed()<=DESKTOP_FRESH)}
+    }
+    fn clear_desktop(&mut self)->Result<(),Error>{
+        let incoming=self.desktop.request.take();
+        let grant=self.desktop.grant;
+        self.desktop.reset_permission();
+        if let Some(g)=grant{self.critical(wire::desktop_revoke(g.grant))?;}
+        if let Some((r,_))=incoming{self.critical(wire::desktop_answer(&r,false))?;}
+        self.changed();Ok(())
+    }
+    fn owner_desktop_ready(&self,g:DesktopGrant)->bool{
+        self.ready&&g.owner==self.self_id&&self.live().is_some_and(|(id,f)|id==g.stream&&f.desktop)&&
+            self.source.as_ref().is_some_and(|p|p.recent())&&self.desktop.frame_fresh()&&
+            self.stream(g.stream).is_some_and(|s|s.owner==g.owner&&s.desktop&&s.desktop_controller==g.controller&&s.desktop_armed)
+    }
+    fn viewer_desktop_ready(&self,g:DesktopGrant)->bool{
+        self.ready&&g.controller==self.self_id&&self.watched==Some(g.stream)&&
+            self.remote.as_ref().is_some_and(|(_,t)|t.elapsed()<=DESKTOP_FRESH)&&
+            self.stream(g.stream).is_some_and(|s|s.owner==g.owner&&s.desktop&&s.desktop_controller==g.controller&&s.desktop_armed)
     }
     fn clear_assistance(&mut self)->Result<(),Error>{
+        self.clear_desktop()?;
         // Local state is removed before notifying peers/server.
         let incoming=self.request.take();self.approved=None;self.pending=None;self.pointer=None;self.last_pointer=None;
         if let Some((g,_))=self.grant.take(){self.critical(wire::revoke(g))?;}
@@ -62,7 +101,7 @@ impl State{
         self.changed();Ok(())
     }
     fn stop_stream(&mut self)->Result<(),Error>{
-        self.generation=self.generation.wrapping_add(1);self.source=None;self.tx=None;
+        self.generation=self.generation.wrapping_add(1);self.source=None;self.tx=None;self.desktop.sent_frame=None;
         self.clear_assistance()?;
         match self.phase{
             Phase::Starting{format,..}=>self.phase=Phase::Starting{format,cancelled:true},
@@ -89,6 +128,12 @@ impl State{
                 self.grant=None;self.pointer=None;self.last_pointer=None;self.input_seq=0;self.changed();
             }
         }
+        if let Some(g)=self.desktop.grant{
+            if !r.streams.iter().any(|s|s.id==g.grant.stream&&s.owner==g.grant.owner&&s.desktop&&s.desktop_controller==g.grant.controller&&(!g.armed||s.desktop_armed)){
+                self.clear_desktop()?;
+            }
+        }
+        if self.desktop.request.as_ref().is_some_and(|(q,_)|!r.people.iter().any(|p|p.id==q.requester)){self.desktop.request=None;}
         if let Some((r0,_))=&self.request{if !r.people.iter().any(|p|p.id==r0.requester){self.request=None;}}
         if let Phase::Live{stream,..}=self.phase{
             if !r.streams.iter().any(|s|s.id==stream&&s.owner==self.self_id){
@@ -110,7 +155,7 @@ impl State{
             Control::Roster(r)=>{if !self.ready{return Err(Error::Protocol)}self.apply_roster(r)?;}
             Control::Started{stream,format}=>{
                 let Phase::Starting{format:f,cancelled}=self.phase else{return Err(Error::Protocol)};
-                if (format.kind,format.width,format.height,format.fps,format.profile)!=(f.kind,f.width,f.height,f.fps,f.profile){return Err(Error::Protocol)}
+                if (format.kind,format.width,format.height,format.fps,format.profile,format.desktop)!=(f.kind,f.width,f.height,f.fps,f.profile,f.desktop){return Err(Error::Protocol)}
                 if cancelled||self.source.is_none(){self.phase=Phase::Stopping(stream);self.critical(wire::stop(stream))?;}
                 else{self.phase=Phase::Live{stream,format:f};self.status("В эфире · видео доступно участникам.");}
             }
@@ -124,7 +169,7 @@ impl State{
             Control::Request(r)=>{
                 let valid=self.live().is_some_and(|(id,f)|id==r.stream&&f.kind==Kind::Screen&&f.control)&&
                     self.roster.people.iter().any(|p|p.id==r.requester&&p.username==r.name)&&r.requester!=self.self_id;
-                if !valid||self.request.is_some()||self.approved.is_some()||self.grant.is_some(){
+                if !valid||self.desktop.engaged()||self.request.is_some()||self.approved.is_some()||self.grant.is_some(){
                     self.critical(wire::answer(&r,false))?;
                 }else{self.request=Some((r,Instant::now()+Duration::from_secs(15)));self.status("Поступил запрос указателя.");}
             }
@@ -137,7 +182,7 @@ impl State{
                 let viewer_ok=g.controller==self.self_id&&self.watched==Some(g.stream)&&self.pending.is_some_and(|(s,_,_)|s==g.stream)&&
                     self.stream(g.stream).is_some_and(|s|s.owner==g.owner&&s.control&&s.kind==Kind::Screen);
                 self.approved=None;self.pending=None;
-                if owner_ok||viewer_ok{
+                if (owner_ok||viewer_ok)&&!self.desktop.engaged(){
                     self.grant=Some((g,Instant::now()+Duration::from_secs(u64::from(g.expires))));self.pointer=None;self.last_pointer=None;self.input_seq=0;self.last_input=None;
                     self.status("Указатель разрешён · только аннотация.");
                 }else{self.critical(wire::revoke(g))?;}
@@ -160,9 +205,64 @@ impl State{
                     self.last_pointer=Some(p.seq);self.pointer=Some((p,Instant::now()));self.changed();
                 }
             }
+            Control::DesktopRequest(r)=>{
+                let valid=self.version==3&&self.live().is_some_and(|(id,f)|id==r.stream&&f.desktop)&&
+                    self.source.as_ref().is_some_and(|p|p.recent())&&self.desktop.frame_fresh()&&
+                    r.requester!=self.self_id&&self.roster.people.iter().any(|p|p.id==r.requester&&p.username==r.name);
+                if !valid||self.desktop.engaged()||self.request.is_some()||self.approved.is_some()||self.pending.is_some()||self.grant.is_some(){
+                    self.critical(wire::desktop_answer(&r,false))?;
+                }else{self.desktop.request=Some((r,Instant::now()+Duration::from_secs(15)));self.status("Запрос управления мышью и клавиатурой.");}
+            }
+            Control::DesktopPending{stream,id}=>{
+                if let Some((wanted,_,at))=self.desktop.pending{if wanted==stream{self.desktop.pending=Some((stream,Some(id),at));self.changed();}}
+            }
+            Control::DesktopGranted(g)=>{
+                let now=Instant::now();
+                let owner=g.owner==self.self_id&&self.live().is_some_and(|(s,f)|s==g.stream&&f.desktop)&&
+                    self.desktop.approved.as_ref().is_some_and(|(r,at)|now<*at&&r.id==g.request&&r.stream==g.stream&&r.requester==g.controller);
+                let viewer=g.controller==self.self_id&&self.watched==Some(g.stream)&&
+                    self.desktop.pending.is_some_and(|(s,r,at)|now<at&&s==g.stream&&r==Some(g.request))&&
+                    self.stream(g.stream).is_some_and(|s|s.desktop&&s.owner==g.owner);
+                self.desktop.approved=None;self.desktop.pending=None;
+                if (owner||viewer)&&self.desktop.grant.is_none()&&self.grant.is_none(){
+                    self.desktop.grant=Some(DesktopStatus{grant:g,deadline:now+Duration::from_secs(60),arm_deadline:now+Duration::from_secs(12),armed:false,arm_sent:false});
+                    self.desktop.last_seq=None;self.desktop.next_seq=0;self.desktop.received.clear();self.desktop.outgoing.clear();self.status("Ожидаем локальное включение управления.");
+                }else{self.critical(wire::desktop_revoke(g))?;}
+            }
+            Control::DesktopArmed{stream,id,owner,controller,remaining}=>{
+                let now=Instant::now();
+                if let Some(mut g)=self.desktop.grant{
+                    if (g.grant.stream,g.grant.id,g.grant.owner,g.grant.controller)==(stream,id,owner,controller)&&
+                        now<g.arm_deadline&&now<g.deadline&&(owner!=self.self_id||g.arm_sent)&&!g.armed{
+                        g.deadline=g.deadline.min(now+Duration::from_secs(u64::from(remaining)));g.armed=true;self.desktop.grant=Some(g);self.status("Управление разрешено до окончания таймера.");
+                    }else{self.clear_desktop()?;}
+                }
+            }
+            Control::DesktopDenied{stream,id}=>{
+                let matches=self.desktop.request.as_ref().is_some_and(|(r,_)|r.stream==stream&&r.id==id)||
+                    self.desktop.approved.as_ref().is_some_and(|(r,_)|r.stream==stream&&r.id==id)||
+                    self.desktop.pending.is_some_and(|(s,r,_)|s==stream&&r.is_none_or(|r|r==id));
+                if matches{self.desktop.reset_permission();self.status("Запрос управления отклонён или истёк.");}
+            }
+            Control::DesktopRevoked{stream,id}=>{
+                if self.desktop.grant.is_some_and(|s|s.grant.stream==stream&&s.grant.id==id){
+                    self.desktop.reset_permission();self.status("Управление отключено.");
+                }
+            }
+            Control::DesktopInput(input)=>{
+                if self.desktop.grant.is_some_and(|g|g.armed&&Instant::now()<g.deadline&&g.grant.stream==input.stream&&
+                    g.grant.id==input.grant&&g.grant.controller==input.controller&&self.owner_desktop_ready(g.grant))&&
+                    self.desktop.last_seq.is_none_or(|n|input.seq>n)&&input.event.valid(){
+                    self.desktop.last_seq=Some(input.seq);
+                    // Never replay delayed motion; preserve ordered actions or revoke if overloaded.
+                    if matches!(input.event,DesktopEvent::Move(..))&&self.desktop.received.back().is_some_and(|(i,_)|matches!(i.event,DesktopEvent::Move(..))){self.desktop.received.pop_back();}
+                    if self.desktop.received.len()>=6{self.clear_desktop()?;}
+                    else{self.desktop.received.push_back((input,Instant::now()));}
+                }else if self.desktop.grant.is_some_and(|g|g.grant.id==input.grant&&g.grant.stream==input.stream){self.clear_desktop()?;}
+            }
             Control::Error(e)=>{
                 if matches!(self.phase,Phase::Starting{..}){self.phase=Phase::Idle;self.source=None;}
-                self.pending=None;self.approved=None;self.status(e);
+                self.pending=None;self.approved=None;self.clear_desktop()?;self.status(e);
             }
         }
         Ok(())
@@ -173,6 +273,11 @@ impl State{
         if self.request.as_ref().is_some_and(|(_,at)|now>=*at){if let Some((r,_))=self.request.take(){self.critical(wire::answer(&r,false))?;}self.changed();}
         if self.pending.is_some_and(|(_,_,at)|now>=at){self.pending=None;self.changed();}
         if self.grant.is_some_and(|(_,at)|now>=at){self.clear_assistance()?;self.status("Разрешение указателя истекло.");}
+        if self.desktop.request.as_ref().is_some_and(|(_,at)|now>=*at){self.clear_desktop()?;}
+        if self.desktop.approved.as_ref().is_some_and(|(_,at)|now>=*at)||self.desktop.pending.is_some_and(|(_,_,at)|now>=at){self.clear_desktop()?;}
+        if self.desktop.grant.is_some_and(|g|now>=g.deadline||!g.armed&&now>=g.arm_deadline||
+            (g.grant.owner==self.self_id&&(!self.desktop.frame_fresh()||self.source.as_ref().is_none_or(|p|!p.recent())))||
+            (g.grant.controller==self.self_id&&self.remote.as_ref().is_none_or(|(_,t)|t.elapsed()>DESKTOP_FRESH))){self.clear_desktop()?;self.status("Управление завершено: истёк срок или пропали свежие кадры.");}
         if self.remote.as_ref().is_some_and(|(_,at)|at.elapsed()>=FRAME_AGE){self.remote=None;self.rx=None;self.changed();}
         if self.pointer.is_some_and(|(_,at)|at.elapsed()>=Duration::from_secs(2)){self.pointer=None;self.changed();}
         Ok(())
@@ -184,7 +289,7 @@ impl Shared{
     fn stop(&self,status:&'static str){
         if self.alive.swap(false,Ordering::AcqRel){
             let mut s=self.state.lock().unwrap();if let Some(src)=s.source.take(){src.stop()}
-            s.phase=Phase::Idle;s.remote=None;s.pointer=None;s.grant=None;s.request=None;s.pending=None;s.commands.clear();s.status(status);
+            s.phase=Phase::Idle;s.remote=None;s.pointer=None;s.grant=None;s.request=None;s.pending=None;s.commands.clear();s.desktop.reset_permission();s.desktop.sent_frame=None;s.status(status);
         }
     }
 }
@@ -196,21 +301,24 @@ impl MediaCall{
         Ok(Self{shared})
     }
     pub fn snapshot(&self)->Snapshot{self.shared.state.lock().unwrap().snapshot(self.shared.active())}
-    pub fn publish(&self,source:Arc<Preview>)->bool{
+    pub fn publish(&self,source:Arc<Preview>,desktop_requested:bool)->bool{
         if !self.shared.active()||source.stopping(){return false}
         let Some(frame)=source.frame()else{return false};let (width,height)=frame.dimensions();let plan=source.plan;
-        let format=Format{kind:if source.target.camera(){Kind::Camera}else{Kind::Screen},width,height,fps:plan.fps,control:!source.target.camera(),profile:plan.wire};
+        let mut format=Format{kind:if source.target.camera(){Kind::Camera}else{Kind::Screen},width,height,fps:plan.fps,control:!source.target.camera(),profile:plan.wire,desktop:false};
         let mut s=self.shared.state.lock().unwrap();
         if !s.ready||s.phase!=Phase::Idle||!plan.wire.dimensions(width,height)||
             (s.version==1&&plan.wire!=WireProfile::Legacy){return false}
-        let version=s.version;if !s.enqueue(wire::start_for(version,format)){return false}
-        s.generation=s.generation.wrapping_add(1);s.source=Some(source);s.phase=Phase::Starting{format,cancelled:false};s.status("Ожидание разрешения начать эфир…");true
+        let version=s.version;
+        format.desktop=version==3&&desktop_requested&&source.target.single_full_monitor().is_some();
+        if desktop_requested&&!format.desktop{return false}
+        if !s.enqueue(wire::start_for(version,format)){return false}
+        s.generation=s.generation.wrapping_add(1);s.source=Some(source);s.desktop.sent_frame=None;s.phase=Phase::Starting{format,cancelled:false};s.status("Ожидание разрешения начать эфир…");true
     }
     pub fn stop_publish(&self){let result=self.shared.state.lock().unwrap().stop_stream();if result.is_err(){self.shared.stop("Видео остановлено.");}}
     pub fn watch(&self,stream:Option<u32>){let result=self.shared.state.lock().unwrap().watch(stream);if result.is_err(){self.shared.stop("Видео отключено.");}}
     pub fn request(&self)->bool{
         let mut s=self.shared.state.lock().unwrap();let Some(stream)=s.watched else{return false};
-        if !self.shared.active()||s.pending.is_some()||s.grant.is_some()||s.stream(stream).is_none_or(|v|!v.control||v.kind!=Kind::Screen){return false}
+        if !self.shared.active()||s.desktop.engaged()||s.pending.is_some()||s.grant.is_some()||s.stream(stream).is_none_or(|v|!v.control||v.kind!=Kind::Screen){return false}
         if !s.enqueue(wire::request(stream)){return false}s.pending=Some((stream,None,Instant::now()+Duration::from_secs(15)));s.status("Ожидание ответа владельца.");true
     }
     pub fn answer(&self,id:u64,allow:bool)->bool{
@@ -224,6 +332,68 @@ impl MediaCall{
         s.status(if allow{"Ожидание разрешения указателя…"}else{"Указатель запрещён."});true
     }
     pub fn revoke(&self){let result=self.shared.state.lock().unwrap().clear_assistance();if result.is_err(){self.shared.stop("Видео отключено.");}}
+    pub fn desktop_request(&self)->bool{
+        let mut s=self.shared.state.lock().unwrap();let Some(stream)=s.watched else{return false};
+        if !self.shared.active()||s.version!=3||s.desktop.engaged()||s.pending.is_some()||s.grant.is_some()||
+            s.stream(stream).is_none_or(|v|!v.desktop||v.desktop_controller!=0||v.controller!=0)||
+            s.remote.as_ref().is_none_or(|(_,t)|t.elapsed()>DESKTOP_FRESH){return false}
+        if !s.enqueue(wire::desktop_request(stream)){return false}
+        s.desktop.pending=Some((stream,None,Instant::now()+Duration::from_secs(15)));s.status("Запрос управления отправлен.");true
+    }
+    pub fn desktop_answer(&self,request_id:u64,allow:bool)->bool{
+        let mut s=self.shared.state.lock().unwrap();let Some((r,deadline))=s.desktop.request.take()else{return false};
+        if r.id!=request_id||Instant::now()>=deadline{s.changed();return false}
+        let allow=allow&&self.shared.active()&&s.live().is_some_and(|(id,f)|id==r.stream&&f.desktop)&&s.desktop.frame_fresh()&&
+            s.source.as_ref().is_some_and(|p|p.recent()&&p.target.single_full_monitor().is_some());
+        if !s.enqueue(wire::desktop_answer(&r,allow)){drop(s);self.shared.stop("Видео завершено.");return false}
+        if allow{s.desktop.approved=Some((r,deadline));}
+        s.status(if allow{"Включите управление локально на красной панели."}else{"Запрос управления отклонён."});allow
+    }
+    pub fn desktop_arm(&self,grant:DesktopGrant)->bool{
+        let mut s=self.shared.state.lock().unwrap();let Some(mut g)=s.desktop.grant else{return false};
+        if !self.shared.active()||g.grant!=grant||g.armed||g.arm_sent||grant.owner!=s.self_id||Instant::now()>=g.arm_deadline||
+            !s.live().is_some_and(|(id,f)|id==grant.stream&&f.desktop)||!s.desktop.frame_fresh()||
+            !s.source.as_ref().is_some_and(|p|p.recent()&&p.target.single_full_monitor().is_some()){return false}
+        if !s.enqueue(wire::desktop_arm(grant)){return false}
+        g.arm_sent=true;s.desktop.grant=Some(g);s.changed();true
+    }
+    pub fn desktop_revoke(&self){let result=self.shared.state.lock().unwrap().clear_desktop();if result.is_err(){self.shared.stop("Видео завершено.");}}
+    pub fn desktop_submit(&self,event:DesktopEvent)->bool{
+        let mut s=self.shared.state.lock().unwrap();let Some(g)=s.desktop.grant else{return false};
+        if !self.shared.active()||!g.armed||Instant::now()>=g.deadline||!s.viewer_desktop_ready(g.grant)||!event.valid(){return false}
+        let now=Instant::now();
+        if matches!(event,DesktopEvent::Move(..))&&s.desktop.last_move.is_some_and(|t|now.duration_since(t)<Duration::from_millis(45)){return false}
+        while s.desktop.rate.front().is_some_and(|(t,_)|now.duration_since(*t)>=Duration::from_secs(1)){s.desktop.rate.pop_front();}
+        let same=|e:DesktopEvent|match event{DesktopEvent::Move(..)=>matches!(e,DesktopEvent::Move(..)),DesktopEvent::Text(_)=>matches!(e,DesktopEvent::Text(_)),_=>!matches!(e,DesktopEvent::Move(..)|DesktopEvent::Text(_))};
+        let cap=match event{DesktopEvent::Move(..)=>22,DesktopEvent::Text(_)=>20,_=>8};
+        if s.desktop.outgoing.len()>=5||s.desktop.rate.len()>=40||s.desktop.rate.iter().filter(|(_,e)|same(*e)).count()>=cap{
+            if event.action(){let result=s.clear_desktop();drop(s);if result.is_err(){self.shared.stop("Видео завершено.");}}
+            return false
+        }
+        let seq=s.desktop.next_seq;let Some(next)=seq.checked_add(1)else{return false};
+        s.desktop.next_seq=next;
+        if matches!(event,DesktopEvent::Move(..)){
+            s.desktop.last_move=Some(now);
+            if s.desktop.outgoing.back().is_some_and(|(_,_,e,_)|matches!(e,DesktopEvent::Move(..))){s.desktop.outgoing.pop_back();}
+        }
+        s.desktop.rate.push_back((now,event));s.desktop.outgoing.push_back((g.grant,seq,event,now));true
+    }
+    /// UI thread only. One fresh input at a time; the transport never injects.
+    /// Revalidate exact lease + stream + current frames under lock just before
+    /// calling the local bound-window adapter. Any adapter refusal revokes.
+    pub fn desktop_consume(&self,g:DesktopGrant,mut apply:impl FnMut(DesktopEvent)->bool)->bool{
+        let mut s=self.shared.state.lock().unwrap();
+        if !self.shared.active()||!s.desktop.grant.is_some_and(|d|d.grant==g&&d.armed&&Instant::now()<d.deadline)||!s.owner_desktop_ready(g){return false}
+        let mut valid=true;
+        for _ in 0..3{
+            let Some((i,at))=s.desktop.received.pop_front()else{break};
+            if at.elapsed()>INPUT_FRESH||!self.shared.active()||!s.owner_desktop_ready(g)||!apply(i.event){valid=false;break}
+        }
+        if !valid{
+            let result=s.clear_desktop();drop(s);if result.is_err(){self.shared.stop("Видео завершено.");}
+        }
+        valid
+    }
     pub fn pointer(&self,x:u16,y:u16)->bool{
         let mut s=self.shared.state.lock().unwrap();
         let Some((g,at))=s.grant else{return false};
@@ -248,11 +418,14 @@ impl MediaProbe{
 #[cfg(test)]
 impl MediaCall{
     pub fn fixture(key:ChannelKey,self_id:u64,roster:Roster,preview:Option<Arc<Preview>>)->(Self,MediaProbe){
-        let mut state=State::new(key,self_id);state.receive(Control::Ready{key,self_id,roster,version:1}).unwrap();
+        Self::fixture_version(key,self_id,roster,preview,1)
+    }
+    pub fn fixture_version(key:ChannelKey,self_id:u64,roster:Roster,preview:Option<Arc<Preview>>,version:u8)->(Self,MediaProbe){
+        let mut state=State::new_version(key,self_id,version);state.receive(Control::Ready{key,self_id,roster,version}).unwrap();
         if let Some(preview)=preview{
             let stream=state.roster.streams.iter().find(|s|s.owner==self_id).expect("fixture own stream");
-            let f=Format{kind:stream.kind,width:stream.width,height:stream.height,fps:stream.fps,control:stream.control,profile:stream.profile};
-            state.phase=Phase::Live{stream:stream.id,format:f};state.source=Some(preview);state.status("В эфире · видео доступно участникам.");
+            let f=Format{kind:stream.kind,width:stream.width,height:stream.height,fps:stream.fps,control:stream.control,profile:stream.profile,desktop:stream.desktop};
+            state.desktop.sent_frame=Some(Instant::now());state.phase=Phase::Live{stream:stream.id,format:f};state.source=Some(preview);state.status("В эфире · видео доступно участникам.");
         }
         let shared=Arc::new(Shared{alive:AtomicBool::new(true),state:Mutex::new(state)});
         (Self{shared:shared.clone()},MediaProbe(shared))
@@ -264,12 +437,13 @@ fn send_loop(mut sender:MediaSender,shared:Arc<Shared>){
     let mut last_frame:Option<Arc<Frame>>=None;let mut adaptive:Option<Adaptive>=None;let mut stats=Window::new();
     let result=(||->Result<(),Error>{
         while shared.active(){
-            let (pongs,commands,live,expired)={
+            let (pongs,commands,desktop_out,live,expired)={
                 let mut s=shared.state.lock().unwrap();s.purge()?;
                 let expired=(!s.ready&&s.started.elapsed()>READY_TIMEOUT)||(s.ready&&s.last_ping.elapsed()>PING_TIMEOUT);
                 let pongs=s.pongs.drain(..).collect::<Vec<_>>();let commands=s.commands.drain(..).collect::<Vec<_>>();
                 let live=s.live().and_then(|(id,f)|s.source.as_ref().cloned().map(|src|(id,f,s.generation,src)));
-                (pongs,commands,live,expired)
+                let desktop_out=s.desktop.outgoing.drain(..).collect::<Vec<_>>();
+                (pongs,commands,desktop_out,live,expired)
             };
             if expired{return Err(Error::Transport)}
             for n in pongs{if shared.active(){sender.text(&format!(r#"{{"type":"pong","n":{n}}}"#))?;}}
@@ -279,20 +453,30 @@ fn send_loop(mut sender:MediaSender,shared:Arc<Shared>){
                 }
                 if shared.active(){sender.text(&cmd)?;}
             }
+            for (grant,seq,event,at) in desktop_out{
+                let valid={let s=shared.state.lock().unwrap();shared.active()&&at.elapsed()<=INPUT_FRESH&&
+                    s.desktop.grant.is_some_and(|g|g.grant==grant&&g.armed&&Instant::now()<g.deadline)&&s.viewer_desktop_ready(grant)};
+                if valid{sender.text(&wire::desktop_input(grant,seq,event))?;}
+                else if event.action(){
+                    let mut s=shared.state.lock().unwrap();if s.desktop.grant.is_some_and(|g|g.grant==grant){s.clear_desktop()?;}
+                }
+            }
             if let Some((stream,format,epoch,source))=live{
                 if generation!=epoch{
                     generation=epoch;seq=0;last_frame=None;adaptive=Some(Adaptive::new(source.plan));next=Instant::now();stats=Window::new();
                 }
                 let a=adaptive.as_mut().ok_or(Error::Protocol)?;
                 if Instant::now()>=next{
-                    if let Some(frame)=source.frame().filter(|f|last_frame.as_ref().is_none_or(|old|!Arc::ptr_eq(old,f))){
+                    if let Some((frame,captured))=source.frame_time().filter(|(f,_)|last_frame.as_ref().is_none_or(|old|!Arc::ptr_eq(old,f))){
                         last_frame=Some(frame.clone());let tick=Instant::now();
                         if let Some(encoded)=a.encode(&frame){
                             let allowed={let s=shared.state.lock().unwrap();
                                 shared.active()&&s.generation==epoch&&s.live()==Some((stream,format))&&!source.stopping()&&s.commands.is_empty()&&s.pongs.is_empty()};
                             if allowed{
                                 let packet=wire::client_frame_for(format.profile,stream,seq,&encoded.jpeg).ok_or(Error::Protocol)?;
-                                sender.binary(&packet)?;seq=seq.checked_add(1).ok_or(Error::Protocol)?;
+                                sender.binary(&packet)?;
+                                {let mut s=shared.state.lock().unwrap();if s.generation==epoch&&s.live()==Some((stream,format)){s.desktop.sent_frame=Some(captured);}}
+                                seq=seq.checked_add(1).ok_or(Error::Protocol)?;
                                 stats.frame(encoded.jpeg.len(),encoded.quality,encoded.elapsed);
                                 // Pace from completed write. Never burst or
                                 // accumulate old frames under network pressure.
@@ -358,11 +542,11 @@ fn run(ticket:MediaTicket,shared:Arc<Shared>){
 mod tests{
     use super::*;
     fn roster()->Roster{Roster{people:vec![wire::Person{id:1,username:"alice".into()},wire::Person{id:2,username:"bobby".into()}],
-        streams:vec![Stream{id:7,owner:1,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0,profile:crate::video_codec::WireProfile::Legacy}]}}
+        streams:vec![Stream{id:7,owner:1,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0,profile:crate::video_codec::WireProfile::Legacy,desktop:false,desktop_controller:0,desktop_armed:false}]}}
     #[test]fn pointer_requires_current_local_consent_and_stops_immediately(){
         let key=ChannelKey{community:1,channel:2};let mut s=State::new(key,1);
         s.receive(Control::Ready{key,self_id:1,roster:roster(),version:1}).unwrap();
-        let f=Format{kind:Kind::Screen,width:320,height:180,fps:2,control:true,profile:crate::video_codec::WireProfile::Legacy};
+        let f=Format{kind:Kind::Screen,width:320,height:180,fps:2,control:true,profile:crate::video_codec::WireProfile::Legacy,desktop:false};
         s.phase=Phase::Live{stream:7,format:f};
         let g=Grant{stream:7,id:9,owner:1,controller:2,expires:120};
         s.receive(Control::Granted(g)).unwrap();assert!(s.grant.is_none());assert!(s.commands.pop_back().unwrap().contains("revoke"));
@@ -376,10 +560,67 @@ mod tests{
         s.stop_stream().unwrap();assert!(s.grant.is_none()&&s.pointer.is_none()&&s.source.is_none());
         s.receive(Control::Pointer(Pointer{seq:2,..p})).unwrap();assert!(s.pointer.is_none());
     }
+    #[test]fn desktop_exact_local_lease_and_mock_adapter_fail_closed(){
+        use crate::video_capture::{Target,Profile};
+        use crate::win::Rect;
+        let key=ChannelKey{community:1,channel:2};let mut r=roster();r.streams[0].desktop=true;
+        let src=Arc::new(Preview::fixture(Target::Monitor{monitor:0,device:"synthetic".into(),rect:Rect{left:0,top:0,right:640,bottom:360}},Profile::Economy,
+            Frame::from_bgrx(320,180,vec![0;320*180*4].into_boxed_slice()).unwrap()));
+        let (call,probe)=MediaCall::fixture_version(key,1,r.clone(),Some(src),3);
+        let q=Request{stream:7,id:8,requester:2,name:"bobby".into()};
+        let g=DesktopGrant{stream:7,request:8,id:9,owner:1,controller:2};
+        let input=DesktopInput{stream:7,grant:9,seq:0,controller:2,event:DesktopEvent::Click(100,200,false)};
+        let mut applied=vec![];
+        // Unsolicited grant and input are rejected; no adapter is called.
+        probe.receive(Control::DesktopGranted(g));assert!(probe.snapshot().desktop_grant.is_none());
+        probe.receive(Control::DesktopInput(input));assert!(!call.desktop_consume(g,|e|{applied.push(e);true}));
+        probe.receive(Control::DesktopRequest(q.clone()));assert_eq!(probe.snapshot().desktop_request,Some(q.clone()));
+        // The production UI has two separate gates. A pure fixture models
+        // explicit approval, then local arm; no Win32 API is invoked.
+        {let mut s=probe.0.state.lock().unwrap();let q=s.desktop.request.take().unwrap();s.desktop.approved=Some(q);}
+        probe.receive(Control::DesktopGranted(g));assert!(!probe.snapshot().desktop_grant.unwrap().armed);
+        assert!(!call.desktop_consume(g,|e|{applied.push(e);true}));assert!(applied.is_empty());
+        r.streams[0].desktop_controller=2;probe.receive(Control::Roster(r.clone()));
+        // A forged armed message without local arm is revoked.
+        probe.receive(Control::DesktopArmed{stream:7,id:9,owner:1,controller:2,remaining:58});
+        assert!(probe.snapshot().desktop_grant.is_none());
+        probe.receive(Control::DesktopRequest(q.clone()));
+        {let mut s=probe.0.state.lock().unwrap();s.desktop.approved=s.desktop.request.take();}
+        probe.receive(Control::DesktopGranted(g));
+        {let mut s=probe.0.state.lock().unwrap();s.desktop.grant.as_mut().unwrap().arm_sent=true;}
+        probe.receive(Control::DesktopArmed{stream:7,id:9,owner:1,controller:2,remaining:55});
+        r.streams[0].desktop_armed=true;probe.receive(Control::Roster(r.clone()));
+        probe.receive(Control::DesktopInput(input));
+        assert!(call.desktop_consume(g,|e|{applied.push(e);true}));assert_eq!(applied,[input.event]);
+        // Wrong grant, stale replay and wrong identity cannot inject.
+        probe.receive(Control::DesktopInput(DesktopInput{grant:77,seq:1,..input}));assert!(call.desktop_consume(g,|e|{applied.push(e);true}));
+        assert_eq!(applied.len(),1);
+        probe.receive(Control::DesktopInput(DesktopInput{seq:1,event:DesktopEvent::Text('x'),..input}));
+        // Simulated OS guard rejection (local override/focus/topology etc.)
+        // clears lease and queued input before another adapter invocation.
+        assert!(!call.desktop_consume(g,|_|false));assert!(probe.snapshot().desktop_grant.is_none());
+        probe.receive(Control::DesktopInput(DesktopInput{seq:2,..input}));
+        assert!(!call.desktop_consume(g,|_|panic!("revoked input applied")));
+        assert!(probe.0.state.lock().unwrap().desktop.received.is_empty());
+    }
+    #[test]fn desktop_expiry_stale_capture_and_disconnect_flush(){
+        let key=ChannelKey{community:1,channel:2};let mut r=roster();r.streams[0].desktop=true;r.streams[0].desktop_controller=2;r.streams[0].desktop_armed=true;
+        let (call,probe)=MediaCall::fixture_version(key,2,r,None,3);
+        probe.remote(7,Frame::from_bgrx(320,180,vec![0;320*180*4].into_boxed_slice()).unwrap());
+        let g=DesktopGrant{stream:7,request:8,id:9,owner:1,controller:2};
+        let now=Instant::now();
+        {let mut s=probe.0.state.lock().unwrap();s.desktop.grant=Some(DesktopStatus{grant:g,deadline:now+Duration::from_secs(60),arm_deadline:now+Duration::from_secs(12),armed:true,arm_sent:false});}
+        assert!(call.desktop_submit(DesktopEvent::Text('a')));
+        {let mut s=probe.0.state.lock().unwrap();s.remote.as_mut().unwrap().1=now-Duration::from_secs(2);s.purge().unwrap();
+            assert!(s.desktop.grant.is_none()&&s.desktop.outgoing.is_empty());}
+        assert!(!call.desktop_submit(DesktopEvent::Text('a')));
+        {let mut s=probe.0.state.lock().unwrap();s.desktop.grant=Some(DesktopStatus{grant:g,deadline:now-Duration::from_secs(1),arm_deadline:now,armed:true,arm_sent:false});s.purge().unwrap();assert!(s.desktop.grant.is_none());}
+        drop(call);assert!(!probe.snapshot().active&&probe.snapshot().desktop_grant.is_none());
+    }
     #[test]fn cancelled_start_never_sends_frames_and_late_ack_stops(){
         let key=ChannelKey{community:1,channel:2};let mut s=State::new(key,1);
         s.receive(Control::Ready{key,self_id:1,roster:Roster{people:roster().people,streams:vec![]},version:1}).unwrap();
-        let f=Format{kind:Kind::Camera,width:320,height:180,fps:2,control:false,profile:crate::video_codec::WireProfile::Legacy};
+        let f=Format{kind:Kind::Camera,width:320,height:180,fps:2,control:false,profile:crate::video_codec::WireProfile::Legacy,desktop:false};
         s.phase=Phase::Starting{format:f,cancelled:false};s.stop_stream().unwrap();
         s.receive(Control::Started{stream:44,format:f}).unwrap();assert_eq!(s.phase,Phase::Stopping(44));assert!(s.source.is_none());
         assert!(s.commands.iter().any(|c|c.contains(r#""streamId":44"#)));
@@ -417,7 +658,7 @@ mod external_wire_test {
         next_control(&mut atx,&mut arx,|c|matches!(c,Control::Ready{key:k,self_id,..}if k==key&&self_id==a.user.id));
         let (mut btx,mut brx)=accounts::media_connect(b.media_ticket_v1(key).unwrap()).unwrap();
         next_control(&mut btx,&mut brx,|c|matches!(c,Control::Ready{key:k,self_id,..}if k==key&&self_id==b.user.id));
-        let fmt=Format{kind:Kind::Screen,width:320,height:180,fps:3,control:true,profile:crate::video_codec::WireProfile::Legacy};
+        let fmt=Format{kind:Kind::Screen,width:320,height:180,fps:3,control:true,profile:crate::video_codec::WireProfile::Legacy,desktop:false};
         atx.text(&wire::start(fmt)).unwrap();let mut stream=0;
         next_control(&mut atx,&mut arx,|c|match c{Control::Started{stream:id,format}=>{assert_eq!((format.kind,format.width,format.height,format.fps),(fmt.kind,fmt.width,fmt.height,fmt.fps));stream=id;true},_=>false});
         assert_ne!(stream,0);
@@ -460,6 +701,52 @@ mod external_wire_test {
         atx.shutdown();btx.shutdown();let _=a.logout(false);let _=b.logout(false);
     }
     #[test]
+    #[ignore="requires trusted isolated v3 media server with two fixture accounts; synthetic frames and input events only"]
+    fn isolated_winhttp_media_v3_desktop_control_roundtrip(){
+        let origin=Origin::parse(&var("TAKT_VOICE_TEST_ORIGIN")).unwrap();
+        let key=ChannelKey{community:var("TAKT_VOICE_TEST_COMMUNITY").parse().unwrap(),channel:var("TAKT_VOICE_TEST_CHANNEL").parse().unwrap()};
+        let a=Session::login(origin.clone(),&var("TAKT_VOICE_TEST_USER_A"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_A")),false).unwrap();
+        let b=Session::login(origin,&var("TAKT_VOICE_TEST_USER_B"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_B")),false).unwrap();
+        let at=a.media_ticket(key).unwrap();let bt=b.media_ticket(key).unwrap();assert_eq!((at.version,bt.version),(3,3));
+        let (mut atx,mut arx)=accounts::media_connect(at).unwrap();
+        next_control_for(3,&mut atx,&mut arx,|c|matches!(c,Control::Ready{version:3,..}));
+        let (mut btx,mut brx)=accounts::media_connect(bt).unwrap();
+        next_control_for(3,&mut btx,&mut brx,|c|matches!(c,Control::Ready{version:3,..}));
+        let fmt=Format{kind:Kind::Screen,width:320,height:180,fps:3,control:true,desktop:true,profile:crate::video_codec::WireProfile::Legacy};
+        atx.text(&wire::start_for(3,fmt)).unwrap();let mut stream=0;
+        next_control_for(3,&mut atx,&mut arx,|c|match c{Control::Started{stream:id,format}=>{assert!(format.desktop);stream=id;true},_=>false});
+        next_control_for(3,&mut btx,&mut brx,|c|matches!(c,Control::Roster(r)if r.streams.iter().any(|s|s.id==stream&&s.desktop)));
+        btx.text(&wire::watch(stream,true)).unwrap();next_control_for(3,&mut btx,&mut brx,|c|matches!(c,Control::Watching{stream:id,enabled:true}if id==stream));
+        let jpeg=video_codec::encode(&crate::video_quality::synthetic_moving(320,180,0),40).unwrap();
+        atx.binary(&wire::client_frame_for(fmt.profile,stream,0,&jpeg).unwrap()).unwrap();
+        loop{match brx.next().unwrap(){MediaIncoming::Binary(data)=>{assert_eq!(wire::frame(&data).unwrap().jpeg,jpeg);break},
+            MediaIncoming::Text(data)=>if let Control::Ping(n)=wire::control_for(3,&data).unwrap(){btx.text(&format!(r#"{{"type":"pong","n":{n}}}"#)).unwrap();},_=>panic!("viewer closed")}}
+        btx.text(&wire::desktop_request(stream)).unwrap();let mut q=None;
+        next_control_for(3,&mut atx,&mut arx,|c|match c{Control::DesktopRequest(r)=>{assert_eq!((r.requester,&r.name),(b.user.id,&b.user.username));q=Some(r);true},_=>false});
+        let q=q.unwrap();next_control_for(3,&mut btx,&mut brx,|c|matches!(c,Control::DesktopPending{stream:id,id:r}if id==stream&&r==q.id));
+        // Test account explicitly accepts, then separate local-arm wire step.
+        // No actual SendInput, hardware, or desktop is touched by this test.
+        atx.text(&wire::desktop_answer(&q,true)).unwrap();let mut g=None;
+        next_control_for(3,&mut atx,&mut arx,|c|match c{Control::DesktopGranted(grant)=>{assert_eq!((grant.request,grant.owner,grant.controller),(q.id,a.user.id,b.user.id));g=Some(grant);true},_=>false});
+        let g=g.unwrap();next_control_for(3,&mut btx,&mut brx,|c|matches!(c,Control::DesktopGranted(x)if x==g));
+        btx.text(&wire::desktop_input(g,0,DesktopEvent::Click(100,200,false))).unwrap(); // pre-arm, suppressed
+        btx.text(&wire::watch(stream,true)).unwrap();next_control_for(3,&mut btx,&mut brx,|c|matches!(c,Control::Watching{stream:id,enabled:true}if id==stream));
+        atx.text(&wire::desktop_arm(g)).unwrap();
+        next_control_for(3,&mut atx,&mut arx,|c|match c{Control::DesktopInput(_)=>panic!("pre-arm input forwarded"),Control::DesktopArmed{id,..}=>id==g.id,_=>false});
+        next_control_for(3,&mut btx,&mut brx,|c|matches!(c,Control::DesktopArmed{id,..}if id==g.id));
+        for (seq,event) in [(1,DesktopEvent::Click(12345,54321,false)),(2,DesktopEvent::Scroll(12345,54321,-2)),(3,DesktopEvent::Text('Я')),(4,DesktopEvent::Key(wire::Nav::ArrowLeft))]{
+            btx.text(&wire::desktop_input(g,seq,event)).unwrap();
+            next_control_for(3,&mut atx,&mut arx,|c|matches!(c,Control::DesktopInput(p)if p.stream==stream&&p.grant==g.id&&p.controller==b.user.id&&p.seq==seq&&p.event==event));
+        }
+        atx.text(&wire::desktop_revoke(g)).unwrap();
+        next_control_for(3,&mut atx,&mut arx,|c|matches!(c,Control::DesktopRevoked{id,..}if id==g.id));
+        next_control_for(3,&mut btx,&mut brx,|c|matches!(c,Control::DesktopRevoked{id,..}if id==g.id));
+        btx.text(&wire::desktop_input(g,5,DesktopEvent::Text('x'))).unwrap();
+        atx.text(&wire::stop(stream)).unwrap();
+        next_control_for(3,&mut atx,&mut arx,|c|match c{Control::DesktopInput(_)=>panic!("revoked input forwarded"),Control::Stopped(id)=>id==stream,_=>false});
+        atx.shutdown();btx.shutdown();let _=a.logout(false);let _=b.logout(false);
+    }
+    #[test]
     #[ignore="requires trusted isolated v2 media server with two fixture accounts"]
     fn isolated_winhttp_media_v2_moving_hd_and_legacy_visibility_roundtrip(){
         use crate::{video_capture::Profile,video_quality::{Adaptive,synthetic_moving}};
@@ -467,14 +754,14 @@ mod external_wire_test {
         let key=ChannelKey{community:var("TAKT_VOICE_TEST_COMMUNITY").parse().unwrap(),channel:var("TAKT_VOICE_TEST_CHANNEL").parse().unwrap()};
         let a=Session::login(origin.clone(),&var("TAKT_VOICE_TEST_USER_A"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_A")),false).unwrap();
         let b=Session::login(origin,&var("TAKT_VOICE_TEST_USER_B"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_B")),false).unwrap();
-        let at=a.media_ticket(key).unwrap();let bt=b.media_ticket(key).unwrap();
+        let at=a.media_ticket_v2(key).unwrap();let bt=b.media_ticket_v2(key).unwrap();
         assert_eq!((at.version,bt.version),(2,2));
         let(mut atx,mut arx)=accounts::media_connect(at).unwrap();
         next_control_for(2,&mut atx,&mut arx,|c|matches!(c,Control::Ready{key:k,self_id,version:2,..}if k==key&&self_id==a.user.id));
         let(mut btx,mut brx)=accounts::media_connect(bt).unwrap();
         next_control_for(2,&mut btx,&mut brx,|c|matches!(c,Control::Ready{key:k,self_id,version:2,..}if k==key&&self_id==b.user.id));
         let plan=Profile::High.plan(2,false);
-        let fmt=Format{kind:Kind::Screen,width:plan.width,height:plan.height,fps:plan.fps,control:true,profile:plan.wire};
+        let fmt=Format{kind:Kind::Screen,width:plan.width,height:plan.height,fps:plan.fps,control:true,profile:plan.wire,desktop:false};
         atx.text(&wire::start_for(2,fmt)).unwrap();let mut stream=0;
         next_control_for(2,&mut atx,&mut arx,|c|match c{Control::Started{stream:id,format}=>{
             assert_eq!((format.width,format.height,format.fps,format.profile),(1280,720,8,WireProfile::Screen));stream=id;true},_=>false});
@@ -502,7 +789,7 @@ mod external_wire_test {
         let(mut btx,mut brx)=accounts::media_connect(b.media_ticket_v1(key).unwrap()).unwrap();
         next_control_for(1,&mut btx,&mut brx,|c|match c{Control::Ready{roster,..}=>{assert!(roster.streams.is_empty());true},_=>false});
         atx.text(&wire::stop(stream)).unwrap();next_control_for(2,&mut atx,&mut arx,|c|matches!(c,Control::Stopped(id)if id==stream));
-        let f=Format{kind:Kind::Screen,width:640,height:360,fps:5,control:true,profile:WireProfile::Legacy};
+        let f=Format{kind:Kind::Screen,width:640,height:360,fps:5,control:true,profile:WireProfile::Legacy,desktop:false};
         atx.text(&wire::start_for(2,f)).unwrap();let mut shared_stream=0;
         next_control_for(2,&mut atx,&mut arx,|c|match c{Control::Started{stream:id,format}=>{assert_eq!(format.profile,WireProfile::Legacy);shared_stream=id;true},_=>false});
         next_control_for(1,&mut btx,&mut brx,|c|matches!(c,Control::Roster(r)if r.streams.iter().any(|s|s.id==shared_stream&&s.profile==WireProfile::Legacy)));

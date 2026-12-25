@@ -19,6 +19,8 @@ mod video_quality;
 mod video_camera;
 mod video_capture;
 mod media_protocol;
+mod desktop_printable;
+mod attended_control;
 mod group_media;
 mod ui;
 mod win;

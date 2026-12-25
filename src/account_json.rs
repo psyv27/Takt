@@ -7,6 +7,7 @@ pub enum Json {
     Array(Vec<Json>),
     Text(String),
     Number(u64),
+    Negative(u64),
     Bool(bool),
     Null,
 }
@@ -23,6 +24,9 @@ impl Json {
     }
     pub fn number(&self) -> Option<u64> {
         match self { Self::Number(n) => Some(*n), _ => None }
+    }
+    pub fn signed(&self) -> Option<i64> {
+        match self { Self::Number(n) => i64::try_from(*n).ok(), Self::Negative(n) => i64::try_from(*n).ok()?.checked_neg(), _ => None }
     }
     pub fn boolean(&self) -> Option<bool> {
         match self { Self::Bool(b) => Some(*b), _ => None }
@@ -55,13 +59,17 @@ pub fn quote_into(result: &mut String, value: &str) {
 }
 
 pub fn parse(input: &[u8]) -> Option<Json> {
-    let mut p = Parser { bytes: std::str::from_utf8(input).ok()?.as_bytes(), at: 0 };
+    parse_mode(input,false)
+}
+pub fn parse_signed(input:&[u8])->Option<Json>{parse_mode(input,true)}
+fn parse_mode(input:&[u8],signed:bool)->Option<Json>{
+    let mut p = Parser { bytes: std::str::from_utf8(input).ok()?.as_bytes(), at: 0, signed };
     let value = p.value(0)?;
     p.whitespace();
     (p.at == p.bytes.len()).then_some(value)
 }
 
-struct Parser<'a> { bytes: &'a [u8], at: usize }
+struct Parser<'a> { bytes: &'a [u8], at: usize, signed:bool }
 
 impl Parser<'_> {
     fn peek(&self) -> Option<u8> { self.bytes.get(self.at).copied() }
@@ -129,6 +137,12 @@ impl Parser<'_> {
             b't' => self.literal(b"true", Json::Bool(true)),
             b'f' => self.literal(b"false", Json::Bool(false)),
             b'n' => self.literal(b"null", Json::Null),
+            b'-' if self.signed => {
+                self.at+=1;let start=self.at;
+                if !matches!(self.peek(),Some(b'1'..=b'9')){return None}
+                while matches!(self.peek(),Some(b'0'..=b'9')){self.at+=1;}
+                Some(Json::Negative(std::str::from_utf8(&self.bytes[start..self.at]).ok()?.parse().ok()?))
+            }
             b'0'..=b'9' => {
                 // The account schema only uses nonnegative integer IDs/times.
                 let start = self.at;

@@ -109,7 +109,9 @@ impl Layout {
             MEDIA_START=>rect(mx+18,h-55,(mw-44)/2,37),
             MEDIA_VIEW_TOGGLE=>rect(mx+26+(mw-44)/2,h-55,(mw-44)/2,37),
             MEDIA_WATCH=>if roster>0{rect(right+12,h-132,roster-24,34)}else{rect(mx+18,h-105,(mw-52)/3,32)},
-            MEDIA_REQUEST|MEDIA_REVOKE=>if roster>0{rect(right+12,h-88,roster-24,34)}else{rect(mx+26+(mw-52)/3,h-105,(mw-52)*2/3+8,32)},
+            MEDIA_REQUEST=>if roster>0{rect(right+12,h-88,roster-24,34)}else{rect(mx+26+(mw-52)/3,h-105,(mw-52)/3,32)},
+            MEDIA_DESKTOP_REQUEST=>if roster>0{rect(right+12,h-46,roster-24,34)}else{rect(mx+34+(mw-52)/3*2,h-105,(mw-52)/3,32)},
+            MEDIA_REVOKE=>if roster>0{rect(right+12,h-88,roster-24,34)}else{rect(mx+26+(mw-52)/3,h-105,(mw-52)*2/3+8,32)},
             MEDIA_ALLOW=>if roster>0{rect(right+12,h-88,(roster-30)/2,34)}else{rect(mx+26+(mw-52)/3,h-105,(mw-52)/3,32)},
             MEDIA_DENY=>if roster>0{rect(right+18+(roster-30)/2,h-88,(roster-30)/2,34)}else{rect(mx+34+(mw-52)/3*2,h-105,(mw-52)/3,32)},
             CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE=>rect(mx+18,7,mw-126,35),
@@ -238,7 +240,7 @@ pub fn control_background(id:i32,(signed,voice_page,wide):(bool,bool,bool))->u32
         GROUP_LABEL|CHANNEL_LABEL|VOICE_CHANNEL_LABEL|CHANNELS|VOICE_CHANNELS|VOICE_BAR|
         OPEN_CHAT|VOICE_MIC|VOICE_DEAF|VOICE_NAV|VOICE_LEAVE|MEDIA_NAV|MEDIA_STOP|MEDIA_STATUS=>SIDE,
         ACTOR|SETTINGS=>TITLE,
-        VOICE_MEMBERS|ROSTER_TITLE|VOICE_PEER_TITLE|VOICE_GAIN_TEXT|VOICE_SLIDER|VOICE_PEER_MUTE|MEDIA_STREAM_TITLE|MEDIA_STREAMS|MEDIA_WATCH|MEDIA_REQUEST|MEDIA_REVOKE|MEDIA_ALLOW|MEDIA_DENY=>if wide{ROSTER}else{center},
+        VOICE_MEMBERS|ROSTER_TITLE|VOICE_PEER_TITLE|VOICE_GAIN_TEXT|VOICE_SLIDER|VOICE_PEER_MUTE|MEDIA_STREAM_TITLE|MEDIA_STREAMS|MEDIA_WATCH|MEDIA_REQUEST|MEDIA_DESKTOP_REQUEST|MEDIA_REVOKE|MEDIA_ALLOW|MEDIA_DENY=>if wide{ROSTER}else{center},
         CHAT_INPUT|VALUE|CHAT_PROMPT|CHAT_SEND|AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST|MEDIA_SOURCES=>INPUT_BG,
         CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE|CHAT_REFRESH|CHAT_BACK|AUDIO_TAB|AUDIO_ACCOUNT_TAB|MEDIA_TITLE=>HEADER,
         _=>center,
@@ -246,7 +248,7 @@ pub fn control_background(id:i32,(signed,voice_page,wide):(bool,bool,bool))->u32
 }
 pub unsafe fn button(item:&Draw,context:(bool,bool,bool)){
     let id=item.id as i32;let disabled=item.state&4!=0;let pressed=item.state&1!=0;
-    let primary=matches!(id,LOGIN|OPEN_CHAT|CHAT_SEND|MEDIA_START|MEDIA_PREVIEW|MEDIA_ALLOW);let danger=matches!(id,VOICE_LEAVE|LOGOUT_ALL|MEDIA_STOP|MEDIA_REVOKE);
+    let primary=matches!(id,LOGIN|OPEN_CHAT|CHAT_SEND|MEDIA_START|MEDIA_PREVIEW|MEDIA_ALLOW|MEDIA_DESKTOP_REQUEST);let danger=matches!(id,VOICE_LEAVE|LOGOUT_ALL|MEDIA_STOP|MEDIA_REVOKE);
     let bg=if disabled{0x303240}else if pressed{0x514a91}else if primary{ACCENT}else if danger{0x943c51}else if id==SETTINGS||id==RAIL_PLUS{0x353746}else{0x353743};
     let fg=if disabled{DIM}else{TEXT};
     raw_fill(item.dc,item.rect,control_background(id,context));

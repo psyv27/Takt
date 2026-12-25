@@ -100,7 +100,8 @@ const MEDIA_ALLOW:i32=185;
 const MEDIA_DENY:i32=186;
 const MEDIA_REVOKE:i32=187;
 const MEDIA_VIEW_TOGGLE:i32=188;
-const LAST_CONTROL:i32=MEDIA_VIEW_TOGGLE;
+const MEDIA_DESKTOP_REQUEST:i32=189;
+const LAST_CONTROL:i32=MEDIA_DESKTOP_REQUEST;
 const VOICE_TIMER:usize=18;
 const MEDIA_TIMER:usize=19;
 const TIMER: usize = 17;
@@ -213,6 +214,9 @@ pub fn owns_message(hwnd: H) -> bool {
     w.is_some_and(|w| hwnd == w || unsafe { GetAncestor(hwnd, 2) == w })
 }
 pub unsafe fn dialog_message(msg: &mut Msg) -> bool {
+    let handled=PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){return a.media_keyboard(msg)}false}else{false});
+    if handled{return true}
+
     if msg.id==0x100&&msg.w==0x1b{
         let handled=PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){
             if a.media.page||a.media.preview.is_some(){a.media_revoke();a.enable_controls();return true}
@@ -1302,15 +1306,32 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             let x=(lp as u16 as i16) as i32;let y=((lp>>16) as u16 as i16) as i32;
             PANEL.with(|p|if let Ok(a)=p.try_borrow(){if let Some(a)=a.as_ref(){a.media_pointer(x,y);}});
         }
+        0x202|0x205=>{
+            let x=(lp as u16 as i16) as i32;let y=((lp>>16) as u16 as i16) as i32;
+            PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){a.media_click(x,y,msg==0x205);}});
+        }
+        0x20a=>{
+            let mut pt=Point{x:(lp as u16 as i16) as i32,y:((lp>>16) as u16 as i16) as i32};
+            if media_ui::screen_to_client(w,&mut pt){PANEL.with(|p|if let Ok(a)=p.try_borrow(){if let Some(a)=a.as_ref(){a.media_scroll(pt.x,pt.y,((wp>>16) as u16 as i16)/120);}});}
+        }
         0x1c if wp==0=>{
             PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){
-                a.media_revoke();
+                if !a.media.host_desktop_waiting_or_active(){a.media_revoke();}
                 if a.media.preview.is_some()&&!a.media.publishing(){a.stop_media_capture();}
                 a.enable_controls();
             }});
         }
         0x312 if wp==media_ui::MEDIA_HOTKEY as usize=>{
             PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){a.stop_media_capture();}});return 0
+        }
+        media_ui::MEDIA_ARM_MESSAGE=>{
+            PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){a.media_arm();}});return 0
+        }
+        media_ui::MEDIA_OVERRIDE_MESSAGE=>{
+            PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){a.desktop_local_override();}});return 0
+        }
+        0x7e|0x218|0x2b1=>{
+            PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){a.desktop_local_override();}});
         }
         media_ui::MEDIA_STOP_MESSAGE=>{
             PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){a.stop_media_capture();}});
@@ -1617,7 +1638,7 @@ mod independent_voice_ui_tests {
             let key=p.voice.as_ref().unwrap().key;
             let target=Target::Camera(crate::video_camera::CameraInfo{name:"Synthetic camera".into(),key:"fixture-only".into()});
             let preview=Arc::new(Preview::fixture(target,Profile::Economy,Frame::from_bgrx(320,180,vec![32;320*180*4].into_boxed_slice()).unwrap()));
-            let roster=Roster{people:vec![Person{id:3,username:"alice".into()}],streams:vec![Stream{id:7,owner:3,kind:Kind::Camera,width:320,height:180,fps:2,control:false,controller:0,profile:crate::video_codec::WireProfile::Legacy}]};
+            let roster=Roster{people:vec![Person{id:3,username:"alice".into()}],streams:vec![Stream{id:7,owner:3,kind:Kind::Camera,width:320,height:180,fps:2,control:false,controller:0,profile:crate::video_codec::WireProfile::Legacy,desktop:false,desktop_controller:0,desktop_armed:false}]};
             let(call,probe)=MediaCall::fixture(key,3,roster,Some(preview.clone()));
             p.media.call=Some(call);p.media.key=Some(key);p.media.page=true;p.media.preview=Some(preview.clone());
             p.media_tick();assert!(probe.snapshot().active&&probe.snapshot().publishing==Some(7)&&visible(&p,MEDIA_STOP));
@@ -1784,7 +1805,7 @@ mod approved_theme_render {
                 let button=matches!(id,LOGIN|REGISTER|LOGOUT|LOGOUT_ALL|REFRESH|FORGET|CREATE_GROUP|JOIN_GROUP|
                     CREATE_TEXT|CREATE_VOICE|OPEN_CHAT|CHAT_SEND|CHAT_BACK|CHAT_REFRESH|CHAT_NEW|SWITCH_SERVER|
                     LEGACY|VOICE_MIC|VOICE_DEAF|VOICE_LEAVE|VOICE_PEER_MUTE|VOICE_NAV|SETTINGS|RAIL_PLUS|
-                    AUDIO_TAB|AUDIO_ACCOUNT_TAB|AUDIO_RESCAN|MEDIA_NAV|MEDIA_STOP|MEDIA_CAMERA|MEDIA_SCREEN|MEDIA_PROFILE|MEDIA_PREVIEW|MEDIA_START|MEDIA_WATCH|MEDIA_REQUEST|MEDIA_ALLOW|MEDIA_DENY|MEDIA_REVOKE|MEDIA_VIEW_TOGGLE);
+                    AUDIO_TAB|AUDIO_ACCOUNT_TAB|AUDIO_RESCAN|MEDIA_NAV|MEDIA_STOP|MEDIA_CAMERA|MEDIA_SCREEN|MEDIA_PROFILE|MEDIA_PREVIEW|MEDIA_START|MEDIA_WATCH|MEDIA_REQUEST|MEDIA_ALLOW|MEDIA_DENY|MEDIA_REVOKE|MEDIA_VIEW_TOGGLE|MEDIA_DESKTOP_REQUEST);
                 // Simulate the WHITE COLOR_BTNFACE erasure of a real native
                 // button before its owner draw; every corner must be replaced.
                 if button{theme::raw_fill(mem,r,0xffffff);}
@@ -1840,17 +1861,17 @@ mod approved_theme_render {
         let (preview,streams)=if mode==0{
             let target=Target::Camera(crate::video_camera::CameraInfo{name:"Synthetic camera".into(),key:"fixture-only".into()});
             (Some(Arc::new(Preview::fixture(target,Profile::Economy,fixture_frame()))),vec![])
-        }else if mode==1||mode==2{
+        }else if mode==1||mode==2||mode==4{
             let target=Target::Monitor{monitor:0,device:"Fixture display".into(),rect:Rect{left:0,top:0,right:640,bottom:360}};
             (Some(Arc::new(Preview::fixture(target,Profile::Economy,fixture_frame()))),
-                vec![Stream{id:7,owner:1,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0,profile:crate::video_codec::WireProfile::Legacy}])
+                vec![Stream{id:7,owner:1,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0,profile:crate::video_codec::WireProfile::Legacy,desktop:mode>=4,desktop_controller:0,desktop_armed:false}])
         }else{
-            (None,vec![Stream{id:7,owner:2,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0,profile:crate::video_codec::WireProfile::Legacy}])
+            (None,vec![Stream{id:7,owner:2,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0,profile:crate::video_codec::WireProfile::Legacy,desktop:mode>=4,desktop_controller:0,desktop_armed:false}])
         };
         let roster=Roster{people:vec![Person{id:1,username:"alex".into()},Person{id:2,username:"mira".into()}],streams};
-        let(call,probe)=MediaCall::fixture(key,1,roster,if mode==1||mode==2{preview.clone()}else{None});
+        let(call,probe)=MediaCall::fixture_version(key,1,roster,if mode==1||mode==2||mode==4{preview.clone()}else{None},if mode>=4{3}else{1});
         p.media.page=true;p.media.key=Some(key);p.media.call=Some(call);p.media.preview=preview;
-        p.voice_page=false;p.media.prefer_local=mode!=3;
+        p.voice_page=false;p.media.prefer_local=mode!=3&&mode!=5;
         if mode==1||mode==2{
             let request=Request{stream:7,id:8,requester:2,name:"mira".into()};
             probe.receive(Control::Request(request));
@@ -1859,7 +1880,8 @@ mod approved_theme_render {
                 probe.receive(Control::Granted(Grant{stream:7,id:9,owner:1,controller:2,expires:120}));
                 probe.receive(Control::Pointer(Pointer{stream:7,grant:9,seq:0,controller:2,x:34000,y:22000}));
             }
-        }else if mode==3{probe.remote(7,fixture_frame());p.media.selected_stream=Some(7);}
+        }else if mode==4{probe.receive(Control::DesktopRequest(Request{stream:7,id:8,requester:2,name:"mira".into()}));}
+        else if mode==3||mode==5{probe.remote(7,fixture_frame());p.media.selected_stream=Some(7);}
         p.media_tick();p.enable_controls();
         assert_eq!(p.media.shown_frame().unwrap().dimensions(),(320,180));
     }
@@ -1872,6 +1894,8 @@ mod approved_theme_render {
                 ("media-screen-request-125",1120,720,120,1),
                 ("media-pointer-compact-100",780,560,96,2),
                 ("media-view-150",1120,720,144,3),
+                ("desktop-host-request-125",1120,720,120,4),
+                ("desktop-viewer-request-compact",780,560,96,5),
             ]{
                 let hwnd=hidden(w,h,dpi);synthetic(true,false);
                 PANEL.with(|slot|{
@@ -1880,8 +1904,9 @@ mod approved_theme_render {
                     let visible=|id|GetWindowLongW(p.child(id),-16)&0x10000000!=0;
                     assert!(visible(MEDIA_TITLE)&&visible(MEDIA_NAV)&&visible(VOICE_MIC));
                     assert_eq!(visible(MEDIA_START),mode==0);
-                    assert_eq!(visible(MEDIA_STOP),mode!=3);
-                    assert_eq!(visible(MEDIA_ALLOW),mode==1);
+                    assert_eq!(visible(MEDIA_STOP),mode!=3&&mode!=5);
+                    assert_eq!(visible(MEDIA_ALLOW),mode==1||mode==4);
+                    assert_eq!(visible(MEDIA_DESKTOP_REQUEST),mode==5);
                     assert_eq!(visible(MEDIA_REVOKE),mode==2);
                     assert!(!visible(CHAT_HISTORY));
                 });

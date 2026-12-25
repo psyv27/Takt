@@ -74,7 +74,7 @@ fn authorization_headers(ticket:&MediaTicket)->Secret {
 }
 pub fn connect(ticket:MediaTicket)->Result<(Sender,Receiver),Error> {
     if ticket.issued.elapsed()>=Duration::from_secs(15) {return Err(Error::VoiceTicket)}
-    let path=media_path(ticket.key)?;let protocol=media_subprotocol(ticket.version);let max_frame=if ticket.version==2{MAX_FRAME}else{LEGACY_FRAME};
+    let path=media_path(ticket.key)?;let protocol=media_subprotocol(ticket.version);let max_frame=if ticket.version>=2{MAX_FRAME}else{LEGACY_FRAME};
     unsafe {
         let web=Handle::new(WinHttpOpen(wide("Takt Media/1").as_ptr(),1,null(),null(),0))?;
         web.option(84,0x2000)?; // TLS 1.3 only

@@ -16,6 +16,16 @@ impl Target{
         Self::Monitor{device,rect,..}=>format!("Экран {} · {}×{}",device.trim_start_matches(r"\\.\DISPLAY"),rect.right-rect.left,rect.bottom-rect.top),
         Self::Window{title,..}=>format!("Окно · {title}"),
     }}
+    /// Recheck monitor count, native physical bounds and original display identity.
+    pub fn single_full_monitor(&self)->Option<Rect>{
+        let Target::Monitor{monitor,device,rect}=self else{return None};
+        unsafe{
+            if crate::win::GetSystemMetrics(80)!=1||rect.left!=0||rect.top!=0||
+                rect.right!=crate::win::GetSystemMetrics(0)||rect.bottom!=crate::win::GetSystemMetrics(1){return None}
+            let (d,r)=monitor_info(*monitor)?;
+            (&d==device&&same_rect(r,*rect)).then_some(r)
+        }
+    }
     pub fn camera(&self)->bool{matches!(self,Self::Camera(_))}
     pub fn size(&self)->Option<(u32,u32)>{match self{Self::Camera(_)=>None,Self::Monitor{rect,..}=>rect_size(*rect),Self::Window{width,height,..}=>Some((*width,*height))}}
 }
@@ -180,7 +190,7 @@ fn capture_screen(target:&Target,size:(u32,u32))->Result<Frame,&'static str>{
     }
 }
 #[derive(Default)]
-struct Slot{latest:Option<Arc<Frame>>,done:bool,error:Option<&'static str>,fps_x10:u32}
+struct Slot{latest:Option<Arc<Frame>>,done:bool,error:Option<&'static str>,fps_x10:u32,captured:Option<Instant>}
 pub struct Preview{cancel:Arc<AtomicBool>,slot:Arc<Mutex<Slot>>,pub plan:Plan,pub target:Target}
 impl Preview{
     /// Local button only; caller must have selected target and shown the
@@ -199,13 +209,17 @@ impl Preview{
     }
     #[cfg(test)]
     pub fn fixture(target:Target,profile:Profile,frame:Frame)->Self{
-        Self{cancel:Arc::new(AtomicBool::new(false)),slot:Arc::new(Mutex::new(Slot{latest:Some(Arc::new(frame)),done:false,error:None,fps_x10:0})),plan:profile.plan(1,target.camera()),target}
+        Self{cancel:Arc::new(AtomicBool::new(false)),slot:Arc::new(Mutex::new(Slot{latest:Some(Arc::new(frame)),done:false,error:None,fps_x10:0,captured:Some(Instant::now())})),plan:profile.plan(1,target.camera()),target}
     }
     pub fn stop(&self){self.cancel.store(true,Ordering::Release);self.slot.lock().unwrap().latest=None;}
     pub fn frame(&self)->Option<Arc<Frame>>{
         if self.cancel.load(Ordering::Acquire){return None}
         self.slot.lock().unwrap().latest.clone()
     }
+    pub fn frame_time(&self)->Option<(Arc<Frame>,Instant)>{
+        if self.stopping(){return None}let s=self.slot.lock().unwrap();Some((s.latest.clone()?,s.captured?))
+    }
+    pub fn recent(&self)->bool{!self.stopping()&&self.slot.lock().unwrap().captured.is_some_and(|t|t.elapsed()<=Duration::from_millis(1100))}
     pub fn fps_x10(&self)->u32{self.slot.lock().unwrap().fps_x10}
     pub fn done(&self)->bool{self.slot.lock().unwrap().done}
     pub fn error(&self)->Option<&'static str>{self.slot.lock().unwrap().error}
@@ -228,7 +242,7 @@ fn produce(target:&Target,plan:Plan,cancel:&AtomicBool,slot:&Mutex<Slot>)->Resul
             fps_x10=(frames as f64*10.0/now.duration_since(measure).as_secs_f64()).round() as u32;
             frames=0;measure=now;
         }
-        if let Ok(mut s)=slot.try_lock(){if !cancel.load(Ordering::Acquire){s.latest=Some(Arc::new(frame));s.fps_x10=fps_x10;}}
+        if let Ok(mut s)=slot.try_lock(){if !cancel.load(Ordering::Acquire){s.latest=Some(Arc::new(frame));s.fps_x10=fps_x10;s.captured=Some(now);}}
         next+=period;if now>next+period{next=now+period;}
         // Accurate 8/10/12 fps scheduling, without burst catch-up or a busy loop.
         while !cancel.load(Ordering::Acquire){

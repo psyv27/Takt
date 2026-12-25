@@ -313,7 +313,8 @@ pub use voice_ws::Receiver as VoiceReceiver;
 
 pub const MEDIA_SUBPROTOCOL:&str="takt.media.jpeg.v1";
 pub const MEDIA_SUBPROTOCOL_V2:&str="takt.media.jpeg.v2";
-pub fn media_subprotocol(version:u8)->&'static str{if version==2{MEDIA_SUBPROTOCOL_V2}else{MEDIA_SUBPROTOCOL}}
+pub const MEDIA_SUBPROTOCOL_V3:&str="takt.media.jpeg.control.v3";
+pub fn media_subprotocol(version:u8)->&'static str{match version{3=>MEDIA_SUBPROTOCOL_V3,2=>MEDIA_SUBPROTOCOL_V2,_=>MEDIA_SUBPROTOCOL}}
 fn media_path(key:ChannelKey)->Result<String,Error>{
     if !valid_id(key.community)||!valid_id(key.channel){return Err(Error::InvalidRequest)}
     Ok(format!("/api/communities/{}/channels/{}/media",key.community,key.channel))
@@ -326,18 +327,21 @@ pub use media_ws::{Incoming as MediaIncoming,Sender as MediaSender,connect as me
 // Retry with a fresh v1 ticket only after an explicit old-server 400
 // invalid_request on the v2 ticket POST. Never downgrade on TLS/auth/rate,
 // transport, wrong subprotocol, or malformed success.
-fn negotiate_ticket(prefer_v2:bool,mut post:impl FnMut(&str)->Result<Json,Error>)->Result<(Secret,std::time::Instant,u8),Error>{
-    let mut version=if prefer_v2{2}else{1};
-    let mut issued=std::time::Instant::now();
-    let mut response=post(if version==2{r#"{"version":2}"#}else{"{}"});
-    if version==2&&matches!(response,Err(Error::UnsupportedMediaVersion)){
-        version=1;issued=std::time::Instant::now();response=post("{}");
-    }
+fn negotiate_ticket(prefer_v2:bool,post:impl FnMut(&str)->Result<Json,Error>)->Result<(Secret,std::time::Instant,u8),Error>{
+    negotiate_ticket_from(if prefer_v2{2}else{1},post)
+}
+fn negotiate_ticket_from(mut version:u8,mut post:impl FnMut(&str)->Result<Json,Error>)->Result<(Secret,std::time::Instant,u8),Error>{
+    let (response,issued)=loop{
+        let issued=std::time::Instant::now();
+        let response=post(match version{3=>r#"{"version":3}"#,2=>r#"{"version":2}"#,_=>"{}"});
+        if version>1&&matches!(response,Err(Error::UnsupportedMediaVersion)){version-=1;continue}
+        break (response,issued)
+    };
     let Json::Object(mut object)=response? else{return Err(Error::Protocol)};
     let Some(Json::Text(ticket))=object.remove("ticket")else{return Err(Error::Protocol)};
     let ticket=Secret(ticket);
     if !valid_token(&ticket.0)||object.get("expiresIn").and_then(Json::number)!=Some(15)||
-        (version==2&&(object.len()!=2||object.get("version").and_then(Json::number)!=Some(2)))||
+        (version>1&&(object.len()!=2||object.get("version").and_then(Json::number)!=Some(u64::from(version))))||
         (version==1&&object.len()!=1){return Err(Error::Protocol)}
     Ok((ticket,issued,version))
 }
@@ -510,12 +514,17 @@ impl Session {
     }
     pub fn voice_ticket(&self,key:ChannelKey)->Result<VoiceTicket,Error>{self.voice_ticket_mode(key,true)}
     #[cfg(test)] pub fn voice_ticket_v1(&self,key:ChannelKey)->Result<VoiceTicket,Error>{self.voice_ticket_mode(key,false)}
-    fn media_ticket_mode(&self,key:ChannelKey,prefer_v2:bool)->Result<MediaTicket,Error>{
+    #[cfg(test)] fn media_ticket_mode(&self,key:ChannelKey,prefer_v2:bool)->Result<MediaTicket,Error>{
         let path=format!("{}-ticket",media_path(key)?);
         let(ticket,issued,version)=self.request_versioned_ticket(&path,prefer_v2)?;
         Ok(MediaTicket{origin:self.origin.clone(),ticket,key,self_id:self.user.id,issued,version})
     }
-    pub fn media_ticket(&self,key:ChannelKey)->Result<MediaTicket,Error>{self.media_ticket_mode(key,true)}
+    pub fn media_ticket(&self,key:ChannelKey)->Result<MediaTicket,Error>{
+        let path=format!("{}-ticket",media_path(key)?);
+        let(ticket,issued,version)=negotiate_ticket_from(3,|body|request(&self.origin,&path,Some(body),Some(&self.token),false).map(|r|r.json))?;
+        Ok(MediaTicket{origin:self.origin.clone(),ticket,key,self_id:self.user.id,issued,version})
+    }
+    #[cfg(test)] pub fn media_ticket_v2(&self,key:ChannelKey)->Result<MediaTicket,Error>{self.media_ticket_mode(key,true)}
     #[cfg(test)] pub fn media_ticket_v1(&self,key:ChannelKey)->Result<MediaTicket,Error>{self.media_ticket_mode(key,false)}
     pub fn messages(&self,key:ChannelKey)->Result<Vec<Message>,Error> {
         history(&self.get(&message_path(key)?)?)
@@ -534,6 +543,19 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]fn desktop_media_ticket_v3_explicit_downgrade_only(){
+        let success=|v:u8|{
+            crate::account_json::parse(format!(r#"{{"ticket":"{}","expiresIn":15{} }}"#,"a".repeat(43),if v==1{String::new()}else{format!(r#","version":{v}"#)}).as_bytes()).unwrap()
+        };
+        let mut seen=vec![];
+        let t=negotiate_ticket_from(3,|body|{seen.push(body.to_string());if body==r#"{"version":3}"#{Err(Error::UnsupportedMediaVersion)}else{Ok(success(2))}}).unwrap();
+        assert_eq!(t.2,2);assert_eq!(seen,[r#"{"version":3}"#,r#"{"version":2}"#]);
+        let mut seen=vec![];assert!(negotiate_ticket_from(3,|body|{seen.push(body.to_string());Err(Error::Transport)}).is_err());assert_eq!(seen.len(),1);
+        assert!(negotiate_ticket_from(3,|_|Ok(success(2))).is_err());
+    }
+
+
     #[test]
     fn origin_is_canonical_and_cannot_inject_headers() {
         assert_eq!(Origin::parse("https://EXAMPLE.test:443/").unwrap().text(), "https://example.test");
