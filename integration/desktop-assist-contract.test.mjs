@@ -1,0 +1,94 @@
+// Independent attended desktop-assistance authorization acceptance over actual
+// loopback TLS/WSS. Native-protocol host is only a mock receiver of typed events.
+// This test never opens a display, calls SendInput, intercepts input, captures
+// media, accesses production accounts or touches the user's desktop.
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {randomBytes} from 'node:crypto';
+import {createRequire} from 'node:module';
+import {once} from 'node:events';
+import {request} from 'node:https';
+import {setTimeout as delay} from 'node:timers/promises';
+import {accountServer,openAccounts} from '../accounts/service.mjs';
+import {testCertificate} from '../accounts/test-cert.mjs';
+const {WebSocket}=createRequire(new URL('../accounts/package.json',import.meta.url))('ws');
+const protocols={1:'takt.media.jpeg.v1',2:'takt.media.jpeg.v2',3:'takt.media.jpeg.control.v3'};
+const credentials=username=>({username,password:randomBytes(24).toString('base64url')});
+async function until(fn,label,timeout=4000){const end=performance.now()+timeout;for(;;){const v=fn();if(v)return v;assert.ok(performance.now()<end,'timeout '+label);await delay(10);}}
+class Peer{
+ constructor(ws,id,version){this.ws=ws;this.id=id;this.version=version;this.messages=[];this.inputs=[];this.latest=null;this.closed=null;ws.on('error',()=>{});ws.on('close',(code,reason)=>this.closed={code,reason:reason.toString()});ws.on('message',(data,binary)=>{if(binary)return;const m=JSON.parse(data.toString());if(m.type==='ping')this.send({type:'pong',n:m.n});else{this.messages.push(m);if(m.type==='ready'||m.type==='roster')this.latest=m;if(m.type==='desktop.input')this.inputs.push(m);}});}
+ send(m){this.ws.send(JSON.stringify(m));}
+ async next(type,predicate=()=>true){return until(()=>{const i=this.messages.findIndex(x=>x.type===type&&predicate(x));return i<0?null:this.messages.splice(i,1)[0];},type+' on '+this.id);}
+ async ready(){const r=await this.next('ready');assert.equal(this.ws.protocol,protocols[this.version]);assert.equal(r.version,this.version);assert.equal(r.codec,this.version===1?'jpeg1':'jpeg2');assert.equal(r.selfId,this.id);return r;}
+ async start(kind='screen',desktop=true){const m={type:'start',kind,width:640,height:360,fps:5,controlCapable:kind==='screen',...(this.version>=2?{profile:'legacy'}:{}),...(this.version===3?{desktopCapable:desktop}:{})};this.send(m);return this.next('started');}
+ async watch(streamId,enabled=true){this.send({type:'watch',streamId,enabled});return this.next('watching',x=>x.streamId===streamId&&x.enabled===enabled);}
+ desktop(grant,seq,event,extra={}){this.send({type:'desktop.input',streamId:grant.streamId,grantId:grant.grantId,seq,event,...extra});}
+}
+
+test('attended desktop grants: separate consent and arm, exact typed input, expiry, legacy and immediate revocation',{timeout:90000},async()=>{
+ const tls=testCertificate();let clock=1_800_100_000;const store=openAccounts(':memory:',()=>clock),live=[];let server,origin,path;
+ async function api(url,body,cookie,status=200){const req=request(origin+url,{ca:tls.cert,rejectUnauthorized:true,minVersion:'TLSv1.3',agent:false,timeout:5000,method:body===undefined?'GET':'POST',headers:{...(cookie?{Cookie:cookie}:{}),...(body===undefined?{}:{Origin:origin,'X-Takt':'1','Content-Type':'application/json'})}});req.on('timeout',()=>req.destroy(new Error('fixture HTTPS timeout')));const response=once(req,'response');req.end(body===undefined?undefined:JSON.stringify(body));const [res]=await response,parts=[];for await(const p of res)parts.push(p);const value=JSON.parse(Buffer.concat(parts));assert.equal(res.statusCode,status,url+' '+value.error);assert.equal(res.headers['cache-control'],'no-store');return {value,cookie:res.headers['set-cookie']?.[0]?.split(';')[0]};}
+ const act=async(a,action,params)=>(await api('/api/action',{action,...params},a.cookie)).value;
+ async function ticket(a,version,web,status=200,target=path){const r=(await api(target+(web?'/media-web-ticket':'/media-ticket'),version===1?{}:{version},a.cookie,status)).value;if(status!==200)return r;assert.deepEqual(Object.keys(r).sort(),version===1?['expiresIn','ticket']:['expiresIn','ticket','version']);assert.equal(r.expiresIn,15);if(version!==1)assert.equal(r.version,version);assert.match(r.ticket,/^[A-Za-z0-9_-]{43}$/);return r.ticket;}
+ function open(a,version,web,token,target=path){const url=origin.replace('https:','wss:')+target+(web?'/media-web':'/media');assert.ok(!url.includes(token));const ws=new WebSocket(url,web?[protocols[version],'takt.media.ticket.'+token]:[protocols[version]],{ca:tls.cert,rejectUnauthorized:true,minVersion:'TLSv1.3',followRedirects:false,perMessageDeflate:false,handshakeTimeout:5000,headers:web?{Origin:origin,Cookie:a.cookie,'Sec-Fetch-Site':'same-origin'}:{Origin:origin,'X-Takt':'1',Authorization:'TaktMedia '+token}});live.push(ws);return ws;}
+ async function connect(a,version,web,target=path){const t=await ticket(a,version,web,200,target),p=new Peer(open(a,version,web,t,target),a.value.user.id,version);await p.ready();return p;}
+ async function rejected(a,version,web,token,status){const ws=open(a,version,web,token);const got=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error('upgrade rejection timeout')),5000);ws.on('error',()=>{});ws.once('open',()=>{clearTimeout(timer);reject(new Error('incompatible upgrade accepted'));ws.terminate();});ws.once('unexpected-response',(_q,res)=>{clearTimeout(timer);res.resume();resolve(res.statusCode);ws.terminate();});});assert.equal(got,status);}
+ async function requested(host,controller,streamId){controller.send({type:'desktop.request',streamId});const p=await controller.next('desktop.pending',m=>m.streamId===streamId);const r=await host.next('desktop.request',m=>m.requestId===p.requestId);assert.equal(r.requesterId,controller.id);assert.equal(r.streamId,streamId);return r;}
+ async function granted(host,controller,streamId,req){host.send({type:'desktop.answer',streamId,requestId:req.requestId,allow:true});const [a,b]=await Promise.all([host.next('desktop.granted',m=>m.requestId===req.requestId),controller.next('desktop.granted',m=>m.requestId===req.requestId)]);assert.deepEqual(a,b);assert.deepEqual(Object.keys(a).sort(),['controllerId','expiresIn','grantId','ownerId','requestId','streamId','type']);assert.equal(a.ownerId,host.id);assert.equal(a.controllerId,controller.id);assert.equal(a.expiresIn,60);return a;}
+ async function arm(host,controller,g){host.send({type:'desktop.arm',streamId:g.streamId,grantId:g.grantId});const [a,b]=await Promise.all([host.next('desktop.armed',m=>m.grantId===g.grantId),controller.next('desktop.armed',m=>m.grantId===g.grantId)]);assert.deepEqual(a,b);assert.equal(a.ownerId,host.id);assert.equal(a.controllerId,controller.id);assert.ok(Number.isInteger(a.expiresIn)&&a.expiresIn>0&&a.expiresIn<=60);return a;}
+ async function allow(host,controller,streamId){const r=await requested(host,controller,streamId),g=await granted(host,controller,streamId,r);await arm(host,controller,g);return g;}
+ async function revoke(host,controller,g,reason){const [a,b]=await Promise.all([host.next('desktop.revoked',m=>m.grantId===g.grantId),controller.next('desktop.revoked',m=>m.grantId===g.grantId)]);assert.deepEqual(a,b);if(reason)assert.equal(a.reason,reason);return a;}
+ const point={type:'move',x:12345,y:45678};
+ const noDelivery=async(host,count,why)=>{await delay(120);assert.equal(host.inputs.length,count,why);};
+ try{
+  await store.initialize(credentials('assist_global_owner'));server=accountServer(store,{...tls,origin:'https://127.0.0.1:0'});server.listen(0,'127.0.0.1');await once(server,'listening');origin='https://127.0.0.1:'+server.address().port;
+  const names=['assist_host','assist_helper','assist_observer','assist_legacy','assist_nativehelper','assist_outside'];const accounts=[];for(const [i,name] of names.entries()){const c=credentials(name);await store.register(c,'assist-fixture-'+i,undefined);accounts.push(await api('/api/login',c));}
+  const [ha,ba,ca,da,ea,oa]=accounts;const {communityId:cid}=await act(ha,'community.create',{name:'Synthetic assistance fixture'});for(const member of [ba,ca,da,ea]){const {code}=await act(ha,'invite.create',{communityId:cid});await act(member,'invite.accept',{code});}const {communityId:other}=await act(oa,'community.create',{name:'Unrelated fixture'});const room=(await api('/api/communities/'+cid,undefined,ha.cookie)).value,otherRoom=(await api('/api/communities/'+other,undefined,oa.cookie)).value;path=`/api/communities/${cid}/channels/${room.channels.find(x=>x.kind==='voice').id}`;const otherPath=`/api/communities/${other}/channels/${otherRoom.channels.find(x=>x.kind==='voice').id}`;
+  await ticket(oa,3,false,404);const wrong=await ticket(ba,3,true);await rejected(ba,2,true,wrong,401);await rejected(ba,3,true,wrong,401);
+  const host=await connect(ha,3,false),helper=await connect(ba,3,true),observer=await connect(ca,3,true),legacy=await connect(da,2,false),native=await connect(ea,3,false),outside=await connect(oa,3,false,otherPath);
+  // Neither a Web source nor an ordinary camera can advertise OS input.
+  helper.send({type:'start',kind:'screen',width:640,height:360,fps:5,profile:'legacy',controlCapable:true,desktopCapable:true});await helper.next('error',m=>m.code==='invalid_request'||m.code==='not_granted');
+  host.send({type:'start',kind:'camera',width:640,height:360,fps:5,profile:'legacy',controlCapable:true,desktopCapable:true});await host.next('error',m=>m.code==='invalid_request'||m.code==='not_granted');
+  const started=await host.start(),stream=started.streamId;assert.equal(started.desktopCapable,true);
+  await until(()=>helper.latest.streams.some(s=>s.streamId===stream&&s.desktopCapable&&s.desktopControllerId===0&&!s.desktopArmed),'v3 capability roster');await until(()=>legacy.latest.streams.some(s=>s.streamId===stream),'old quality roster');assert.ok(!Object.hasOwn(legacy.latest.streams.find(s=>s.streamId===stream),'desktopCapable'));assert.ok(!Object.hasOwn(legacy.latest.streams.find(s=>s.streamId===stream),'desktopControllerId'));
+  helper.send({type:'desktop.request',streamId:stream});await helper.next('error',m=>m.code==='not_granted');outside.send({type:'desktop.request',streamId:stream});await outside.next('error',m=>m.code==='not_found'||m.code==='not_granted');
+  for(const p of [helper,observer,legacy,native])await p.watch(stream);
+  legacy.send({type:'desktop.request',streamId:stream});await legacy.next('error',m=>m.code==='invalid_request');
+  // Old clients can still use ordinary pointer guidance; desktop does not
+  // alter old authorization or wire fields. A pointer grant never grants input.
+  legacy.send({type:'control.request',streamId:stream});const pr=await host.next('control.request',m=>m.requesterId===legacy.id);host.send({type:'control.answer',streamId:stream,requestId:pr.requestId,allow:true});const pg=await legacy.next('control.granted');await host.next('control.granted',x=>x.grantId===pg.grantId);legacy.send({type:'input',streamId:stream,grantId:pg.grantId,seq:0,x:10,y:20});assert.deepEqual(await host.next('input'),{type:'input',streamId:stream,grantId:pg.grantId,seq:0,x:10,y:20,controllerId:legacy.id});
+  helper.send({type:'desktop.request',streamId:stream});await helper.next('error',m=>m.code==='media_busy'||m.code==='not_granted');await noDelivery(host,0,'pointer grant gives no OS input');host.send({type:'control.revoke',streamId:stream,grantId:pg.grantId});await Promise.all([host.next('control.revoked'),legacy.next('control.revoked')]);
+  const req1=await requested(host,helper,stream);assert.equal(req1.requesterName,ba.value.user.username);observer.send({type:'desktop.answer',streamId:stream,requestId:req1.requestId,allow:true});await noDelivery(host,0,'observer cannot approve');assert.ok(!helper.messages.some(m=>m.type==='desktop.granted'));
+  host.send({type:'desktop.answer',streamId:stream,requestId:req1.requestId,allow:false});await helper.next('desktop.denied',m=>m.requestId===req1.requestId&&m.reason==='declined');
+  const stale=await requested(host,helper,stream);clock+=16;await helper.next('desktop.denied',m=>m.requestId===stale.requestId&&m.reason==='expired');host.send({type:'desktop.answer',streamId:stream,requestId:stale.requestId,allow:true});await noDelivery(host,0,'expired request cannot approve');
+  const req2=await requested(host,helper,stream),g=await granted(host,helper,stream,req2);helper.desktop(g,0,point);observer.desktop(g,1,point);helper.send({type:'desktop.arm',streamId:stream,grantId:g.grantId});await noDelivery(host,0,'no input pre-arm, requester cannot arm');assert.ok(!helper.messages.some(m=>m.type==='desktop.armed'));
+  await arm(host,helper,g);await until(()=>native.latest.streams.some(s=>s.streamId===stream&&s.desktopControllerId===helper.id&&s.desktopArmed),'armed roster');assert.ok(!Object.hasOwn(legacy.latest.streams.find(s=>s.streamId===stream),'desktopArmed'));
+  // Actual forwarded typed events arrive at the authenticated consenting host
+  // ONLY; no event ever goes to a watcher/old client or outside the channel.
+  const events=[point,{type:'click',x:200,y:300,button:'left'},{type:'scroll',x:400,y:500,delta:-2},{type:'text',text:'Ж'},{type:'text',text:'🙂'},{type:'key',key:'ArrowLeft'},{type:'click',x:201,y:301,button:'right'}];
+  let seq=10;for(const event of events){helper.desktop(g,seq,event);const input=await host.next('desktop.input',m=>m.seq===seq);assert.deepEqual(input,{type:'desktop.input',streamId:stream,grantId:g.grantId,seq,event,controllerId:helper.id});seq++;await delay(160);}
+  for(const peer of [helper,observer,legacy,native,outside])assert.equal(peer.inputs.length,0,'owner only forwarding');
+  helper.desktop(g,seq-1,point);observer.desktop(g,seq+50,point);helper.desktop({...g,grantId:g.grantId+1},seq+51,point);await noDelivery(host,events.length,'replay/spoof/wrong grant denied');
+  // Malformed values and forbidden keyboard/script-like payload cannot cross
+  // the network authorization gate. No real device receives any test event.
+  const invalid=[{type:'text',text:'multiple'},{type:'text',text:'\n'},{type:'text',text:'\u200d'},{type:'text',text:'\ue000'},{type:'key',key:'Meta'},{type:'key',key:'F1'},{type:'key',key:'Ctrl+Alt+Delete'},{type:'click',x:1,y:1,button:'middle'},{type:'scroll',x:1,y:1,delta:0},{type:'move',x:-1,y:2},{type:'drag',x:1,y:2,toX:300,toY:500}];for(const event of invalid){helper.desktop(g,seq++,event);await delay(40);}helper.desktop(g,seq++,point,{controllerId:observer.id});helper.ws.send(`{"type":"desktop.input","streamId":${stream},"grantId":${g.grantId},"seq":${seq++},"event":{"type":"move","x":1,"x":2,"y":0}}`);await noDelivery(host,events.length,'strict typed event and duplicate raw JSON key only');
+  helper.send({type:'desktop.revoke',streamId:stream,grantId:g.grantId});await revoke(host,helper,g);helper.desktop(g,seq++,point);await noDelivery(host,events.length,'revoked grant cannot deliver late input');
+  // Expiry tests use the injected fixture clock, while implementation also
+  // enforces monotonic deadlines independently. Never prolong the real grant.
+  const unarmedReq=await requested(host,native,stream),unarmed=await granted(host,native,stream,unarmedReq);clock+=13;await revoke(host,native,unarmed,'unarmed');native.desktop(unarmed,1,point);await noDelivery(host,events.length,'unarmed timeout');
+  const exp=await allow(host,native,stream);clock+=61;await revoke(host,native,exp,'expired');native.desktop(exp,1,point);await noDelivery(host,events.length,'expired grant no late delivery');
+  const watchGrant=await allow(host,native,stream);await native.watch(stream,false);await revoke(host,native,watchGrant,'unwatch');native.desktop(watchGrant,2,point);await noDelivery(host,events.length,'watch loss immediately revokes');await native.watch(stream);
+  // Overflow of discrete operations is not queued or replayed. The grant
+  // must be revoked, and subsequent packets must remain blocked.
+  const ratelimit=await allow(host,native,stream);for(let i=0;i<10;i++){native.desktop(ratelimit,i,{type:'click',x:100,y:100,button:'left'});await delay(25);if(host.messages.some(m=>m.type==='desktop.revoked'&&m.grantId===ratelimit.grantId))break;}await revoke(host,native,ratelimit,'limited');const afterRate=host.inputs.length;assert.ok(afterRate-events.length<=8,'bounded action burst');native.desktop(ratelimit,50,point);await noDelivery(host,afterRate,'overload revoke drops later input');
+  const memberGrant=await allow(host,helper,stream);await act(ha,'member.remove',{communityId:cid,userId:helper.id});await host.next('desktop.revoked',m=>m.grantId===memberGrant.grantId);await until(()=>helper.closed,'membership removal closes helper');
+  const stopped=await allow(host,native,stream);host.send({type:'stop',streamId:stream});await Promise.all([host.next('stopped',m=>m.streamId===stream),revoke(host,native,stopped,'stopped')]);native.desktop(stopped,99,point);await noDelivery(host,afterRate,'stopped source drops grant');
+  const next=await host.start();await native.watch(next.streamId);const loggedOut=await allow(host,native,next.streamId);await api('/api/logout',{},ea.cookie);await host.next('desktop.revoked',m=>m.grantId===loggedOut.grantId);await until(()=>native.closed,'logout closes active desktop controller');
+  // Ordinary account text and old visual pointer fields remain compatible.
+  const textid=room.channels.find(x=>x.kind==='text').id;const m=await act(ha,'message.send',{communityId:cid,channelId:textid,text:'Synthetic attended assistance test, no OS input',clientNonce:randomBytes(16).toString('hex')});assert.ok(m.message.id);
+  for(const peer of [legacy,outside])assert.ok(!peer.messages.some(x=>x.type.startsWith('desktop.')&&x.type!=='desktop.denied'),'old/outside never sees desktop events');
+  // A hard burst may disconnect the host rather than queue revocation behind
+  // stale OS input. Either explicit revoke or socket loss is fail-closed.
+  await observer.watch(next.streamId);const flood=await allow(host,observer,next.streamId);const beforeFlood=host.inputs.length;for(let i=0;i<48;i++)observer.desktop(flood,i,{type:'click',x:100,y:100,button:'left'});await until(()=>host.closed||host.messages.some(m=>m.type==='desktop.revoked'&&m.grantId===flood.grantId),'hard flood host fail closed');await until(()=>observer.closed||observer.messages.some(m=>m.type==='desktop.revoked'&&m.grantId===flood.grantId),'hard flood controller fail closed');const afterFlood=host.inputs.length;assert.ok(afterFlood-beforeFlood<=8,'hard flood limited');if(observer.ws.readyState===WebSocket.OPEN)observer.desktop(flood,100,point);await noDelivery(host,afterFlood,'hard flood no later input');
+ }finally{for(const ws of live)ws.terminate();if(server){const done=new Promise(r=>server.close(r));server.closeAllConnections();await done;}store.close();}
+});

@@ -25,6 +25,7 @@ pub struct Rect {
     pub bottom: i32,
 }
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct Point {
     pub x: i32,
     pub y: i32,
@@ -68,6 +69,34 @@ pub struct Memory {
     pub resident: usize,
     pub other: [usize; 6],
 }
+#[repr(C)]
+#[derive(Default)]
+pub struct MinMaxInfo {
+    pub reserved: Point,
+    pub max_size: Point,
+    pub max_position: Point,
+    pub min_track: Point,
+    pub max_track: Point,
+}
+#[repr(C)]
+#[derive(Default)]
+pub struct MonitorInfo {
+    pub size: u32,
+    pub monitor: Rect,
+    pub work: Rect,
+    pub flags: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+pub struct ScrollInfo {
+    pub size: u32,
+    pub mask: u32,
+    pub min: i32,
+    pub max: i32,
+    pub page: u32,
+    pub pos: i32,
+    pub track: i32,
+}
 #[link(name = "user32")]
 extern "system" {
     pub fn SetProcessDPIAware() -> i32;
@@ -98,6 +127,15 @@ extern "system" {
         mask: *const u8,
         colors: *const u8,
     ) -> H;
+    pub fn MoveWindow(w: H, x: i32, y: i32, width: i32, height: i32, repaint: i32) -> i32;
+    pub fn GetClientRect(w: H, rect: *mut Rect) -> i32;
+    pub fn GetWindowRect(w: H, rect: *mut Rect) -> i32;
+    pub fn GetForegroundWindow() -> H;
+    pub fn GetShellWindow() -> H;
+    pub fn GetClassNameW(w: H, cls: *mut u16, len: i32) -> i32;
+    pub fn MonitorFromWindow(w: H, flags: u32) -> H;
+    pub fn GetMonitorInfoW(monitor: H, info: *mut MonitorInfo) -> i32;
+    pub fn GetScrollInfo(w: H, bar: i32, info: *mut ScrollInfo) -> i32;
     pub fn ShowWindow(w: H, action: i32) -> i32;
     pub fn AdjustWindowRect(rect: *mut Rect, style: u32, menu: i32) -> i32;
     pub fn GetMessageW(msg: *mut Msg, w: H, min: u32, max: u32) -> i32;
@@ -111,7 +149,6 @@ extern "system" {
     pub fn GetDlgItem(w: H, id: i32) -> H;
     pub fn GetFocus() -> H;
     pub fn SetFocus(w: H) -> H;
-    pub fn GetNextDlgTabItem(w: H, ctl: H, back: i32) -> H;
     pub fn GetKeyState(k: i32) -> i16;
     pub fn EnableWindow(w: H, on: i32) -> i32;
     pub fn IsWindowEnabled(w: H) -> i32;
@@ -148,6 +185,7 @@ extern "system" {
 }
 #[link(name = "gdi32")]
 extern "system" {
+    pub fn Polygon(d: H, points: *const Point, count: i32) -> i32;
     pub fn CreateFontW(
         h: i32,
         w: i32,
@@ -172,10 +210,11 @@ extern "system" {
     pub fn SelectObject(d: H, o: H) -> H;
     pub fn DeleteObject(o: H) -> i32;
     pub fn RoundRect(d: H, x: i32, y: i32, r: i32, b: i32, w: i32, h: i32) -> i32;
+    #[cfg(test)]
     pub fn CreateCompatibleDC(d: H) -> H;
+    #[cfg(test)]
     pub fn CreateCompatibleBitmap(d: H, w: i32, h: i32) -> H;
-    pub fn BitBlt(dst: H, x: i32, y: i32, w: i32, h: i32, src: H, sx: i32, sy: i32, op: u32)
-        -> i32;
+    #[cfg(test)]
     pub fn DeleteDC(d: H) -> i32;
 }
 #[link(name = "kernel32")]
@@ -189,17 +228,6 @@ extern "system" {
     pub fn LoadLibraryExW(name: *const u16, file: usize, flags: u32) -> usize;
     pub fn GetProcAddress(library: usize, name: *const u8) -> usize;
 }
-#[link(name = "shell32")]
-extern "system" {
-    pub fn ShellExecuteW(
-        owner: H,
-        op: *const u16,
-        file: *const u16,
-        args: *const u16,
-        dir: *const u16,
-        show: i32,
-    ) -> isize;
-}
 pub unsafe fn dark_bar(w: H) {
     let lib = LoadLibraryExW(wide("dwmapi.dll").as_ptr(), 0, 0x800);
     if lib == 0 {
@@ -211,7 +239,7 @@ pub unsafe fn dark_bar(w: H) {
     }
     let set: unsafe extern "system" fn(H, u32, *const i32, u32) -> i32 = std::mem::transmute(p);
     set(w, 20, &1, 4);
-    set(w, 35, &0x201711, 4);
+    set(w, 35, &0x24201e, 4);
 }
 pub unsafe fn copy_invite(w: H, text: &str) -> bool {
     if OpenClipboard(w) == 0 {
@@ -252,10 +280,10 @@ pub unsafe fn copy_invite(w: H, text: &str) -> bool {
     CloseClipboard();
     result
 }
-pub unsafe fn memory() -> usize {
+pub unsafe fn working_set() -> Option<usize> {
     let mut m: Memory = std::mem::zeroed();
     let n = std::mem::size_of::<Memory>() as u32;
     m.size = n;
-    K32GetProcessMemoryInfo(usize::MAX, &mut m, n);
-    m.resident
+    (K32GetProcessMemoryInfo(usize::MAX, &mut m, n)!=0).then_some(m.resident)
 }
+pub unsafe fn memory() -> usize {working_set().unwrap_or(0)}

@@ -1,0 +1,26 @@
+[Unit]
+Description=Takt private-room TCP relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=takt-relay
+Group=takt-relay
+ExecStart=/usr/local/bin/takt-relay 0.0.0.0:7443 --host-key-file /etc/takt-relay/host.key
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+MemoryMax=128M
+TasksMax=1024
+LimitNOFILE=2048
+
+[Install]
+WantedBy=multi-user.target

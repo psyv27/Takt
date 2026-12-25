@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#191b26">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/takt-192.png" sizes="192x192" type="image/png">
+  <title>Takt · Сообщества</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/voice-web.js" defer></script>
+  <script src="/media-web.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <defs>
+      <symbol id="wave" viewBox="0 0 36 36">
+        <path d="M4 15v6m7-12v18m7-23v28m7-22v16m7-12v8" stroke-width="4.4"/>
+      </symbol>
+      <symbol id="hash" viewBox="0 0 24 24"><path d="M10 3 6 21M18 3l-4 18M4 9h17M3 15h17"/></symbol>
+      <symbol id="sound" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3zM16 8q4 4 0 8M19 5q7 7 0 14"/></symbol>
+      <symbol id="people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 20a7 6 0 0 1 14 0M16 5a3.5 3.5 0 0 1 0 6.5M18 15q4 1 4 5"/></symbol>
+      <symbol id="link" viewBox="0 0 24 24"><path d="m9 15 6-6m-4.5-.2 4-4a3.5 3.5 0 0 1 5 5l-4 4m-2 1.4-4 4a3.5 3.5 0 0 1-5-5l4-4"/></symbol>
+      <symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 6-8 11-8-5-8-11V5zM9 12l2 2 4-5"/></symbol>
+      <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+      <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+      <symbol id="edit" viewBox="0 0 24 24"><path d="m4 15 12-12 5 5-12 12-6 1zM13 6l5 5"/></symbol>
+      <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></symbol>
+      <symbol id="logout" viewBox="0 0 24 24"><path d="M11 4H4v16h7M9 12h12m-5-5 5 5-5 5"/></symbol>
+      <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 10a8.2 8.2 0 1 0-.8 6M20 4v6h-6"/></symbol>
+      <symbol id="menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+      <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></symbol>
+      <symbol id="copy" viewBox="0 0 24 24"><rect width="12" height="13" x="9" y="8" rx="2"/><path d="M5 16H3V3h12v1"/></symbol>
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+      <symbol id="send" viewBox="0 0 24 24"><path d="m3 4 18 8-18 8 3-8-3-8zm3 8h15"/></symbol>
+      <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
+      <symbol id="settings" viewBox="0 0 24 24"><path d="m10 2-.6 2.6-2.1 1.2-2.5-.7-2 3.5 1.9 1.8v3.2l-1.9 1.8 2 3.5 2.5-.7 2.1 1.2L10 22h4l.6-2.6 2.1-1.2 2.5.7 2-3.5-1.9-1.8v-3.2l1.9-1.8-2-3.5-2.5.7-2.1-1.2L14 2z"/><circle cx="12" cy="12" r="3.3"/></symbol>
+      <symbol id="bubble" viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/></symbol>
+      <symbol id="headset" viewBox="0 0 24 24"><path d="M3 15v-3a9 9 0 0 1 18 0v3"/><rect x="3" y="12" width="5" height="9" rx="2"/><rect x="16" y="12" width="5" height="9" rx="2"/></symbol>
+      <symbol id="smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 14q4 6 8 0M9 9v1m6-1v1"/></symbol>
+      <symbol id="fox" viewBox="0 0 64 64">
+        <path fill="#131324" d="M0 0h64v64H0z"/><path fill="#49415d" d="M6 64Q8 41 30 41t26 23"/>
+        <path fill="#ea743e" d="M9 35 14 6q9 3 13 12l11-1Q43 8 50 6l2 23 8 10-27 12-25-9 6-3z"/>
+        <path fill="#602e36" d="m14 25 2-14 7 10m19-2 6-8 1 12"/>
+        <path fill="#ffce9a" d="M9 37q12-5 26 2l7-7 18 7-26 12-25-9 6-2z"/>
+        <path fill="#181326" d="m23 28 8 2-2 4-3-1zm21 0h5v4h-3zm9 9h8l-4 5zM14 45l22 6-3 13z"/>
+      </symbol>
+      <symbol id="astro" viewBox="0 0 64 64">
+        <path fill="#131831" d="M0 0h64v64H0z"/><path stroke="#fff" d="M9 12h2m43-4h2M5 42h2m5-19h1m20-18h1m24 42h2"/>
+        <path fill="#aba7d0" d="M9 64q1-21 21-21t24 21"/><circle cx="33" cy="31" r="22" fill="#ded9ec"/><circle cx="37" cy="31" r="18" fill="#645584"/><circle cx="38" cy="31" r="15" fill="#17142c"/>
+        <path fill="none" stroke="#d7c6ff" stroke-width="3" d="M27 25q5-10 18-5"/><rect x="9" y="25" width="10" height="15" rx="4" fill="#8178a2"/><path stroke="#ffac70" stroke-width="4" d="M16 53l7 4"/>
+      </symbol>
+      <symbol id="kitty" viewBox="0 0 64 64"><path fill="#386578" d="M0 0h64v64H0z"/><path fill="#131735" d="M8 10h8v5h6v6h20v-6h6v-5h8v39h-6v6H14v-6H8z"/><path fill="#72e5db" d="M12 16h3v5h6v5h22v-5h6v-5h3v29h-5v5H17v-5h-5z"/><path fill="#182543" d="M19 31h5v8h-5zm21 0h5v8h-5zm-12 7h8v4h-8z"/></symbol>
+      <symbol id="beats" viewBox="0 0 64 64"><path fill="#563873" d="M0 0h64v64H0z"/><path fill="#191730" d="M4 64 12 25Q15 4 34 4t20 29l7 31"/><path fill="#f3ad91" d="M24 32q12-4 18-15l9 14-2 9-12 9v8L23 46z"/><path fill="#242135" d="M31 32h6v4h-4zm13-2h4v4h-3z"/><path fill="none" stroke="#c58aff" stroke-width="5" d="M11 37Q9 8 33 8q19 0 19 23"/><rect fill="#9663db" x="7" y="27" width="16" height="21" rx="7"/><circle fill="#4a306b" cx="15" cy="37" r="5"/></symbol>
+      <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-4 0h8"/></symbol>
+      <symbol id="mic-off" viewBox="0 0 24 24"><path d="M9 9V5a3 3 0 0 1 6 0v4M9 12a3 3 0 0 0 3 3h1M5 11v1a7 7 0 0 0 12 5m2-6v1M12 19v3m-4 0h8M3 3l18 18"/></symbol>
+      <symbol id="phone" viewBox="0 0 24 24"><path d="M3 15v-3c5-6 13-6 18 0v3l-5 1-1-3a9 9 0 0 0-6 0l-1 3z" fill="currentColor"/></symbol>
+      <symbol id="camera" viewBox="0 0 24 24"><rect x="3" y="5" width="13" height="14" rx="3"/><path d="m16 9 5-3v12l-5-3"/></symbol>
+      <symbol id="screen" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10m-5-7V7m-3 3 3-3 3 3"/></symbol>
+      <symbol id="pointer" viewBox="0 0 24 24"><path d="m5 3 14 13-6 1-3 5z"/></symbol>
+      <symbol id="stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></symbol>
+      <symbol id="horizon" viewBox="0 0 320 156" preserveAspectRatio="xMidYMid slice" stroke="none" shape-rendering="crispEdges">
+        <defs>
+          <path id="pine" d="M0 0l-3 12h2l-6 9h4l-7 9h5l-8 11h8l-11 12h14v8h4v-8h14L6 41h7L5 30h5l-7-9h4l-6-9h2z"/>
+        </defs>
+
+        <g shape-rendering="geometricPrecision"><circle cx="246" cy="34" r="18" fill="#ffe5cf"/></g>
+        <path fill="#edb5b9" d="M232 29h5v-6h9v4h5v4h-7v6h-8v-4h-4zm20 6h8v6h-4v4h-6z"/>
+        <path fill="#f4b0cc" opacity=".58" d="M0 36h22v-5h9v-4h13v5h9v3h17v3H0zm38 11h34v-4h13v4h11v2H38zm126 6h27v-4h12v-3h15v6h18v3h-72zm108-12h17v-4h12v-5h19v11h-48zM111 17h23v2h-23z"/>
+        <path fill="#fff1eb" d="M37 14h2v2h-2zm55 17h2v2h-2zm75-20h2v2h-2zm44 21h2v2h-2zm80-18h2v2h-2z"/>
+        <path fill="#7366b6" d="M0 78 43 59 64 74 107 51 172 94 219 63 251 79 277 64 320 86V156H0z"/>
+        <path fill="#393578" d="M0 98 54 66 67 71 104 52 126 66 133 65 179 94 211 80 240 88 274 71 320 116V156H0z"/>
+        <path fill="#9586dc" d="M18 94 54 66 64 73 41 81 36 89zm41 4 42-44 22 12-10-1 25 20-28-13-11-10-13 25 1-10zm54-20 19 11 15 18zm75 22 22-20 10 5-10 1zm49-5 37-24-7 13-9 1-4 8z"/>
+        <path fill="#f3bfdf" d="m77 67 27-15 24 15-14-5-1 4-10-10-8 12 1-7-9 7 1-4zm132 4 10-8 17 9-15-4-2 4-2-5z"/>
+        <path fill="#514e9c" d="m0 93 36-6 39 20 32-11 52 15 47-15 19 5 37-12 58 3v64H0z"/>
+        <defs><g id="grove">
+        <use href="#pine" transform="translate(0 6) scale(.29)"/><use href="#pine" transform="translate(6 1) scale(.4)"/>
+        <use href="#pine" transform="translate(13 9) scale(.26)"/><use href="#pine" transform="translate(19 4) scale(.38)"/>
+        <use href="#pine" transform="translate(26 0) scale(.46)"/><use href="#pine" transform="translate(32 5) scale(.36)"/>
+        <use href="#pine" transform="translate(39 3) scale(.41)"/></g>
+        <g id="forest"><path d="M0 17 144 46 320 14v50H0Z"/><use href="#grove"/><use href="#grove" x="42" y="7"/><use href="#grove" x="84" y="17"/><use href="#grove" x="126" y="26"/><use href="#grove" x="168" y="21"/><use href="#grove" x="210" y="15"/><use href="#grove" x="252" y="6"/><use href="#grove" x="294"/></g></defs>
+        <use href="#forest" y="86" fill="#37346e"/><use href="#forest" y="98" fill="#202154"/><use href="#forest" y="111" fill="#121330"/>
+        <g fill="#0c0f27"><use href="#pine" transform="translate(23 66) scale(1.7)"/><use href="#pine" transform="translate(50 96) scale(1.15)"/><use href="#pine" transform="translate(295 80) scale(1.5)"/><use href="#pine" transform="translate(265 106)"/></g>
+      </symbol>
+      <symbol id="key" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></symbol>
+      <symbol id="eye" viewBox="0 0 24 24"><path d="M2 12Q12-3 22 12 12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="hide" viewBox="0 0 24 24"><path d="M3 3l18 18M8 6q8-4 14 6l-3 4M5 8l-3 4q6 10 14 6"/></symbol>
+    </defs>
+  </svg>
+  <main id="start" class="center">
+    <div class="loading" role="status">Загрузка Takt…</div>
+    <noscript>Чтобы открыть панель, включите JavaScript.</noscript>
+  </main>
+  <main id="auth" class="center" hidden>
+    <div class="auth-card">
+      <div class="cover">
+        <div class="brand"><svg class="icon"><use href="#wave"/></svg>Такт</div>
+        <svg class="art" viewBox="0 0 400 276" aria-hidden="true">
+          <defs>
+            <linearGradient id="tile" x2="1" y2="1">
+              <stop stop-color="#cbc5ff"/><stop offset="1" stop-color="#7d76e9"/>
+            </linearGradient>
+            <linearGradient id="slate" x2="1" y2="1">
+              <stop stop-color="#4b4c75"/><stop offset="1" stop-color="#272a42"/>
+            </linearGradient>
+          </defs>
+          <g fill="none" stroke="#b4abff" stroke-opacity=".23">
+            <ellipse cx="200" cy="139" rx="195" ry="73" transform="rotate(-19 200 139)"/>
+            <ellipse cx="200" cy="139" rx="180" ry="84" transform="rotate(24 200 139)" stroke-dasharray="4 6"/>
+            <circle cx="200" cy="139" r="117" stroke-opacity=".12"/>
+          </g>
+          <g fill="#d0c8ff">
+            <circle cx="36" cy="151" r="4"/><circle cx="298" cy="205" r="3"/><circle cx="155" cy="31" r="2"/>
+            <path d="m345 101 3 10 10 3-10 3-3 10-3-10-10-3 10-3ZM128 216l2 7 7 2-7 2-2 7-2-7-7-2 7-2Z"/>
+          </g>
+          <g stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7">
+            <g transform="translate(53 59) rotate(-13 34 34)">
+              <rect y="5" width="68" height="68" rx="19" fill="#1b1d31"/>
+              <rect width="68" height="68" rx="19" fill="url(#slate)" stroke="#7771ad" stroke-width="1"/>
+              <use href="#hash" x="15" y="15" width="38" height="38" fill="none" stroke="#ddd8ff"/>
+            </g>
+            <g transform="translate(272 151) rotate(14 38 38)">
+              <rect y="6" width="76" height="76" rx="22" fill="#1b1d31"/>
+              <rect width="76" height="76" rx="22" fill="url(#slate)" stroke="#7771ad" stroke-width="1"/>
+              <use href="#people" x="17" y="17" width="42" height="42" fill="none" stroke="#ddd8ff"/>
+            </g>
+            <g transform="translate(135 72) rotate(-9 65 65)">
+              <rect y="9" width="130" height="130" rx="38" fill="#5046b7"/>
+              <rect width="130" height="130" rx="38" fill="url(#tile)" stroke="#d9d3ff"/>
+              <use href="#wave" x="25" y="25" width="80" height="80" fill="none" stroke="#241f51"/>
+            </g>
+          </g>
+        </svg>
+        <div class="intro">
+          <h2>Ваши сообщества</h2>
+          <p>Управляйте каналами, приглашениями и&nbsp;правами участников в одном месте.</p>
+        </div>
+      </div>
+      <form id="credentials" method="post">
+        <h1 id="auth-title">Вход в Takt</h1>
+        <label for="username">Имя пользователя</label>
+        <div class="field">
+          <span aria-hidden="true">@</span>
+          <input id="username" autocomplete="username" required pattern="[a-zA-Z0-9_]{3,32}" maxlength="32" autocapitalize="none" spellcheck="false" title="От 3 до 32 символов, латинские буквы, цифры и знак подчёркивания">
+        </div>
+        <p id="username-help" class="hint" hidden>3–32 символа. Латинские буквы, цифры и знак подчёркивания.</p>
+        <label for="password">Пароль</label>
+        <div class="field">
+          <svg class="icon"><use href="#key"/></svg>
+          <input id="password" type="password" autocomplete="current-password" required>
+          <button type="button" id="reveal" class="icon-button" aria-label="Показать пароль"><svg class="icon"><use href="#eye"/></svg></button>
+        </div>
+        <p id="password-help" class="hint" hidden>От 15 до 128 символов.</p>
+        <p class="error" id="auth-error" role="alert"></p>
+        <button class="primary" id="submit-auth"><span>Войти</span><svg class="icon"><use href="#arrow"/></svg></button>
+        <div class="switch"><span>Нет аккаунта?</span> <button class="flat" type="button" id="switch-auth">Зарегистрироваться</button></div>
+        <button class="install wide" type="button" hidden>Установить Takt</button>
+      </form>
+    </div>
+  </main>
+  <div id="panel" hidden>
+    <header class="app-header">
+      <button class="icon-button menu-trigger" id="open-menu" aria-label="Открыть меню"><svg class="icon"><use href="#menu"/></svg></button>
+      <div class="brand"><svg class="icon" aria-hidden="true"><use href="#wave"/></svg>Такт</div>
+      <span class="app-context">Сообщества</span>
+      <div id="mobile-voice" aria-label="Управление голосом" hidden></div>
+      <div id="mobile-media" aria-label="Управление видео" hidden></div>
+      <button class="install" type="button" hidden>Установить</button>
+    </header>
+    <aside id="sidebar" aria-label="Сообщества и каналы">
+      <button class="icon-button close-menu" id="close-menu" aria-label="Закрыть меню"><svg class="icon"><use href="#close"/></svg></button>
+      <nav id="navigation" aria-label="Сообщества и каналы"></nav>
+      <section id="voice-strip" aria-label="Голосовой канал" hidden></section>
+      <section id="media-strip" aria-label="Видео и демонстрация" hidden></section>
+      <div id="account"></div>
+    </aside>
+    <main id="content" tabindex="-1"></main>
+    <aside id="side-chat" aria-label="Чат во время звонка" hidden></aside>
+    <aside id="members-panel" aria-label="Участники сообщества" hidden></aside>
+  </div>
+  <dialog id="drawer" aria-label="Меню"></dialog>
+  <dialog id="modal" aria-labelledby="modal-title"></dialog>
+  <div id="notice" role="status"></div>
+</body>
+</html>

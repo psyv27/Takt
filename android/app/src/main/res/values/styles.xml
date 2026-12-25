@@ -1,0 +1,22 @@
+<resources>
+    <style name="TaktTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#A49FFF</item>
+        <item name="android:windowBackground">#191B26</item>
+        <item name="android:colorBackground">#191B26</item>
+        <item name="android:colorBackgroundFloating">#222433</item>
+        <item name="android:navigationBarColor">#12141E</item>
+        <item name="android:statusBarColor">#1A1C2B</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:textColorPrimary">#F2F2F9</item>
+        <item name="android:textColorSecondary">#B9BDCB</item>
+        <item name="android:alertDialogTheme">@style/TaktDialog</item>
+    </style>
+    <style name="TaktDialog" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#A49FFF</item>
+        <item name="android:colorBackgroundFloating">#222433</item>
+        <item name="android:textColorPrimary">#F2F2F9</item>
+        <item name="android:textColorSecondary">#B9BDCB</item>
+    </style>
+</resources>

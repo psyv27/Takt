@@ -25,3 +25,14 @@ id_rsa*
 .vscode/
 Thumbs.db
 Desktop.ini
+
+# Local identity database, backups and TLS material
+*.db
+*.db-*
+*.sqlite*
+*.p12
+*.crt
+*.cer
+*.der
+accounts/local/
+node_modules/

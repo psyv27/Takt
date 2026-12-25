@@ -1,0 +1,53 @@
+[Unit]
+Description=Takt Accounts HTTPS service (private staging)
+After=network.target
+ConditionPathExists=/var/lib/takt-accounts/accounts.sqlite
+ConditionPathExists=/etc/takt-accounts/tls.crt
+ConditionPathExists=/etc/takt-accounts/tls.key
+
+[Service]
+Type=simple
+User=takt-accounts
+Group=takt-accounts
+WorkingDirectory=/opt/takt-accounts/current
+Environment=NODE_ENV=production
+Environment=TAKT_ACCOUNTS_DB=/var/lib/takt-accounts/accounts.sqlite
+Environment=TAKT_ACCOUNTS_PORT=8443
+Environment=TAKT_ACCOUNTS_KEY=/etc/takt-accounts/tls.key
+Environment=TAKT_ACCOUNTS_CERT=/etc/takt-accounts/tls.crt
+ExecStart=/opt/takt-accounts/node/bin/node --max-old-space-size=96 /opt/takt-accounts/current/server.mjs serve
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+UMask=0077
+StateDirectory=takt-accounts
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Defence in depth: the application itself listens on 127.0.0.1.
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+MemoryHigh=256M
+MemoryMax=320M
+TasksMax=64
+LimitNOFILE=1024
+
+[Install]
+WantedBy=multi-user.target
