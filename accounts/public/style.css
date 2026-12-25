@@ -595,3 +595,40 @@ dialog .member-list { padding:0; }
   .desktop-actions button { min-height:44px; }
   .desktop-panel-heading { align-items:stretch; }
 }
+/* Room names remain actual text, not just server initials. */
+.room-title,.room-name,.community-name { min-width:0; white-space:normal; overflow-wrap:anywhere; text-align:left; }
+.room-name,.community-name { flex:1; }
+.community-heading h2.room-title { width:100%; }
+.room-search-bar { padding:8px 10px; border-bottom:1px solid #303343; }
+.room-search-trigger { display:flex; width:100%; justify-content:flex-start; min-height:37px; gap:8px; padding:7px 11px; background:#2e3043; border:1px solid #464760; color:#d6cfff; text-align:left; }
+.room-search-trigger .icon { flex:none; width:18px; height:18px; }
+.community-directory { background:#202232; border:1px solid #36384a; border-radius:9px; margin:3px 0 12px; }
+.community-directory summary { cursor:pointer; color:#bfc0d5; font-size:12px; font-weight:650; padding:9px 10px; }
+.community-directory-list { padding:0 5px 5px; max-height:166px; overflow:auto; scrollbar-width:thin; }
+.community-name-link { display:flex; gap:8px; align-items:center; width:100%; min-height:36px; padding:6px 7px; }
+.community-name-link .avatar { width:24px; height:24px; font-size:12px; }
+.community-name-link .community-name { font-size:13px; line-height:1.35; font-weight:600; }
+.room-search-dialog { width:min(620px,calc(100% - 24px)); }
+.room-search-field { display:grid; gap:6px; margin:15px 0 6px; }
+.room-search-input-row { display:flex; align-items:center; gap:8px; }
+.room-search-input-row input { flex:1; min-width:0; margin:0; }
+.room-search-clear { flex:none; min-height:39px; padding:6px 10px; }
+.room-search-status { margin:7px 0 10px; }
+.room-search-results { display:grid; gap:6px; max-height:min(50dvh,540px); overflow:auto; padding:3px; scrollbar-width:thin; }
+.room-search-result { display:flex; min-width:0; width:100%; min-height:50px; gap:10px; align-items:center; justify-content:flex-start; background:#2e3142; border:1px solid #393c51; text-align:left; padding:10px 12px; }
+.room-search-result .icon { flex:none; color:var(--accent); width:21px; height:21px; }
+.room-search-result .details { display:grid; gap:2px; overflow-wrap:anywhere; white-space:normal; }
+.room-search-result .details strong { line-height:1.35; font-size:14px; }
+.room-search-result .details small { color:var(--muted); white-space:normal; font-size:12px; }
+.room-search-result[aria-current] { background:#424068; border-color:#8a7bd7; }
+.room-search-result:focus-visible,.room-search-trigger:focus-visible,.community-name-link:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+.filter-clear { min-height:39px; flex:none; }
+@media(max-width:760px) {
+  #drawer .room-search-trigger { min-height:44px; }
+  #drawer .community-name-link { min-height:42px; }
+  #drawer .community-directory-list { max-height:143px; }
+  .room-search-dialog { width:min(620px,calc(100% - 20px)); padding:16px; }
+  .room-search-result { min-height:54px; }
+  .room-search-results { max-height:46dvh; }
+  .chat-heading h1.room-title { font-size:clamp(17px,5vw,23px); }
+}

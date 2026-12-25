@@ -16,6 +16,8 @@ function messageTime(seconds) {
 }
 let user, communities = [], selected, section, revision = 0, registration = false, toastTimer;
 let activeChat = null, currentCommunity = null, voiceView = null, audioUI = null;
+let roomSearch=null,communityDirectoryOpen=true;
+const roomCatalog=new Map(); // Names/IDs of authorized loaded rooms only, session memory.
 const chatDrafts = new Map(); // Bounded, memory-only; never localStorage/sessionStorage.
 
 // Keep installation optional. The regular HTTPS interface stays usable if the
@@ -162,6 +164,7 @@ byId('switch-auth').onclick = () => authMode(!registration);
 
 function signOut(reason = '') {
   revision++;
+  closeRoomSearch();roomCatalog.clear();communityDirectoryOpen=true;
   closeChat();
   chatDrafts.clear();
   clearTimeout(toastTimer);
@@ -233,7 +236,7 @@ const compact = matchMedia('(max-width: 760px)');
 compact.onchange = () => drawer.close();
 
 function dialog(title, ...children) {
-  audioUI = null;
+  closeRoomSearch();modal.classList.remove('room-search-dialog');audioUI = null;
   if(voiceView)media.setViewVisible(false);
   drawer.close();
   const h = el('h2', '', title);
@@ -242,7 +245,7 @@ function dialog(title, ...children) {
   if (!modal.open) modal.showModal();
 }
 
-modal.onclose = () => { if (!modal.open) { audioUI=null; modal.replaceChildren(); if(voiceView)media.setViewVisible(true); } };
+modal.onclose = () => { if (!modal.open) { closeRoomSearch();audioUI=null; modal.classList.remove('room-search-dialog');modal.replaceChildren(); if(voiceView)media.setViewVisible(true); } };
 modal.oncancel = event => { if (modal.hasAttribute('aria-busy')) event.preventDefault(); };
 
 // All mutations run in a modal so the context cannot change while the request is pending.
@@ -363,18 +366,20 @@ function listFilter(list, label, placeholder) {
   const none = empty('Ничего не найдено. Попробуйте изменить запрос.');
   list.append(none);
   function update() {
-    const query = search.value.trim().toLocaleLowerCase('ru-RU');
+    const query = foldRoomName(search.value);
     let visible = 0;
     for (const item of items) {
-      item.hidden = !item.dataset.search.toLocaleLowerCase('ru-RU').includes(query);
+      item.hidden = !foldRoomName(item.dataset.search).includes(query);
       if (!item.hidden) visible++;
     }
     none.hidden = visible > 0;
     count.textContent = `Показано ${visible} из ${items.length}`;
   }
+  search.maxLength=256;
   search.oninput = update;
+  const clear=button('Очистить',()=>{search.value='';update();search.focus();},'filter-clear');
   update();
-  content.append(el('div','filter-bar',field,count));
+  content.append(el('div','filter-bar',field,clear,count));
 }
 
 function accountDialog() {
@@ -384,6 +389,176 @@ function accountDialog() {
     button('Выйти на этом устройстве',() => promptAction('Завершить сеанс?', 'Выйти','logout',{}),'wide','logout'),
     button('Выйти на всех устройствах',() => promptAction('Завершить все сеансы?', 'Выйти везде','logout-all',{},
       {description:'Вам потребуется снова войти в Takt на каждом устройстве.',danger:true}),'wide warning','logout'));
+}
+
+// Room lookup is a session-local view of verified memberships and room
+// metadata already loaded through the normal selected-community API.
+// Server owners' nonmember "admin" metadata never enters this catalog.
+function foldRoomName(value) {
+  return String(value).normalize('NFKC').toLowerCase().replace(/\u0307/g,'').replace(/\u03c2/g,'σ').replace(/\s+/gu,' ').trim();
+}
+function memberCommunities(items) {
+  return Array.isArray(items)?items.filter(c=>Number.isSafeInteger(c?.id)&&c.id>0&&typeof c.name==='string'&&c.name.length<=256&&
+    ['owner','moderator','member'].includes(c.role)).slice(0,100):[];
+}
+function pruneRoomCatalog(items) {
+  const allowed=new Map(memberCommunities(items).map(c=>[c.id,c]));
+  for(const [id,entry] of roomCatalog){
+    const c=allowed.get(id);
+    if(!c)roomCatalog.delete(id);else entry.communityName=c.name;
+  }
+}
+function rememberRoomCatalog(c) {
+  if(!user||!memberCommunities([c]).length||!Array.isArray(c.members)||!c.members.some(m=>m.id===user.id)||!Array.isArray(c.channels)){
+    if(c?.id)roomCatalog.delete(c.id);return;
+  }
+  const rooms=c.channels.filter(ch=>Number.isSafeInteger(ch?.id)&&ch.id>0&&typeof ch.name==='string'&&ch.name.length<=256&&['text','voice'].includes(ch.kind))
+    .slice(0,100).map(ch=>({id:ch.id,name:ch.name,kind:ch.kind}));
+  if(!roomCatalog.has(c.id)&&roomCatalog.size>=100)roomCatalog.delete(roomCatalog.keys().next().value);
+  roomCatalog.set(c.id,{communityName:c.name,rooms});
+}
+function closeRoomSearch() {
+  const old=roomSearch;roomSearch=null;
+  if(old){old.controller.abort();old.results.replaceChildren();}
+}
+function currentRoomSearch(s) {
+  return roomSearch===s&&modal.open&&user?.id===s.accountId;
+}
+function roomSearchEntries(s) {
+  const rows=[];
+  for(const c of s.members){
+    rows.push({kind:'community',communityId:c.id,name:c.name,communityName:c.name,caption:'Сообщество · '+roles[c.role]});
+    const loaded=roomCatalog.get(c.id);
+    if(!loaded)continue;
+    for(const ch of loaded.rooms){
+      const type=ch.kind==='voice'?'Голосовая комната':'Текстовая комната';
+      rows.push({kind:ch.kind,communityId:c.id,roomId:ch.id,name:ch.name,communityName:c.name,caption:type+' · '+c.name});
+    }
+  }
+  return rows;
+}
+function renderRoomSearch(s) {
+  if(!currentRoomSearch(s))return;
+  s.results.replaceChildren();
+  s.clear.disabled=!s.input.value;
+  s.retry.hidden=!s.error;
+  if(s.loading){s.status.textContent='Проверяем доступ к вашим сообществам…';return;}
+  if(s.error){s.status.textContent='Не удалось проверить доступ. Повторите поиск.';return;}
+  const query=foldRoomName(s.input.value),rows=roomSearchEntries(s);
+  const matches=rows.filter(r=>foldRoomName(r.kind==='community'?r.name:r.communityName+' '+r.name).includes(query));
+  const rank=r=>{
+    const name=foldRoomName(r.name);
+    return (query?(name===query?0:name.startsWith(query)?1:name.includes(query)?2:3):(r.kind==='community'?0:1))*4+(r.communityId===selected?0:1);
+  };
+  matches.sort((a,b)=>rank(a)-rank(b)||a.communityId-b.communityId||(a.roomId||0)-(b.roomId||0));
+  const visible=matches.slice(0,80),loaded=s.members.filter(c=>roomCatalog.has(c.id)).length;
+  s.status.textContent=(query?'Найдено: '+matches.length:'Доступно: '+matches.length)+
+    (matches.length>visible.length?' · показано '+visible.length:'')+' · комнаты '+loaded+' из '+s.members.length+' сообществ';
+  if(!visible.length){
+    s.results.append(empty(query?'Ничего не найдено. Попробуйте другое название.':'Пока нет доступных сообществ.'));
+    return;
+  }
+  for(const entry of visible){
+    const action=button(textBlock(entry.name,entry.caption),()=>selectRoomSearch(s,entry),'room-search-result',
+      entry.kind==='voice'?'sound':entry.kind==='text'?'hash':'people');
+    action.title=entry.name;
+    action.dataset.communityId=String(entry.communityId);
+    action.dataset.resultKind=entry.kind;
+    if(entry.roomId)action.dataset.roomId=String(entry.roomId);
+    action.setAttribute('aria-label',entry.kind==='community'?'Открыть сообщество '+entry.name:
+      'Открыть '+(entry.kind==='voice'?'голосовую':'текстовую')+' комнату '+entry.name+' в сообществе '+entry.communityName);
+    if(entry.communityId===selected&&((entry.kind==='community'&&!activeChat&&!voiceView)||
+      entry.roomId&&(activeChat?.channelId===entry.roomId||voiceView?.channelId===entry.roomId)))action.setAttribute('aria-current','page');
+    s.results.append(action);
+  }
+}
+async function refreshRoomSearch(s) {
+  if(!currentRoomSearch(s))return;
+  s.loading=true;s.error=false;s.members=[];renderRoomSearch(s);
+  try {
+    const data=await api('communities',undefined,s.controller.signal);
+    if(!currentRoomSearch(s))return;
+    if(!Array.isArray(data.communities))throw new Error('invalid room catalog');
+    pruneRoomCatalog(data.communities);s.members=memberCommunities(data.communities);
+  }catch(e){
+    if(!currentRoomSearch(s))return;
+    if(e.status===401){signOut('Сеанс завершён. Войдите снова.');return;}
+    s.error=true;
+  }
+  if(currentRoomSearch(s)){s.loading=false;renderRoomSearch(s);}
+}
+function showRoomSearch() {
+  if(!user)return;
+  const input=el('input','');input.type='search';input.id='room-search-input';input.autocomplete='off';input.spellcheck=false;input.maxLength=256;
+  input.placeholder='Например: Гостиная, Друзья';
+  const status=el('p','hint room-search-status');status.id='room-search-status';status.setAttribute('role','status');
+  const results=el('div','room-search-results');results.id='room-search-results';results.setAttribute('aria-label','Результаты поиска комнат');
+  const clear=button('Очистить',()=>{input.value='';renderRoomSearch(s);input.focus();},'room-search-clear');
+  const retry=button('Повторить',()=>{void refreshRoomSearch(s);},'room-search-retry','refresh');retry.hidden=true;
+  const label=el('label','','Название сообщества или комнаты');label.htmlFor=input.id;
+  const field=el('div','room-search-field',label,el('div','room-search-input-row',input,clear));
+  dialog('Комнаты и поиск',
+    el('p','description','Поиск по моим сообществам и комнатам уже открытых сообществ. Чтобы увидеть комнаты другого сообщества, сначала откройте его.'),
+    field,status,retry,results);
+  modal.classList.add('room-search-dialog');
+  const s={accountId:user.id,controller:new AbortController(),input,status,results,clear,retry,members:[],loading:true,error:false};
+  roomSearch=s;input.oninput=()=>renderRoomSearch(s);
+  input.addEventListener('keydown',e=>{
+    const items=[...results.querySelectorAll('button')];
+    if((e.key==='ArrowDown'||e.key==='ArrowUp')&&items.length){e.preventDefault();items[e.key==='ArrowDown'?0:items.length-1].focus();}
+    else if(e.key==='Enter'&&items.length){e.preventDefault();items[0].click();}
+  });
+  results.addEventListener('keydown',e=>{
+    const items=[...results.querySelectorAll('button')],i=items.indexOf(document.activeElement);
+    if(i<0)return;
+    if(e.key==='ArrowDown'||e.key==='ArrowUp'||e.key==='Home'||e.key==='End'){
+      e.preventDefault();const next=e.key==='Home'?0:e.key==='End'?items.length-1:i+(e.key==='ArrowDown'?1:-1);
+      if(next<0)input.focus();else items[Math.min(items.length-1,next)]?.focus();
+    }
+  });
+  renderRoomSearch(s);input.focus();void refreshRoomSearch(s);
+}
+async function selectRoomSearch(s,entry) {
+  if(!currentRoomSearch(s)||!s.members.some(c=>c.id===entry.communityId))return;
+  closeRoomSearch();modal.close();
+  if(entry.kind==='community'){void load(entry.communityId,'channels');return;}
+  const sameVoice=voiceView?.communityId===entry.communityId&&voiceView.channelId===entry.roomId;
+  const sameChat=activeChat?.communityId===entry.communityId&&activeChat.channelId===entry.roomId&&!activeChat.denied;
+  if(!sameVoice&&!sameChat){void load(entry.communityId,'channels',entry.roomId);return;}
+  // Recheck the selected room's membership/detail even on a same-room
+  // result, while keeping its live video DOM attached until access changes.
+  const ticket=++revision,accountId=user.id;
+  const stillViewing=()=>sameVoice?voiceView?.communityId===entry.communityId&&voiceView.channelId===entry.roomId:
+    activeChat?.communityId===entry.communityId&&activeChat.channelId===entry.roomId&&!activeChat.denied;
+  try{
+    const c=await api('communities/'+encodeURIComponent(entry.communityId));
+    if(ticket!==revision||user?.id!==accountId||!stillViewing())return;
+    const ch=memberCommunities([c]).length&&c.members.some(m=>m.id===accountId)?c.channels.find(x=>x.id===entry.roomId&&x.kind===entry.kind):null;
+    if(!ch)throw new Error('room unavailable');
+    currentCommunity=c;rememberRoomCatalog(c);
+    if(sameVoice){voiceView={communityId:c.id,channelId:ch.id,name:ch.name};media.setViewVisible(true);renderVoiceRoom();}
+    else {const heading=content.querySelector('.chat-heading h1');if(heading)heading.textContent=ch.name;}
+    navigation();
+  }catch(e){
+    if(ticket!==revision||user?.id!==accountId||!stillViewing())return;
+    if(e.status===401){signOut('Сеанс завершён. Войдите снова.');return;}
+    const call=voice.snapshot(),video=media.snapshot().target;
+    if(call?.communityId===entry.communityId&&call.channelId===entry.roomId)voice.leave('Комната больше недоступна.');
+    if(video?.communityId===entry.communityId&&video.channelId===entry.roomId)media.disconnect('Комната больше недоступна.');
+    roomCatalog.delete(entry.communityId);void load(entry.communityId,'channels');
+    notify('Комната больше недоступна.');
+  }
+}
+function openVoicePreview(c,ch) {
+  if(ch.kind!=='voice'||!memberCommunities([c]).length||!c.members.some(m=>m.id===user.id))return;
+  const call=voice.snapshot(),video=media.snapshot().target;
+  if(call&&(call.communityId!==c.id||call.channelId!==ch.id))voice.leave();
+  if(video&&(video.communityId!==c.id||video.channelId!==ch.id))media.disconnect();
+  closeChat();drawer.close();currentCommunity=c;
+  voiceView={communityId:c.id,channelId:ch.id,name:ch.name};
+  media.setViewVisible(true);renderVoiceRoom();navigation();
+  // Selection only. Voice/video joining and capture/control remain separate
+  // explicit user actions.
 }
 
 function railButton(label,action,visual,css='') {
@@ -427,6 +602,7 @@ function renderRoster(c) {
 
 function navigation() {
   const nav = byId('navigation');
+  const previousMenu=nav.querySelector('.channel-scroll'),priorKey=previousMenu?.dataset.communityKey,priorScroll=previousMenu?.scrollTop||0;
   const rail = el('div','server-rail',
     railButton('Сообщества',() => load(selected,'channels'),icon('wave'),'rail-home'),
     el('div','rail-divider'));
@@ -443,10 +619,26 @@ function navigation() {
   const c = currentCommunity?.id === selected && !administration() ? currentCommunity : null;
   const title = administration() ? 'Администрирование' : c?.name || communities.find(x => x.id === selected)?.name || 'Сообщества';
   const pane = el('div','channel-pane');
-  pane.append(el('div','community-heading',el('h2','truncate',title)));
+  const headingName=el('h2','room-title',title);headingName.title=title;
+  pane.append(el('div','community-heading',headingName),
+    el('div','room-search-bar',button('Комнаты / поиск',showRoomSearch,'room-search-trigger','search')));
   const menu = el('div','channel-scroll');
   menu.setAttribute('role','group');
   menu.setAttribute('aria-label','Каналы и настройки');
+  menu.dataset.communityKey=String(selected??'')+':'+String(administration());
+  const members=memberCommunities(communities);
+  if(members.length){
+    const directory=el('details','community-directory');directory.open=communityDirectoryOpen;
+    directory.append(el('summary','','Мои сообщества · '+members.length));
+    const directoryList=el('div','community-directory-list');
+    for(const item of members){
+      const entry=button(el('span','community-name',item.name),()=>load(item.id,'channels'),'nav-item community-name-link');
+      entry.prepend(avatar(item.name));entry.title=item.name;entry.dataset.communityId=String(item.id);
+      if(item.id===selected&&!administration())entry.setAttribute('aria-current','page');
+      directoryList.append(entry);
+    }
+    directory.append(directoryList);directory.ontoggle=()=>{if(directory.isConnected)communityDirectoryOpen=directory.open;};menu.append(directory);
+  }
   if (c) {
     pane.append(el('div','community-banner',icon('horizon')));
     const owner = user.isOwner || c.role === 'owner';
@@ -460,7 +652,8 @@ function navigation() {
     if (manage) textHeader.append(button('Создать канал',addChannel,'icon-button compact-icon','plus'));
     menu.append(textHeader);
     for (const ch of textChannels) {
-      const item = button(el('span','truncate',ch.name),() => openChat(c,ch),'nav-item channel-link','hash');
+      const item = button(el('span','room-name',ch.name),() => openChat(c,ch),'nav-item channel-link','hash');
+      item.title=ch.name;
       if (activeChat?.communityId === c.id && activeChat.channelId === ch.id) item.setAttribute('aria-current','page');
       if (!member) { item.disabled = true; item.title = 'Только для участников сообщества'; }
       menu.append(item);
@@ -469,9 +662,11 @@ function navigation() {
     menu.append(el('div','channel-heading',el('h3','','Голосовые каналы')));
     const call = voice.snapshot();
     for (const ch of voiceChannels) {
-      const item=button(el('span','truncate',ch.name),()=>openVoice(c,ch),'nav-item channel-link voice-link','sound');
+      const item=button(el('span','room-name',ch.name),()=>openVoice(c,ch),'nav-item channel-link voice-link','sound');
+      item.title=ch.name;
       item.setAttribute('aria-label','Голосовой канал '+ch.name);
       if (!member) {item.disabled=true;item.title='Только для участников сообщества';}
+      if(voiceView?.communityId===c.id&&voiceView.channelId===ch.id)item.setAttribute('aria-current','page');
       if (call?.communityId===c.id&&call.channelId===ch.id) {
         item.setAttribute('aria-current','page');
         item.classList.add('voice-active');
@@ -505,6 +700,7 @@ function navigation() {
   }
   pane.append(menu);
   nav.replaceChildren(rail,pane);
+  if(menu.dataset.communityKey===priorKey)menu.scrollTop=priorScroll;
   renderRoster(c);
   const account = byId('account');
   account.replaceChildren();
@@ -523,7 +719,7 @@ function navigation() {
 
 const administration = () => user.isOwner && ['users','audit'].includes(section);
 
-async function load(id = selected, tab = section) {
+async function load(id = selected, tab = section,roomId=null) {
   const ticket = ++revision;
   const call=voice.snapshot();
   if(call && (id!==call.communityId||tab==='users'||tab==='audit'))voice.leave();
@@ -544,6 +740,7 @@ async function load(id = selected, tab = section) {
     const list = await api('communities');
     if (ticket !== revision) return;
     communities = list.communities;
+    pruneRoomCatalog(communities);
     // A removed member must not retain an old in-memory draft on navigation.
     const memberIds = new Set(communities.filter(c => c.role !== 'admin').map(c => c.id));
     for (const [key,draft] of chatDrafts) if (!memberIds.has(draft.communityId)) chatDrafts.delete(key);
@@ -564,6 +761,12 @@ async function load(id = selected, tab = section) {
         if(video&&(video.communityId!==community.id||!community.members.some(m=>m.id===user.id)||
             !community.channels.some(ch=>ch.id===video.channelId&&ch.kind==='voice')))media.disconnect('Доступ к видео закрыт.');
         renderCommunity(community);
+        if(roomId!==null){
+          const ch=community.id===id&&community.members.some(m=>m.id===user.id)?community.channels.find(x=>x.id===roomId):null;
+          if(!ch)notify('Комната больше недоступна.');
+          else if(ch.kind==='voice')openVoicePreview(community,ch);
+          else if(ch.kind==='text')openChat(community,ch);
+        }
       }
     } else {
       selected = section = null;
@@ -594,7 +797,7 @@ function heading(title,subtitle,tabs,render) {
 function renderCommunity(c) {
   closeChat();
   voiceView=null;media.setViewVisible(false);content.classList.remove('voice-room');
-  currentCommunity = c;
+  currentCommunity = c;rememberRoomCatalog(c);
   const owner = user.isOwner || c.role === 'owner';
   const manage = owner || c.role === 'moderator';
   const member = c.members.some(m => m.id === user.id);
@@ -620,6 +823,7 @@ function renderCommunity(c) {
       const voice = ch.kind === 'voice';
       const item = row(el('span','glyph',icon(voice ? 'sound' : 'hash')),textBlock(ch.name,voice ? 'Голосовой' : 'Текстовый'));
       item.classList.add('channel-row');
+      if(member)item.dataset.search=ch.name+' '+(voice?'Голосовой':'Текстовый');
       if (!voice && member) item.append(button('Открыть чат',() => openChat(c,ch),'open-chat','arrow'));
       if (voice && member) item.append(button('Войти в голос',()=>openVoice(c,ch),'open-chat voice-join','sound'));
       if (manage) item.append(
@@ -629,6 +833,7 @@ function renderCommunity(c) {
           {description:'Канал «' + ch.name + '» и его история будут удалены без возможности восстановления.',danger:true}),'icon-button warning','trash'));
       list.append(item);
     }
+    if(member)listFilter(list,'Поиск комнаты','Название комнаты');
   }
   if (section === 'members') {
     const title = el('div','line',el('h2','','Участники · ' + c.members.length));
@@ -1130,7 +1335,7 @@ function renderVoiceRoom() {
   else controls.append(button('Подключиться',()=>{void voice.join({...view,selfId:user.id});},'primary','sound'));
   const back=button('К каналам',()=>load(c.id,'channels'),'chat-back');
   const header=el('div','line chat-heading',el('div','chat-title',icon('sound'),
-    el('div','',el('small','eyebrow truncate',c.name),el('h1','truncate',view.name))),back);
+    el('div','',el('small','eyebrow truncate',c.name),el('h1','room-title',view.name))),back);
   const roomKey=view.communityId+':'+view.channelId;
   const existing=content.querySelector('.voice-room-body'),workspace=byId('media-workspace');
   const previousIntro=existing?.querySelector('.voice-room-intro'),previousCards=existing?.querySelector('.voice-cards');
@@ -1345,7 +1550,7 @@ function openChat(c,ch) {
   form.onsubmit = event => { event.preventDefault(); sendMessage(s); };
   content.classList.add('chat');
   content.replaceChildren(el('div','line chat-heading',el('div','chat-title',icon('hash'),
-      el('div','',el('small','eyebrow truncate',c.name),el('h1','truncate',ch.name))),el('div','chat-header-actions',back,people,refresh)),
+      el('div','',el('small','eyebrow truncate',c.name),el('h1','room-title',ch.name))),el('div','chat-header-actions',back,people,refresh)),
     el('div','chat-privacy',icon('shield'),el('p','','TLS защищает передачу. Сервер хранит читаемый текст без сквозного шифрования. Здесь видны последние 50 сообщений.')),
     log,pollStatus,form);
   navigation();
