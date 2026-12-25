@@ -15,12 +15,13 @@ import android.media.ImageReader;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Size;
+import android.util.Range;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Collections;
 
-/** Explicit foreground camera. Periodic small JPEG captures; no audio, files or background service. */
+/** Explicit foreground camera. Continuous bounded YUV frames, no audio, files or background service. */
 final class CameraVisual implements VisualCapture {
     static final class Choice {
         final String id,label;
@@ -43,10 +44,16 @@ final class CameraVisual implements VisualCapture {
     private HandlerThread thread;private Handler worker;private ImageReader reader;
     private CameraDevice device;private CameraCaptureSession session;
     private CaptureRequest request;
+    private final VisualEncode.Adaptive encoder;
+    private int[] argb;
     private volatile boolean closed;
     private long lastFrame;
     CameraVisual(Context context,String cameraId,int w,int h,int fps,int displayRotation,Sink sink){
+        this(context,cameraId,w,h,fps,displayRotation,VisualProfile.LEGACY,sink);
+    }
+    CameraVisual(Context context,String cameraId,int w,int h,int fps,int displayRotation,VisualProfile profile,Sink sink){
         this.context=context.getApplicationContext();this.cameraId=cameraId;width=w;height=h;this.fps=fps;rotation=displayRotation;this.sink=sink;
+        encoder=new VisualEncode.Adaptive(profile,fps,false);
     }
     void start(){
         if(context.checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){sink.ended("Нет разрешения на камеру.");return;}
@@ -60,16 +67,18 @@ final class CameraVisual implements VisualCapture {
             CameraCharacteristics cc=manager.getCameraCharacteristics(cameraId);
             StreamConfigurationMap map=cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             if(map==null)throw new IllegalStateException();
-            Size[] sizes=map.getOutputSizes(ImageFormat.JPEG);
+            Size[] sizes=map.getOutputSizes(ImageFormat.YUV_420_888);
             Size chosen=null;long distance=Long.MAX_VALUE;
             if(sizes!=null)for(Size v:sizes){
                 long area=(long)v.getWidth()*v.getHeight();
                 if(area>1280L*960||v.getWidth()<32||v.getHeight()<32)continue;
-                long d=Math.abs(area-(long)width*height);
+                long duration=map.getOutputMinFrameDuration(ImageFormat.YUV_420_888,v);
+                long d=Math.abs(area-(long)width*height)+(duration>1000000000L/fps?1200000:0);
                 if(d<distance){chosen=v;distance=d;}
             }
             if(chosen==null)throw new IllegalStateException();
-            reader=ImageReader.newInstance(chosen.getWidth(),chosen.getHeight(),ImageFormat.JPEG,2);
+            reader=ImageReader.newInstance(chosen.getWidth(),chosen.getHeight(),ImageFormat.YUV_420_888,2);
+            argb=new int[chosen.getWidth()*chosen.getHeight()];
             Integer angle=cc.get(CameraCharacteristics.SENSOR_ORIENTATION),facing=cc.get(CameraCharacteristics.LENS_FACING);
             int sensor=angle==null?0:angle;boolean front=facing!=null&&facing==CameraCharacteristics.LENS_FACING_FRONT;
             int rotate=(sensor+(front?rotation:-rotation)+360)%360;
@@ -84,12 +93,19 @@ final class CameraVisual implements VisualCapture {
                             @Override public void onConfigured(CameraCaptureSession s){
                                 if(closed){s.close();return;}session=s;
                                 try{
-                                    CaptureRequest.Builder b=d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
-                                    b.addTarget(reader.getSurface());b.set(CaptureRequest.JPEG_ORIENTATION,0);
-                                    b.set(CaptureRequest.JPEG_QUALITY,(byte)55);
+                                    CaptureRequest.Builder b=d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                                    b.addTarget(reader.getSurface());
+                                    Range<Integer>[] ranges=cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+                                    Range<Integer> best=null;int score=Integer.MAX_VALUE;
+                                    if(ranges!=null)for(Range<Integer> r:ranges){
+                                        if(r.getUpper()<fps)continue;
+                                        int n=Math.abs(r.getUpper()-fps)*2+Math.abs(r.getLower()-fps);
+                                        if(n<score){score=n;best=r;}
+                                    }
+                                    if(best!=null)b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,best);
                                     b.set(CaptureRequest.CONTROL_AE_MODE,CaptureRequest.CONTROL_AE_MODE_ON);
                                     b.set(CaptureRequest.FLASH_MODE,CaptureRequest.FLASH_MODE_OFF);
-                                    request=b.build();captureNext();
+                                    request=b.build();session.setRepeatingRequest(request,null,worker);
                                 }catch(Exception e){fail();}
                             }
                             @Override public void onConfigureFailed(CameraCaptureSession s){s.close();fail();}
@@ -102,34 +118,35 @@ final class CameraVisual implements VisualCapture {
             });
         }catch(Exception e){fail();}
     }
-    private final Runnable expose=this::captureNext;
-    private void captureNext(){
-        if(closed||session==null||request==null)return;
-        try{
-            session.capture(request,new CameraCaptureSession.CaptureCallback(){
-                @Override public void onCaptureCompleted(CameraCaptureSession s,CaptureRequest r,TotalCaptureResult v){if(!closed)worker.postDelayed(expose,Math.max(80,1000/fps));}
-                @Override public void onCaptureFailed(CameraCaptureSession s,CaptureRequest r,CaptureFailure e){fail();}
-            },worker);
-        }catch(Exception e){fail();}
+    private static int limit(int n){return Math.max(0,Math.min(255,n));}
+    // Respect camera plane row/pixel stride and bounds before reading.
+    private static int at(Image.Plane p,ByteBuffer b,int x,int y){
+        long i=(long)b.position()+(long)y*p.getRowStride()+(long)x*p.getPixelStride();
+        if(i<0||i>=b.limit())throw new IllegalArgumentException("plane");
+        return b.get((int)i)&255;
     }
     private void read(ImageReader source,int angle){
         try(Image image=source.acquireLatestImage()){
             if(image==null||closed)return;
-            long n=android.os.SystemClock.elapsedRealtime();if(n-lastFrame<1000/fps)return;
-            ByteBuffer buf=image.getPlanes()[0].getBuffer();
-            if(buf.remaining()>1024*1024||buf.remaining()<32)return;
-            byte[] in=new byte[buf.remaining()];buf.get(in);
-            BitmapFactory.Options opts=new BitmapFactory.Options();opts.inJustDecodeBounds=true;
-            BitmapFactory.decodeByteArray(in,0,in.length,opts);
-            if(opts.outWidth<=0||opts.outHeight<=0||(long)opts.outWidth*opts.outHeight>1280L*960)return;
-            opts.inJustDecodeBounds=false;
-            Bitmap imageBitmap=BitmapFactory.decodeByteArray(in,0,in.length,opts);
-            if(imageBitmap==null)return;
+            long n=android.os.SystemClock.elapsedRealtime();if(n-lastFrame<(1000+fps-1)/fps)return;
+            lastFrame=n; // Bound processing even when congestion drops the frame.
+            int w=image.getWidth(),h=image.getHeight();
+            if(w<=0||h<=0||(long)w*h>1280L*960||argb==null||argb.length<(long)w*h)return;
+            Image.Plane[] planes=image.getPlanes();if(planes.length!=3)return;
+            ByteBuffer yb=planes[0].getBuffer(),ub=planes[1].getBuffer(),vb=planes[2].getBuffer();
+            // Integer limited-range YUV→RGB. Reuse the only full-size scratch.
+            for(int row=0;row<h;row++)for(int col=0;col<w;col++){
+                int y=Math.max(0,at(planes[0],yb,col,row)-16)*298;
+                int u=at(planes[1],ub,col/2,row/2)-128,v=at(planes[2],vb,col/2,row/2)-128;
+                argb[row*w+col]=0xff000000|limit((y+409*v+128)>>8)<<16|limit((y-100*u-208*v+128)>>8)<<8|limit((y+516*u+128)>>8);
+            }
+            if(closed)return;
+            Bitmap imageBitmap=Bitmap.createBitmap(argb,w,h,Bitmap.Config.ARGB_8888);
             Bitmap rotated=imageBitmap;
             try{
                 if(angle!=0){Matrix m=new Matrix();m.postRotate(angle);rotated=Bitmap.createBitmap(imageBitmap,0,0,imageBitmap.getWidth(),imageBitmap.getHeight(),m,true);}
-                byte[] jpeg=VisualEncode.jpeg(rotated,width,height,58);
-                if(jpeg!=null&&!closed){lastFrame=n;sink.frame(jpeg);}
+                byte[] jpeg=encoder.jpeg(rotated,width,height);
+                boolean sent=jpeg!=null&&!closed&&sink.frame(jpeg);if(jpeg==null&&!closed)sink.dropped();encoder.feedback(jpeg,sent);
             }finally{if(rotated!=imageBitmap)rotated.recycle();imageBitmap.recycle();}
         }catch(RuntimeException e){fail();}
     }
@@ -141,6 +158,7 @@ final class CameraVisual implements VisualCapture {
             if(session!=null){try{session.close();}catch(RuntimeException ignored){}session=null;}
             if(device!=null){try{device.close();}catch(RuntimeException ignored){}device=null;}
             if(reader!=null){reader.close();reader=null;}
+            if(argb!=null)java.util.Arrays.fill(argb,0);argb=null;
             thread.quitSafely();
         });
     }

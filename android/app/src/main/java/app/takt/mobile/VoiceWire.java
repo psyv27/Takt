@@ -11,7 +11,11 @@ import org.json.JSONObject;
 
 /** Fixed-width PCMU/40ms media. All clocks are monotonic; mixers are per call. */
 final class VoiceWire {
-    static final String SUB = "takt.voice.pcmu.v1";
+    static final String SUB = "takt.voice.pcmu.v1", SUB_V2="takt.voice.pcmu16.v2";
+    static int rate(int version){if(version==1)return 8000;if(version==2)return 16000;throw new IllegalArgumentException();}
+    static int samples(int version){return rate(version)/25;}
+    static String sub(int version){return rate(version)==16000?SUB_V2:SUB;}
+    static String codec(int version){return rate(version)==16000?"pcmu16k40":"pcmu8k40";}
     static final int SAMPLES = 320, MAX_PEERS = 8;
     static final long MAX_ID = (1L << 53) - 1, U32 = 0xffffffffL;
     static final class Peer {
@@ -57,11 +61,20 @@ final class VoiceWire {
         int n=(((v&15)<<3)+132)<<((v>>4)&7);
         return (v&128)!=0 ? 132-n : n-132;
     }
-    static byte[] tx(long seq,short[] pcm) {
-        if(seq<0 || seq>U32 || pcm.length!=SAMPLES) throw new IllegalArgumentException();
-        ByteBuffer b=ByteBuffer.allocate(325).put((byte)1).putInt((int)seq);
+    static byte[] tx(long seq,short[] pcm){return tx(seq,pcm,1);}
+    static byte[] tx(long seq,short[] pcm,int version) {
+        if(seq<0 || seq>U32 || pcm.length!=samples(version)) throw new IllegalArgumentException();
+        ByteBuffer b=ByteBuffer.allocate(5+pcm.length).put((byte)1).putInt((int)seq);
         for(short v:pcm) b.put((byte)encode(v));
         return b.array();
+    }
+    // Device rates are integer multiples of the negotiated wire rate. Box
+    // averaging limits aliasing when a hardware route uses a higher rate.
+    static void downsample(short[] raw,short[] out) {
+        if(out.length==0||raw.length<out.length||raw.length%out.length!=0)throw new IllegalArgumentException();
+        int step=raw.length/out.length;
+        if(step==1){System.arraycopy(raw,0,out,0,out.length);return;}
+        for(int i=0;i<out.length;i++){int sum=0;for(int j=0;j<step;j++)sum+=raw[i*step+j];out[i]=(short)(sum/step);}
     }
     static final class Mixer {
         private static final class Frame {
@@ -74,10 +87,12 @@ final class VoiceWire {
             Source(Peer p) {stream=p.stream; mic=p.mic;}
         }
         private final long self;
+        private final int samples;
         private final VoiceSettings levels;
         private final Map<Long,Source> sources=new HashMap<>();
         Mixer(long self){this(self,new VoiceSettings());}
-        Mixer(long self,VoiceSettings levels){this.self=self;this.levels=levels;}
+        Mixer(long self,VoiceSettings levels){this(self,levels,1);}
+        Mixer(long self,VoiceSettings levels,int version){this.self=self;this.levels=levels;this.samples=samples(version);sum=new int[samples];}
         void localLevel(long id,int gain,boolean mute){
             levels.put(id,gain,mute);
             Source source=sources.get(id);
@@ -94,7 +109,7 @@ final class VoiceWire {
             sources.clear(); sources.putAll(next);
         }
         void offer(byte[] frame,long now) {
-            if(frame.length!=337 || frame[0]!=2) throw new IllegalArgumentException();
+            if(frame.length!=17+samples || frame[0]!=2) throw new IllegalArgumentException();
             ByteBuffer b=ByteBuffer.wrap(frame); b.get();
             long id=b.getLong(), sid=Integer.toUnsignedLong(b.getInt()), seq=Integer.toUnsignedLong(b.getInt());
             if(id<=0 || id>MAX_ID || sid==0) throw new IllegalArgumentException();
@@ -102,12 +117,13 @@ final class VoiceWire {
             if(s==null || !s.mic || sid!=s.stream || seq<=s.seq) return;
             s.seq=seq;
             if(levels.level(id).effective()==0)return;
-            byte[] audio=new byte[SAMPLES]; b.get(audio);
+            byte[] audio=new byte[samples]; b.get(audio);
             if(s.q.size()==3) s.q.removeFirst();
             s.q.addLast(new Frame(audio,now));
         }
-        private final int[] sum=new int[SAMPLES];
+        private final int[] sum;
         boolean mix(short[] out,long now) {
+            if(out.length!=samples)throw new IllegalArgumentException();
             java.util.Arrays.fill(sum,0);
             int contributors=0;
             for(Map.Entry<Long,Source> entry:sources.entrySet()) {
@@ -116,13 +132,13 @@ final class VoiceWire {
                 while(!s.q.isEmpty() && now-s.q.peekFirst().at>160)s.q.removeFirst();
                 Frame f=s.q.pollFirst();if(f==null)continue;
                 contributors++;
-                for(int i=0;i<SAMPLES;i++)sum[i]+=decode(f.audio[i])*gain/100;
+                for(int i=0;i<samples;i++)sum[i]+=decode(f.audio[i])*gain/100;
             }
             if(contributors==0)return false;
             // Peak limit the entire 40ms mixed frame before the 16-bit conversion.
             // At most 7 sources × 200% × 32124 fits safely in an int.
             int peak=32767;for(int sample:sum)peak=Math.max(peak,Math.abs(sample));
-            for(int i=0;i<SAMPLES;i++)out[i]=(short)Math.max(-32768,Math.min(32767,(long)sum[i]*32767/peak));
+            for(int i=0;i<samples;i++)out[i]=(short)Math.max(-32768,Math.min(32767,(long)sum[i]*32767/peak));
             return true;
         }
         void clear(){sources.clear();}

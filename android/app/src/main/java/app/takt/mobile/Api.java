@@ -31,6 +31,31 @@ final class Api {
         return data;
     }
 
+    static final class MediaTicket {
+        final String value; final int version;
+        MediaTicket(String value,int version){this.value=value;this.version=version;}
+    }
+    // Negotiate before opening WSS or touching the device. Authentication,
+    // rate limits and malformed replies must never cause a downgrade.
+    interface TicketRequest {JSONObject call(String path,JSONObject body)throws Exception;}
+    MediaTicket mediaTicket(String path) throws Exception {return mediaTicket(path,this::call);}
+    static MediaTicket mediaTicket(String path,TicketRequest request) throws Exception {
+        JSONObject result;
+        try { result=request.call(path,object("version",2)); }
+        catch(Failure failure) {
+            if(failure.status!=400||!"invalid_request".equals(failure.code))throw failure;
+            return parseMediaTicket(request.call(path,object()),1);
+        }
+        return parseMediaTicket(result,2);
+    }
+    static MediaTicket parseMediaTicket(JSONObject result,int version) throws Exception {
+        if((version!=1&&version!=2)||result.length()!=(version==2?3:2)||
+                VoiceWire.number(result,"expiresIn",15,15)!=15||
+                (version==2&&VoiceWire.number(result,"version",2,2)!=2))throw new IOException("ticket protocol");
+        Object ticket=result.get("ticket");
+        if(!(ticket instanceof String)||!((String)ticket).matches("[A-Za-z0-9_-]{43}"))throw new IOException("ticket protocol");
+        return new MediaTicket((String)ticket,version);
+    }
     JSONObject call(String path, JSONObject body) throws Exception {
         boolean auth = path.equals("login") || path.equals("register");
         if (!auth && cookie == null) throw new Failure(401, "session");

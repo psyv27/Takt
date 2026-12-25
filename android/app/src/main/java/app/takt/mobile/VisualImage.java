@@ -1,7 +1,7 @@
 package app.takt.mobile;
 
 
-/** Fixed bounds for the visual alpha. Inspect JPEG metadata before any bitmap allocation. */
+/** Inspect JPEG dimensions and negotiated profile before any bitmap allocation. */
 final class VisualImage {
     static final int MAX_SIDE=960,MAX_AREA=518400,MAX_BYTES=48*1024,MAX_FPS=5;
     static boolean dimensions(int w,int h){return w>0&&h>0&&w<=MAX_SIDE&&h<=MAX_SIDE&&(long)w*h<=MAX_AREA;}
@@ -27,8 +27,9 @@ final class VisualImage {
         throw new IllegalArgumentException();
     }
     // Strict baseline SOF0 parser; no progressive JPEG or untrusted compressed allocation.
-    static int[] jpegSize(byte[] data){
-        if(data==null || data.length<12 || data.length>MAX_BYTES || (data[0]&255)!=255 || (data[1]&255)!=216 ||
+    static int[] jpegSize(byte[] data){return jpegSize(data,VisualProfile.LEGACY);}
+    static int[] jpegSize(byte[] data,VisualProfile profile){
+        if(data==null || data.length<12 || data.length>profile.bytes || (data[0]&255)!=255 || (data[1]&255)!=216 ||
                 (data[data.length-2]&255)!=255 || (data[data.length-1]&255)!=217)throw new IllegalArgumentException();
         int k=2;int[] size=null;
         while(k<data.length-2){
@@ -49,28 +50,30 @@ final class VisualImage {
                 if(marker!=0xc0||size!=null||len<11||(data[k+2]&255)!=8)throw new IllegalArgumentException();
                 int h=((data[k+3]&255)<<8)|(data[k+4]&255),w=((data[k+5]&255)<<8)|(data[k+6]&255);
                 int n=data[k+7]&255;
-                if((n!=1&&n!=3)||len!=8+3*n||!dimensions(w,h))throw new IllegalArgumentException();
+                if((n!=1&&n!=3)||len!=8+3*n||!profile.dimensions(w,h))throw new IllegalArgumentException();
                 size=new int[]{w,h};
             }
             k+=len;
         }
         throw new IllegalArgumentException();
     }
-    static void validate(byte[] jpeg,int w,int h){
-        int[] actual=jpegSize(jpeg);if(actual[0]!=w||actual[1]!=h)throw new IllegalArgumentException();
+    static void validate(byte[] jpeg,int w,int h){validate(jpeg,w,h,VisualProfile.LEGACY);}
+    static void validate(byte[] jpeg,int w,int h,VisualProfile profile){
+        int[] actual=jpegSize(jpeg,profile);if(actual[0]!=w||actual[1]!=h)throw new IllegalArgumentException();
     }
     static final class Frame {
         final long owner,stream,seq;final byte[] jpeg;
         Frame(long owner,long stream,long seq,byte[] jpeg){this.owner=owner;this.stream=stream;this.seq=seq;this.jpeg=jpeg;}
     }
-    static int[] fit(int width,int height,int max){
-        if(width<=0||height<=0||max<32||max>MAX_SIDE)throw new IllegalArgumentException();
-        double scale=Math.min(1,Math.min((double)max/Math.max(width,height),Math.sqrt((double)MAX_AREA/(width*(double)height))));
+    static int[] fit(int width,int height,int max){return fit(width,height,max,VisualProfile.LEGACY);}
+    static int[] fit(int width,int height,int max,VisualProfile profile){
+        if(width<=0||height<=0||max<32||max>profile.side)throw new IllegalArgumentException();
+        double scale=Math.min(1,Math.min((double)max/Math.max(width,height),Math.sqrt((double)profile.area/(width*(double)height))));
         int w=Math.max(2,((int)(width*scale))&~1),h=Math.max(2,((int)(height*scale))&~1);
-        if(!dimensions(w,h))throw new IllegalArgumentException();return new int[]{w,h};
+        if(!profile.dimensions(w,h))throw new IllegalArgumentException();return new int[]{w,h};
     }
     static int[] normalize(double x,double y,double viewW,double viewH,int imageW,int imageH){
-        if(!dimensions(imageW,imageH)||!Double.isFinite(x)||!Double.isFinite(y)||viewW<=0||viewH<=0)return null;
+        if(!VisualProfile.SCREEN.dimensions(imageW,imageH)||!Double.isFinite(x)||!Double.isFinite(y)||viewW<=0||viewH<=0)return null;
         double scale=Math.min(viewW/imageW,viewH/imageH),w=imageW*scale,h=imageH*scale;
         double left=(viewW-w)/2,top=(viewH-h)/2;
         if(x<left||x>left+w||y<top||y>top+h)return null;

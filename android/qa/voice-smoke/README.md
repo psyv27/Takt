@@ -15,3 +15,8 @@ Expected: three account registrations, invitations, scoped voice tickets, three 
 ## Media smoke (camera, screen and visual pointer protocol)
 
 From the same combined checkout with media server support, run `python android/qa/voice-smoke/run.py --media`. Two Android Java visual sessions and a simulated consenting desktop owner use real HTTPS tickets and strict TLS 1.3/WSS. A generated tiny color JPEG exercises subscription-gated camera and screen viewing, an explicit pointer request/allow, coordinate forwarding, revocation, and logout removal. No device camera, screen, microphone, keyboard, touch injection, or actual remote participant is used. The test does not launch Android MediaProjection or replace physical permission/notification/layout testing. It runs independently of the voice fixture with a new disposable database and JVM trust store.
+
+
+## Quality / mixed-version smoke
+
+Run `python android/qa/voice-smoke/run.py --quality` against a combined checkout with v2 media support. Uses production Java TLS, real versioned tickets, and generates a 6 kHz synthetic voice signal, legacy 1 kHz audio, and changing 1280×720 JPEG rectangles for at least six seconds. It checks actual receiver RMS, anti-aliasing at the legacy boundary, decoded frame identity/size, explicit compatibility profile visibility and stop. No microphone, camera, screen, account, or TLS trust outside the ephemeral local fixture is used. Handset camera throughput, audio routing, notification and screen lock still need physical testing.

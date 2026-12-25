@@ -13,9 +13,9 @@ public final class ProjectionService extends Service {
     private static final int NOTICE_ID=310;
     private static final Object LOCK=new Object();private static Offer pending;private static ProjectionService running;
     private static final class Offer {
-        final MediaSession wire;Intent result;final int w,h,dpi,fps;
-        Offer(MediaSession wire,Intent result,int w,int h,int dpi,int fps){
-            this.wire=wire;this.result=result;this.w=w;this.h=h;this.dpi=dpi;this.fps=fps;
+        final MediaSession wire;Intent result;final int w,h,dpi,fps;final VisualProfile profile;
+        Offer(MediaSession wire,Intent result,int w,int h,int dpi,int fps,VisualProfile profile){
+            this.wire=wire;this.result=result;this.w=w;this.h=h;this.dpi=dpi;this.fps=fps;this.profile=profile;
         }
     }
     private Offer offer;private MediaProjection projection;private ProjectionVisual capture;
@@ -36,11 +36,11 @@ public final class ProjectionService extends Service {
     static boolean sharing(MediaSession wire){
         synchronized(LOCK){return wire!=null&&(pending!=null&&pending.wire==wire||running!=null&&running.offer!=null&&running.offer.wire==wire&&!running.closed);}
     }
-    static boolean launch(Context c,MediaSession wire,Intent result,int w,int h,int dpi,int fps){
+    static boolean launch(Context c,MediaSession wire,Intent result,int w,int h,int dpi,int fps,VisualProfile profile){
         if(wire==null||result==null||!wire.ready()||!notifications(c))return false;
         synchronized(LOCK){
             if(pending!=null||running!=null)return false;
-            pending=new Offer(wire,result,w,h,dpi,fps);
+            pending=new Offer(wire,result,w,h,dpi,fps,profile);
         }
         try{c.startForegroundService(new Intent(c,ProjectionService.class));return true;}
         catch(RuntimeException denied){synchronized(LOCK){if(pending!=null&&pending.wire==wire)pending=null;}return false;}
@@ -82,16 +82,17 @@ public final class ProjectionService extends Service {
             projection=getSystemService(MediaProjectionManager.class).getMediaProjection(Activity.RESULT_OK,consent);
             if(projection==null)throw new IllegalStateException();
             projection.registerCallback(osStop,main);
-            offer.wire.start("screen",offer.w,offer.h,offer.fps,new MediaSession.Start(){
+            offer.wire.start("screen",offer.w,offer.h,offer.fps,offer.profile,new MediaSession.Start(){
                 @Override public void ready(MediaSession.Stream stream){main.post(()->{
                     if(closed||offer==null||offer.wire.own()==null){finish("closed");return;}
-                    capture=new ProjectionVisual(ProjectionService.this,projection,offer.w,offer.h,offer.dpi,offer.fps,new VisualCapture.Sink(){
+                    capture=new ProjectionVisual(ProjectionService.this,projection,offer.w,offer.h,offer.dpi,offer.fps,offer.profile,new VisualCapture.Sink(){
                         @Override public boolean frame(byte[] jpeg){
                             if(closed)return false;
                             MediaSession.Stream own=offer.wire.own();
                             if(own==null||own.id!=stream.id){main.post(()->finish("screen_stopped"));return false;}
                             return offer.wire.frame(stream.id,jpeg);
                         }
+                        @Override public void dropped(){if(!closed)offer.wire.droppedFrame(stream.id);}
                         @Override public void ended(String reason){main.post(()->finish("screen_stopped"));}
                     });
                     capture.start();

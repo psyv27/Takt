@@ -33,6 +33,7 @@ final class VoiceSession extends WebSocketListener {
             .connectTimeout(6,TimeUnit.SECONDS).writeTimeout(5,TimeUnit.SECONDS)
             .minWebSocketMessageToCompress(Long.MAX_VALUE).build();
     private final long group, channel, self;
+    private final int version;
     private final Events events;
     private final VoiceWire.Mixer mixer;
     private final VoiceSettings settings;
@@ -41,7 +42,7 @@ final class VoiceSession extends WebSocketListener {
     private final ScheduledThreadPoolExecutor media=new ScheduledThreadPoolExecutor(1);
     private final Devices audio;
     private final WebSocket.Factory sockets;
-    private final short[] in=new short[320], out=new short[320];
+    private final short[] in,out;
     private long selfStream,sequence,lastRx,lastPlay,micSince;
     private boolean joined,closed,wanted,ack,pending;
     private String warning="";
@@ -49,33 +50,41 @@ final class VoiceSession extends WebSocketListener {
     private List<VoiceWire.Peer> roster=Collections.emptyList();
 
     VoiceSession(long group,long channel,long self,Events e,Devices audio,VoiceSettings settings){
-        this(group,channel,self,e,audio,HTTP,settings);
+        this(group,channel,self,e,audio,HTTP,settings,1);
+    }
+    VoiceSession(long group,long channel,long self,Events e,Devices audio,VoiceSettings settings,int version){
+        this(group,channel,self,e,audio,HTTP,settings,version);
     }
     VoiceSession(long group,long channel,long self,Events e,Devices audio,WebSocket.Factory sockets){
-        this(group,channel,self,e,audio,sockets,new VoiceSettings());
+        this(group,channel,self,e,audio,sockets,new VoiceSettings(),1);
     }
     VoiceSession(long group,long channel,long self,Events e,Devices audio,WebSocket.Factory sockets,VoiceSettings settings){
-        this.group=group;this.channel=channel;this.self=self;events=e;this.settings=settings;
-        mixer=new VoiceWire.Mixer(self,settings);this.audio=audio;this.sockets=sockets;
+        this(group,channel,self,e,audio,sockets,settings,1);
+    }
+    VoiceSession(long group,long channel,long self,Events e,Devices audio,WebSocket.Factory sockets,VoiceSettings settings,int version){
+        this.group=group;this.channel=channel;this.self=self;events=e;this.settings=settings;this.version=version;
+        int n=VoiceWire.samples(version);in=new short[n];out=new short[n];
+        mixer=new VoiceWire.Mixer(self,settings,version);this.audio=audio;this.sockets=sockets;
         media.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
         media.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
     }
-    static Request request(String origin,long group,long channel,String ticket) {
+    static Request request(String origin,long group,long channel,String ticket){return request(origin,group,channel,ticket,1);}
+    static Request request(String origin,long group,long channel,String ticket,int version) {
         if(group<=0 || group>VoiceWire.MAX_ID || channel<=0 || channel>VoiceWire.MAX_ID ||
                 ticket==null || !ticket.matches("[A-Za-z0-9_-]{43}")) throw new IllegalArgumentException();
         String safe=Protocol.origin(origin);
         return new Request.Builder().url("wss"+safe.substring(5)+"/api/communities/"+group+"/channels/"+channel+"/voice")
                 .header("Authorization","TaktVoice "+ticket).header("Origin",safe)
-                .header("X-Takt","1").header("Sec-WebSocket-Protocol",VoiceWire.SUB).build();
+                .header("X-Takt","1").header("Sec-WebSocket-Protocol",VoiceWire.sub(version)).build();
     }
     synchronized void connect(String origin,String ticket) {
         if(closed || socket!=null) return;
         lastRx=TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
-        socket=sockets.newWebSocket(request(origin,group,channel,ticket),this);
+        socket=sockets.newWebSocket(request(origin,group,channel,ticket,version),this);
         media.scheduleAtFixedRate(this::tick,0,40,TimeUnit.MILLISECONDS);
     }
     @Override public synchronized void onOpen(WebSocket ws,Response r) {
-        if(closed || !VoiceWire.SUB.equals(r.header("Sec-WebSocket-Protocol")) ||
+        if(closed || !VoiceWire.sub(version).equals(r.header("Sec-WebSocket-Protocol")) ||
                 r.header("Sec-WebSocket-Extensions")!=null) {end("protocol");ws.cancel();}
     }
     @Override public synchronized void onMessage(WebSocket ws,String text) {
@@ -87,7 +96,7 @@ final class VoiceSession extends WebSocketListener {
                 long n=VoiceWire.number(j,"n",0,VoiceWire.U32);
                 if(!ws.send("{\"type\":\"pong\",\"n\":"+n+"}")) throw new IllegalStateException();
             } else if(type.equals("ready") && !joined) {
-                if(VoiceWire.number(j,"version",1,1)!=1 || !j.getString("codec").equals("pcmu8k40") ||
+                if(VoiceWire.number(j,"version",version,version)!=version || !j.getString("codec").equals(VoiceWire.codec(version)) ||
                         VoiceWire.number(j,"communityId",1,VoiceWire.MAX_ID)!=group ||
                         VoiceWire.number(j,"channelId",1,VoiceWire.MAX_ID)!=channel ||
                         VoiceWire.number(j,"selfId",1,VoiceWire.MAX_ID)!=self) throw new IllegalArgumentException();
@@ -108,7 +117,7 @@ final class VoiceSession extends WebSocketListener {
     }
     @Override public synchronized void onMessage(WebSocket ws,ByteString data) {
         if(closed)return;
-        if(!joined || data.size()!=337){end("protocol");return;}
+        if(!joined || data.size()!=17+out.length){end("protocol");return;}
         try{mixer.offer(data.toByteArray(),TimeUnit.NANOSECONDS.toMillis(System.nanoTime()));}
         catch(IllegalArgumentException e){end("protocol");}
     }
@@ -119,6 +128,7 @@ final class VoiceSession extends WebSocketListener {
     @Override public synchronized void onFailure(WebSocket ws,Throwable t,Response r) {
         end("unavailable"); // A rejected single-use ticket is not proof the Accounts session expired.
     }
+    int version(){return version;}
     synchronized boolean joined(){return joined&&!closed;}
     synchronized boolean wanted(){return wanted;}
     synchronized boolean pending(){return pending;}
@@ -172,8 +182,8 @@ final class VoiceSession extends WebSocketListener {
             if(!audio.capture(in))return;
             if(sequence>VoiceWire.U32){end("limit");return;}
             long seq=sequence++;
-            if(socket.queueSize()>325)return;
-            if(!socket.send(ByteString.of(VoiceWire.tx(seq,in))))end("unavailable");
+            if(socket.queueSize()>5+in.length)return;
+            if(!socket.send(ByteString.of(VoiceWire.tx(seq,in,version))))end("unavailable");
         }catch(RuntimeException e){
             audio.stopCapture();
             if(!closed){mic(false);warning="Микрофон недоступен. Проверьте звуковое устройство.";events.changed();}

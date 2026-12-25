@@ -80,6 +80,7 @@ public final class MainActivity extends Activity {
     private ImageView viewer;
     private android.graphics.Bitmap displayed;
     private long displayedStream;
+    private long lastVisualStats;
     private final Runnable visualTick=this::renderVisual;
     private final Runnable visualRefresh=this::paintVisual;
 
@@ -565,7 +566,7 @@ public final class MainActivity extends Activity {
         Button join=button("Подключить видео",true,()->joinVisual(id,name));add(visualArea,join,10,false);
         visualStatus=label("",13,MUTED,false);add(visualArea,visualStatus,8,false);
         Spinner profiles=new Spinner(this);
-        String[] labels={"Эконом · 320 / 2 кадр/с","Стандарт · 640 / 3 кадр/с","Чётко · 960 / 2 кадр/с"};
+        String[] labels={"Совместимый · до 640 / 3 кадр/с","Плавно · до 640 / 8 кадр/с","Чётко · камера 960 / 10, экран 1280 / 6"};
         ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,labels);
         profiles.setAdapter(adapter);profiles.setSelection(quality);
         profiles.setContentDescription("Качество видео");
@@ -574,6 +575,7 @@ public final class MainActivity extends Activity {
             public void onNothingSelected(AdapterView<?> a){}
         });
         add(visualArea,profiles,8,false);
+        add(visualArea,label("Новые профили видны обновлённым клиентам. Для старых выберите совместимый. Размер и частота — пределы, фактическая скорость зависит от устройства и сети. Выбор действует при следующем запуске источника.",12,MUTED,false),5,false);
         LinearLayout controls=box(LinearLayout.HORIZONTAL);
         add(controls,button("Камера",false,this::cameraDialog),0,true);
         add(controls,button("Экран",false,this::requestScreen),5,true);
@@ -595,17 +597,17 @@ public final class MainActivity extends Activity {
         });
         paintVisual();
     }
-    private int maxVideo(){return new int[]{320,640,960}[Math.max(0,Math.min(2,quality))];}
-    private int videoFps(){return quality==1?3:2;}
+    private VisualProfile visualProfile(MediaSession ms,boolean screen){return VisualProfile.choose(ms.version(),quality,screen);}
+    private int maxVideo(VisualProfile profile){return VisualProfile.side(quality,profile);}
+    private int videoFps(VisualProfile profile){return VisualProfile.rate(quality,profile);}
     private void joinVisual(long cid,String name){
         if(!visible||api==null||visual!=null||visualJoining)return;
         int epoch=++visualEpoch;long gid=group,self=userId;Api conn=api;
         visualGroup=gid;visualChannel=cid;visualName=name;visualJoining=true;paintVisual();
         worker.execute(()->{
             try{
-                JSONObject grant=conn.call("communities/"+gid+"/channels/"+cid+"/media-ticket",object());
-                String ticket=grant.getString("ticket");
-                if(VoiceWire.number(grant,"expiresIn",15,15)!=15||!ticket.matches("[A-Za-z0-9_-]{43}"))throw new java.io.IOException();
+                Api.MediaTicket grant=conn.mediaTicket("communities/"+gid+"/channels/"+cid+"/media-ticket");
+                String ticket=grant.value;
                 main.post(()->{
                     if(epoch!=visualEpoch||!visible||api!=conn)return;
                     visualJoining=false;
@@ -617,7 +619,7 @@ public final class MainActivity extends Activity {
                             if("session".equals(why)){login("Сеанс завершён. Войдите снова.");return;}
                             if(visible)note("Видео отключено.");
                         });}
-                    });
+                    },grant.version);
                     try{visual.connect(conn.origin,ticket);paintVisual();}
                     catch(RuntimeException ex){exitVisual();paintVisual();note("Видео недоступно.");}
                 });
@@ -639,15 +641,14 @@ public final class MainActivity extends Activity {
         if(active)visualTitle.setText("Видео · "+visualName+(ProjectionService.sharing(ms)?" · экран открыт":""));
         if(ms!=null && ms.own()==null && camera!=null){camera.close();camera=null;}
         if(visualArea==null||visualStreams==null)return;
-        visualStatus.setText(ms!=null&&ms.ready()?(ms.own()==null?"Видео подключено":ms.own().kind.equals("screen")?"Идёт демонстрация экрана":"Камера включена")
-            +(ms.note().isEmpty()?"":"\n"+ms.note()):visualJoining?"Подключение…":"Видео не подключено");
+        updateVisualStatus(ms);
         visualStreams.removeAllViews();
         if(ms!=null&&ms.ready()){
             int count=0;
             for(MediaSession.Stream stream:ms.streams()){
                 if(stream.owner==userId)continue;count++;
                 boolean watching=ms.watched()==stream.id;
-                add(visualStreams,button((stream.kind.equals("screen")?"Экран · ":"Камера · ")+ms.name(stream.owner)+(watching?" · просмотр":""),false,
+                add(visualStreams,button((stream.kind.equals("screen")?"Экран · ":"Камера · ")+ms.name(stream.owner)+" · "+stream.w+"×"+stream.h+" / "+stream.fps+(watching?" · просмотр":""),false,
                     ()->{if(visual==ms){ms.watch(watching?0:stream.id);clearImage();paintVisual();}}),6,false);
             }
             if(count==0)add(visualStreams,label("Других активных трансляций нет.",13,MUTED,false),8,false);
@@ -662,12 +663,25 @@ public final class MainActivity extends Activity {
         }
         if(viewer!=null)viewer.setVisibility(ms!=null&&ms.watched()!=0?View.VISIBLE:View.GONE);
         main.removeCallbacks(visualTick);
-        if(visible&&ms!=null&&ms.watched()!=0&&viewer!=null)main.post(visualTick);
-        else clearImage();
+        if(visible&&ms!=null&&viewer!=null&&(ms.own()!=null||ms.watched()!=0))main.post(visualTick);
+        if(ms==null||ms.watched()==0)clearImage();
+    }
+    private void updateVisualStatus(MediaSession ms){
+        if(visualStatus==null)return;
+        if(ms==null||!ms.ready()){visualStatus.setText(visualJoining?"Подключение…":"Видео не подключено");return;}
+        MediaSession.Stream stream=ms.own();
+        String value=stream==null?"Видео подключено":stream.kind.equals("screen")?"Идёт демонстрация экрана":"Камера включена";
+        if(ms.version()==1)value+=" · совместимость со старым сервером";
+        if(stream!=null)value+="\n"+stream.w+"×"+stream.h+" · до "+stream.fps+" кадр/с · "+stream.profile.wire+
+            " · передано "+ms.sent()+", пропущено "+ms.dropped();
+        if(!ms.note().isEmpty())value+="\n"+ms.note();
+        visualStatus.setText(value);
     }
     private void renderVisual(){
         MediaSession ms=visual;
-        if(!visible||viewer==null||ms==null||ms.watched()==0)return;
+        if(!visible||viewer==null||ms==null||(ms.own()==null&&ms.watched()==0))return;
+        long now=android.os.SystemClock.elapsedRealtime();
+        if(now-lastVisualStats>=1000){updateVisualStatus(ms);lastVisualStats=now;}
         VisualImage.Frame f=ms.takeFrame();
         if(f!=null&&f.stream==ms.watched()){
             android.graphics.Bitmap image=android.graphics.BitmapFactory.decodeByteArray(f.jpeg,0,f.jpeg.length);
@@ -676,7 +690,8 @@ public final class MainActivity extends Activity {
                 viewer.setImageBitmap(image);if(old!=null)old.recycle();
             }
         }
-        main.postDelayed(visualTick,180);
+        MediaSession.Stream watching=ms.watchedStream();
+        main.postDelayed(visualTick,watching==null?500:Math.max(70,1000/watching.fps));
     }
     private void cameraDialog(){
         if(!visualReady())return;
@@ -693,13 +708,17 @@ public final class MainActivity extends Activity {
     private void startCamera(String id){
         if(!visualReady()||checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED)return;
         MediaSession ms=visual;int epoch=visualEpoch;
-        int side=maxVideo();int[] size=VisualImage.fit(480,640,side);int fps=videoFps();
+        VisualProfile profile=visualProfile(ms,false);
         int rotation=getWindowManager().getDefaultDisplay().getRotation()*90;
-        ms.start("camera",size[0],size[1],fps,new MediaSession.Start(){
+        boolean landscape=rotation==90||rotation==270;
+        int[] size=VisualImage.fit(landscape?1280:720,landscape?720:1280,maxVideo(profile),profile);
+        int fps=videoFps(profile);
+        ms.start("camera",size[0],size[1],fps,profile,new MediaSession.Start(){
             public void ready(MediaSession.Stream stream){main.post(()->{
                 if(epoch!=visualEpoch||visual!=ms||!visible){ms.stop();return;}
-                camera=new CameraVisual(MainActivity.this,id,size[0],size[1],fps,rotation,new VisualCapture.Sink(){
+                camera=new CameraVisual(MainActivity.this,id,size[0],size[1],fps,rotation,profile,new VisualCapture.Sink(){
                     public boolean frame(byte[] jpeg){return ms.frame(stream.id,jpeg);}
+                    public void dropped(){ms.droppedFrame(stream.id);}
                     public void ended(String why){main.post(()->{if(visual==ms){stopCamera();note(why);paintVisual();}});}
                 });camera.start();paintVisual();
             });}
@@ -736,8 +755,9 @@ public final class MainActivity extends Activity {
             if(visual!=null&&visible)note("Демонстрация не началась.");return;
         }
         android.util.DisplayMetrics metrics=new android.util.DisplayMetrics();getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
-        int[] size=VisualImage.fit(metrics.widthPixels,metrics.heightPixels,maxVideo());
-        if(!ProjectionService.launch(this,requested,data,size[0],size[1],metrics.densityDpi,videoFps())){
+        VisualProfile profile=visualProfile(requested,true);
+        int[] size=VisualImage.fit(metrics.widthPixels,metrics.heightPixels,maxVideo(profile),profile);
+        if(!ProjectionService.launch(this,requested,data,size[0],size[1],metrics.densityDpi,videoFps(profile),profile)){
             note("Не удалось начать демонстрацию. Проверьте уведомления.");return;
         }
         paintVisual();
@@ -820,7 +840,7 @@ public final class MainActivity extends Activity {
         VoiceRoute.Snapshot route=voice!=null&&voice.joined()?voice.routes():VoiceRoute.Snapshot.EMPTY;
         boolean active=callNav.active()!=null,hot=voice!=null&&voice.wanted();
         String state=hot?(voice.sending()?"Микрофон включён":"Микрофон ожидает включения"):"Микрофон выключен";
-        String value=state+"\nФактический вход: "+route.input+"\nФактический вывод: "+route.output;
+        String value=state+(voice!=null&&voice.joined()?(voice.version()==2?" · HD 16 кГц":" · 8 кГц (совмест.)"):"")+"\nФактический вход: "+route.input+"\nФактический вывод: "+route.output;
         if(soundMute!=null)soundMute.setEnabled(hot);
         if(soundLeave!=null)soundLeave.setEnabled(active);
         if(!route.problem.isEmpty())value+="\n"+route.problem;
@@ -956,7 +976,7 @@ public final class MainActivity extends Activity {
             voiceTitle.setText((connected?"●  Голос · ":"Голос · ")+call.name);
             voiceTitle.setTextColor(connected?GREEN:LAVENDER);
             voiceState.setTextColor(connected&&voice.sending()?GREEN:WHITE);
-            String text=state;
+            String text=state+(connected?(voice.version()==2?" · HD 16 кГц":" · 8 кГц (совмест.)"):"");
             if(connected && !voice.warning().isEmpty())text+=" · "+voice.warning();
             boolean routeProblem=connected&&!voice.routes().problem.isEmpty();
             audioVoice.setText(routeProblem?"Звук !":"Звук");
@@ -1004,9 +1024,8 @@ public final class MainActivity extends Activity {
         worker.execute(()->{
             if(call.cancelled)return;
             try{
-                JSONObject grant=conn.call("communities/"+cid+"/channels/"+ch+"/voice-ticket",object());
-                String ticket=grant.getString("ticket");
-                if(VoiceWire.number(grant,"expiresIn",15,15)!=15 || !ticket.matches("[A-Za-z0-9_-]{43}"))throw new java.io.IOException();
+                Api.MediaTicket grant=conn.mediaTicket("communities/"+cid+"/channels/"+ch+"/voice-ticket");
+                String ticket=grant.value;
                 main.post(()->{
                     if(!callNav.isCurrent(call) || !visible || api!=conn)return;
                     android.media.AudioManager manager=getSystemService(android.media.AudioManager.class);
@@ -1033,7 +1052,7 @@ public final class MainActivity extends Activity {
                             if("session".equals(reason)){login("Сеанс истёк. Войдите снова.");return;}
                             note("playback".equals(reason)?"Не удалось воспроизвести звук.":"Голос отключён. Можно войти снова.");
                         });}
-                    },new VoiceAudio(manager),sound);
+                    },new VoiceAudio(manager,grant.version),sound,grant.version);
                     try{voice.connect(conn.origin,ticket);paintVoice();}
                     catch(RuntimeException e){exitVoice();paintVoice();note("Не удалось подключиться.");}
                 });

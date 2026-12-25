@@ -10,11 +10,13 @@ import org.json.*;
 
 /** Independent authenticated visual connection; never opens camera, screen or microphone by itself. */
 final class MediaSession extends WebSocketListener {
-    static final String SUB="takt.media.jpeg.v1";
+    static final String SUB="takt.media.jpeg.v1",SUB_V2="takt.media.jpeg.v2";
+    static String sub(int version){if(version==1)return SUB;if(version==2)return SUB_V2;throw new IllegalArgumentException();}
     static final class Stream {
-        final long id,owner,controller;final String kind;final int w,h,fps;final boolean control;
-        Stream(long id,long owner,String kind,int w,int h,int fps,boolean control,long controller){
-            this.id=id;this.owner=owner;this.kind=kind;this.w=w;this.h=h;this.fps=fps;this.control=control;this.controller=controller;
+        final long id,owner,controller;final String kind;final int w,h,fps;final boolean control;final VisualProfile profile;
+        Stream(long id,long owner,String kind,int w,int h,int fps,boolean control,long controller){this(id,owner,kind,w,h,fps,control,controller,VisualProfile.LEGACY);}
+        Stream(long id,long owner,String kind,int w,int h,int fps,boolean control,long controller,VisualProfile profile){
+            this.id=id;this.owner=owner;this.kind=kind;this.w=w;this.h=h;this.fps=fps;this.control=control;this.controller=controller;this.profile=profile;
         }
     }
     interface Events {void changed();void ended(String reason);}
@@ -24,7 +26,7 @@ final class MediaSession extends WebSocketListener {
             .tlsVersions(TlsVersion.TLS_1_3).build()))
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .connectTimeout(6,TimeUnit.SECONDS).writeTimeout(5,TimeUnit.SECONDS).minWebSocketMessageToCompress(Long.MAX_VALUE).build();
-    private final long group,channel,self;private final Events events;private final WebSocket.Factory sockets;
+    private final long group,channel,self;private final int version;private final Events events;private final WebSocket.Factory sockets;
     private final ScheduledThreadPoolExecutor clock=new ScheduledThreadPoolExecutor(1);
     private WebSocket socket;private boolean ready,closed;
     private Map<Long,String> names=Collections.emptyMap();
@@ -35,25 +37,29 @@ final class MediaSession extends WebSocketListener {
     private boolean grantRequested;
     private long lastRx,deadline,nextTx,lastBudget;
     private double budget=49152+9;
+    private long sent,dropped,lastFrameNotice;
     private String note="";
     private VisualImage.Frame latest;
-    MediaSession(long group,long channel,long self,Events events){this(group,channel,self,events,HTTP);}
-    MediaSession(long group,long channel,long self,Events events,WebSocket.Factory sockets){
-        this.group=group;this.channel=channel;this.self=self;this.events=events;this.sockets=sockets;
+    MediaSession(long group,long channel,long self,Events events){this(group,channel,self,events,HTTP,1);}
+    MediaSession(long group,long channel,long self,Events events,int version){this(group,channel,self,events,HTTP,version);}
+    MediaSession(long group,long channel,long self,Events events,WebSocket.Factory sockets){this(group,channel,self,events,sockets,1);}
+    MediaSession(long group,long channel,long self,Events events,WebSocket.Factory sockets,int version){
+        sub(version);this.group=group;this.channel=channel;this.self=self;this.events=events;this.sockets=sockets;this.version=version;
         clock.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);clock.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
     }
     private static long now(){return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());}
-    static Request request(String origin,long group,long channel,String ticket){
+    static Request request(String origin,long group,long channel,String ticket){return request(origin,group,channel,ticket,1);}
+    static Request request(String origin,long group,long channel,String ticket,int version){
         if(group<=0||group>VoiceWire.MAX_ID||channel<=0||channel>VoiceWire.MAX_ID||
             ticket==null||!ticket.matches("[A-Za-z0-9_-]{43}"))throw new IllegalArgumentException();
         String canonical=Protocol.origin(origin);
         return new Request.Builder().url("wss"+canonical.substring(5)+"/api/communities/"+group+"/channels/"+channel+"/media")
             .header("Authorization","TaktMedia "+ticket).header("Origin",canonical).header("X-Takt","1")
-            .header("Sec-WebSocket-Protocol",SUB).build();
+            .header("Sec-WebSocket-Protocol",sub(version)).build();
     }
     synchronized void connect(String origin,String ticket){
         if(closed||socket!=null)return;
-        lastRx=lastBudget=now();socket=sockets.newWebSocket(request(origin,group,channel,ticket),this);
+        lastRx=lastBudget=now();socket=sockets.newWebSocket(request(origin,group,channel,ticket,version),this);
         clock.scheduleAtFixedRate(this::tick,1,1,TimeUnit.SECONDS);
     }
     private synchronized void tick(){
@@ -64,7 +70,7 @@ final class MediaSession extends WebSocketListener {
         if(grant!=0&&n>=grantUntil){clearGrant();note="Разрешение на указатель истекло.";events.changed();}
     }
     @Override public synchronized void onOpen(WebSocket ws,Response response){
-        if(closed||!SUB.equals(response.header("Sec-WebSocket-Protocol"))||response.header("Sec-WebSocket-Extensions")!=null){
+        if(closed||!sub(version).equals(response.header("Sec-WebSocket-Protocol"))||response.header("Sec-WebSocket-Extensions")!=null){
             close("protocol");ws.cancel();
         }
     }
@@ -87,13 +93,14 @@ final class MediaSession extends WebSocketListener {
         for(int i=0;i<list.length();i++){
             JSONObject s=list.getJSONObject(i);long id=n(s,"streamId",1,VoiceWire.U32),owner=n(s,"ownerId",1,VoiceWire.MAX_ID);
             long controller=n(s,"controllerId",0,VoiceWire.MAX_ID);
-            String kind=s.getString("kind");int w=(int)n(s,"width",1,960),h=(int)n(s,"height",1,960),fps=(int)n(s,"fps",1,5);
+            String kind=s.getString("kind");VisualProfile profile=version==2?VisualProfile.parse(s.getString("profile")):VisualProfile.LEGACY;
+            int w=(int)n(s,"width",1,profile.side),h=(int)n(s,"height",1,profile.side),fps=(int)n(s,"fps",1,profile.fps);
             boolean control=bool(s,"controlCapable");
-            if(!VisualImage.dimensions(w,h)||!ids.add(id)||!owners.add(owner)||!next.containsKey(owner)
+            if(!profile.allows(kind,w,h,fps)||!ids.add(id)||!owners.add(owner)||!next.containsKey(owner)
                 ||(!"screen".equals(kind)&&!"camera".equals(kind))||("camera".equals(kind)&&control)
                 ||controller!=0&&(!control||controller==owner||!next.containsKey(controller))||owner==self&&control)throw new JSONException("stream");
             if("screen".equals(kind)&&++screens>1)throw new JSONException("screen");
-            current.add(new Stream(id,owner,kind,w,h,fps,control,controller));
+            current.add(new Stream(id,owner,kind,w,h,fps,control,controller,profile));
         }
         names=Collections.unmodifiableMap(next);streams=Collections.unmodifiableList(current);
         if(watched!=0&&find(watched)==null){watched=0;rxSeq=-1;latest=null;clearGrant();}
@@ -107,18 +114,20 @@ final class MediaSession extends WebSocketListener {
             JSONObject j=new JSONObject(text);String type=j.getString("type");
             if(type.equals("ping")&&ready)send(Api.object("type","pong","n",n(j,"n",0,VoiceWire.U32)));
             else if(type.equals("ready")&&!ready){
-                if(n(j,"version",1,1)!=1||n(j,"communityId",1,VoiceWire.MAX_ID)!=group||
+                if(n(j,"version",version,version)!=version||n(j,"communityId",1,VoiceWire.MAX_ID)!=group||
                     n(j,"channelId",1,VoiceWire.MAX_ID)!=channel||n(j,"selfId",1,VoiceWire.MAX_ID)!=self||
-                    !j.getString("codec").equals("jpeg1"))throw new JSONException("scope");
+                    !j.getString("codec").equals(version==2?"jpeg2":"jpeg1"))throw new JSONException("scope");
                 roster(j);ready=true;events.changed();
             }else if(!ready)throw new JSONException("ready");
             else if(type.equals("roster")){roster(j);events.changed();}
             else if(type.equals("started")){
                 long id=n(j,"streamId",1,VoiceWire.U32);
                 Stream p=pendingStart;
-                if(p==null||!j.getString("kind").equals(p.kind)||n(j,"width",1,960)!=p.w||
-                    n(j,"height",1,960)!=p.h||n(j,"fps",1,5)!=p.fps)throw new JSONException("start");
-                own=new Stream(id,self,p.kind,p.w,p.h,p.fps,false,0);txSeq=0;nextTx=0;
+                if(p==null||!j.getString("kind").equals(p.kind)||n(j,"width",1,p.profile.side)!=p.w||
+                    n(j,"height",1,p.profile.side)!=p.h||n(j,"fps",1,p.profile.fps)!=p.fps||
+                    version==2&&VisualProfile.parse(j.getString("profile"))!=p.profile)throw new JSONException("start");
+                own=new Stream(id,self,p.kind,p.w,p.h,p.fps,false,0,p.profile);txSeq=0;nextTx=0;
+                sent=dropped=0;lastBudget=now();budget=p.profile.bytes+9;
                 pendingStart=null;deadline=0;Start cb=startCallback;startCallback=null;
                 if(cb!=null)cb.ready(own);events.changed();
             }else if(type.equals("stopped")){
@@ -155,15 +164,19 @@ final class MediaSession extends WebSocketListener {
     @Override public synchronized void onMessage(WebSocket ws,ByteString bytes){
         if(closed)return;
         try{
-            if(!ready||bytes.size()<29||bytes.size()>17+VisualImage.MAX_BYTES)throw new IllegalArgumentException();
+            if(!ready||bytes.size()<29||bytes.size()>17+(version==2?VisualProfile.SCREEN.bytes:VisualImage.MAX_BYTES))throw new IllegalArgumentException();
             ByteBuffer b=ByteBuffer.wrap(bytes.toByteArray());if(b.get()!=2)throw new IllegalArgumentException();
             long owner=b.getLong(),id=Integer.toUnsignedLong(b.getInt()),seq=Integer.toUnsignedLong(b.getInt());
             Stream s=find(id);if(id!=watched||s==null||s.owner!=owner||seq<=rxSeq)return;
-            byte[] jpeg=new byte[b.remaining()];b.get(jpeg);VisualImage.validate(jpeg,s.w,s.h);
+            byte[] jpeg=new byte[b.remaining()];b.get(jpeg);VisualImage.validate(jpeg,s.w,s.h,s.profile);
             rxSeq=seq;latest=new VisualImage.Frame(owner,id,seq,jpeg);
         }catch(IllegalArgumentException invalid){close("protocol");}
     }
     synchronized VisualImage.Frame takeFrame(){VisualImage.Frame f=latest;latest=null;return f;}
+    int version(){return version;}
+    synchronized long sent(){return sent;}
+    synchronized long dropped(){return dropped;}
+    synchronized void droppedFrame(long id){if(own!=null&&own.id==id)dropped++;}
     synchronized boolean ready(){return ready&&!closed;}
     synchronized List<Stream> streams(){return streams;}
     synchronized String name(long id){String s=names.get(id);return s==null?"Участник":s;}
@@ -175,21 +188,24 @@ final class MediaSession extends WebSocketListener {
     private Stream find(long id){for(Stream s:streams)if(s.id==id)return s;return null;}
     synchronized Stream watchedStream(){return find(watched);}
     private boolean send(JSONObject j){if(closed||socket==null)return false;if(!socket.send(j.toString())){close("unavailable");return false;}return true;}
-    synchronized void start(String kind,int w,int h,int fps,Start cb){
-        if(!ready()||own!=null||pendingStart!=null||stopping!=0||!VisualImage.dimensions(w,h)||fps<1||fps>5||
-            (!kind.equals("camera")&&!kind.equals("screen"))){cb.failed("unavailable");return;}
-        pendingStart=new Stream(0,self,kind,w,h,fps,false,0);startCallback=cb;deadline=now()+8000;note="";
-        send(Api.object("type","start","kind",kind,"width",w,"height",h,"fps",fps,"controlCapable",false));
+    synchronized void start(String kind,int w,int h,int fps,Start cb){start(kind,w,h,fps,VisualProfile.LEGACY,cb);}
+    synchronized void start(String kind,int w,int h,int fps,VisualProfile profile,Start cb){
+        if(!ready()||own!=null||pendingStart!=null||stopping!=0||profile==null||
+            !profile.allows(kind,w,h,fps)||version==1&&profile!=VisualProfile.LEGACY){cb.failed("unavailable");return;}
+        pendingStart=new Stream(0,self,kind,w,h,fps,false,0,profile);startCallback=cb;deadline=now()+8000;note="";
+        JSONObject request=Api.object("type","start","kind",kind,"width",w,"height",h,"fps",fps,"controlCapable",false);
+        if(version==2)try{request.put("profile",profile.wire);}catch(JSONException impossible){throw new IllegalStateException(impossible);}
+        send(request);
     }
     synchronized boolean frame(long id,byte[] jpeg){
         if(!ready()||own==null||own.id!=id)return false;
-        long n=now();if(n<nextTx||txSeq>VoiceWire.U32||socket.queueSize()>VisualImage.MAX_BYTES)return false;
-        try{VisualImage.validate(jpeg,own.w,own.h);}catch(IllegalArgumentException e){return false;}
-        budget=Math.min(49152+9,budget+(n-lastBudget)*81.92);lastBudget=n;
-        if(jpeg.length+9>budget)return false;
+        long n=now();if(n<nextTx||txSeq>VoiceWire.U32||socket.queueSize()>own.profile.bytes){dropped++;return false;}
+        try{VisualImage.validate(jpeg,own.w,own.h,own.profile);}catch(IllegalArgumentException e){dropped++;return false;}
+        budget=Math.min(own.profile.bytes+9,budget+Math.max(0,n-lastBudget)*own.profile.bytesPerSecond/1000.0);lastBudget=n;
+        if(jpeg.length+9>budget){dropped++;return false;}
         budget-=jpeg.length+9;nextTx=n+(1000+own.fps-1)/own.fps;
         ByteBuffer b=ByteBuffer.allocate(jpeg.length+9).put((byte)1).putInt((int)id).putInt((int)txSeq++).put(jpeg);
-        if(!socket.send(ByteString.of(b.array()))){close("unavailable");return false;}return true;
+        if(!socket.send(ByteString.of(b.array()))){close("unavailable");return false;}sent++;return true;
     }
     synchronized void stop(){
         if(pendingStart!=null){close("left");return;}

@@ -10,6 +10,7 @@ import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.NoiseSuppressor;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -20,10 +21,11 @@ final class VoiceAudio implements VoiceSession.Devices {
     private static VoiceAudio owner;
     private static final Object ROUTE_LEASE=new Object();
     private final AudioManager manager;
-    private AudioRecord rec;private AcousticEchoCanceler echo;private AudioTrack track;
+    private AudioRecord rec;private AcousticEchoCanceler echo;private NoiseSuppressor noise;private AudioTrack track;
+    private final int rate;
     private int captureRate,captureFill,verifiedInput;
     private short[] raw;
-    private final short[] silence=new short[VoiceWire.SAMPLES];
+    private final short[] silence;
     private String inputKey="",outputKey="",inputActual="Не используется",outputActual="Нет звука";
     private String inputProblem="",outputProblem="";
     private boolean modeOwned,communicationOwned,outputBlocked,routeMonitor,routeReady;
@@ -37,7 +39,8 @@ final class VoiceAudio implements VoiceSession.Devices {
     };
     private static final int PCM=AudioFormat.ENCODING_PCM_16BIT;
     private static final int IN=AudioFormat.CHANNEL_IN_MONO, OUT=AudioFormat.CHANNEL_OUT_MONO;
-    VoiceAudio(AudioManager manager){this.manager=manager;}
+    VoiceAudio(AudioManager manager){this(manager,1);}
+    VoiceAudio(AudioManager manager,int version){this.manager=manager;rate=VoiceWire.rate(version);silence=new short[VoiceWire.samples(version)];}
     private static long now(){return java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime());}
     private static AudioFormat format(int rate,int mask){
         return new AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask).setEncoding(PCM).build();
@@ -129,7 +132,7 @@ final class VoiceAudio implements VoiceSession.Devices {
         if(!inputKey.isEmpty() && inSelected==null)throw new IllegalStateException("input unavailable");
         if(outputBlocked && !outputKey.isEmpty())throw new IllegalStateException("paired route unavailable");
         inputProblem="";
-        for(int hz:new int[]{8000,16000,48000}){
+        for(int hz:rate==16000?new int[]{16000,48000,32000}:new int[]{8000,16000,48000}){
             int min=AudioRecord.getMinBufferSize(hz,IN,PCM);if(min<=0||min>hz)continue;
             try{
                 rec=new AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
@@ -142,9 +145,13 @@ final class VoiceAudio implements VoiceSession.Devices {
                     try{echo=AcousticEchoCanceler.create(rec.getAudioSessionId());if(echo!=null)echo.setEnabled(true);}
                     catch(RuntimeException ignored){}
                 }
+                if(NoiseSuppressor.isAvailable()){
+                    try{noise=NoiseSuppressor.create(rec.getAudioSessionId());if(noise!=null)noise.setEnabled(true);}
+                    catch(RuntimeException ignored){}
+                }
                 rec.startRecording();
                 if(rec.getRecordingState()!=AudioRecord.RECORDSTATE_RECORDING)throw new IllegalStateException();
-                captureRate=hz;captureFill=0;raw=new short[hz/25];verifiedInput=0;captureStarted=now();return;
+                captureRate=rec.getSampleRate();if(captureRate<rate||captureRate%rate!=0||captureRate>48000)throw new IllegalStateException("capture rate");captureFill=0;raw=new short[captureRate/25];verifiedInput=0;captureStarted=now();return;
             }catch(SecurityException denied){stopCapture();throw denied;}
              catch(RuntimeException unavailable){stopCapture();if(!inputProblem.isEmpty())break;}
         }
@@ -179,13 +186,13 @@ final class VoiceAudio implements VoiceSession.Devices {
         // Recheck immediately before forwarding, including an unplug during the read.
         AudioDeviceInfo after=rec.getRoutedDevice();
         if(after==null||after.getId()!=verifiedInput){inputProblem="Маршрут микрофона изменился.";stopCapture();throw new IllegalStateException();}
-        int step=captureRate/8000;
-        for(int i=0;i<out.length;i++){int sum=0;for(int k=0;k<step;k++)sum+=raw[i*step+k];out[i]=(short)(sum/step);}
+        VoiceWire.downsample(raw,out);
         captureFill=0;return true;
     }
     @Override public void stopCapture(){
         if(rec!=null){try{rec.stop();}catch(RuntimeException ignored){}}
         if(echo!=null){try{echo.release();}catch(RuntimeException ignored){}echo=null;}
+        if(noise!=null){try{noise.release();}catch(RuntimeException ignored){}noise=null;}
         if(rec!=null){try{rec.release();}catch(RuntimeException ignored){}rec=null;}
         if(raw!=null)java.util.Arrays.fill(raw,(short)0);
         captureFill=0;raw=null;verifiedInput=0;inputActual="Не используется";
@@ -193,12 +200,12 @@ final class VoiceAudio implements VoiceSession.Devices {
     @Override public void play(short[] out){
         if(!claim()||outputBlocked)return;
         if(track==null){
-            int min=AudioTrack.getMinBufferSize(8000,OUT,PCM);
+            int min=AudioTrack.getMinBufferSize(rate,OUT,PCM);
             if(min<=0||min>16384)throw new IllegalStateException("playback unavailable");
             track=new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                .setAudioFormat(format(8000,OUT)).setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(Math.max(1280,min)).build();
+                .setAudioFormat(format(rate,OUT)).setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(Math.max(rate*4/25,min)).build();
             if(track.getState()!=AudioTrack.STATE_INITIALIZED)throw new IllegalStateException("playback unavailable");
             if(!outputKey.isEmpty() && (outSelected==null||!track.setPreferredDevice(outputs.nativeDevice(outSelected)))){
                 blockOutput("Android отклонил вывод. Выберите другое устройство.");return;
