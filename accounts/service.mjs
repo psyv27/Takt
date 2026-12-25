@@ -169,12 +169,13 @@ export function accountServer(store, {key, cert, origin}) {
           if (match) return groups.detail(actor, Number(match[1]));
         } else if (voiceTicket || mediaTicket) {
           // Empty body is the original v1 contract; only an explicit, exact
-          // {version:2} opts into the newer wire. Ticket binds this choice.
+          // {version:2} opts into quality; media alone supports explicit v3.
+          // Every ticket is bound to its negotiated wire version.
           let version=1;
           if(Object.keys(data).length!==0){
             fields(data,'version');
-            if(data.version!==2)fail(400,'invalid_request');
-            version=2;
+            if(data.version!==2&&!(mediaTicket&&data.version===3))fail(400,'invalid_request');
+            version=data.version;
           }
           const match=mediaTicket || voiceTicket;
           return (mediaTicket?media:voice).issue(actor,token,Number(match[1]),Number(match[2]),webTicket?'web':'native',version);

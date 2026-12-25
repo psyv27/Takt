@@ -6,8 +6,8 @@ import { performance } from 'node:perf_hooks';
 import { WebSocketServer, WebSocket } from 'ws';
 import { fail, RequestError } from './identity.mjs';
 
-const mediaProtocols=new Map([[1,'takt.media.jpeg.v1'],[2,'takt.media.jpeg.v2']]);
-const protocolVersion=value=>value===mediaProtocols.get(1)?1:value===mediaProtocols.get(2)?2:0;
+const mediaProtocols=new Map([[1,'takt.media.jpeg.v1'],[2,'takt.media.jpeg.v2'],[3,'takt.media.jpeg.control.v3']]);
+const protocolVersion=value=>value===mediaProtocols.get(1)?1:value===mediaProtocols.get(2)?2:value===mediaProtocols.get(3)?3:0;
 const browserProtocolPrefix = 'takt.media.ticket.';
 const maxRoom = 8, maxPeers = 16, maxTickets = 64, maxRateUsers = 512;
 const ticketLifetime = 15, ticketRateWindow = 60, ticketRateMax = 10;
@@ -17,9 +17,9 @@ const profiles=new Map([
   ['motion',{edge:960,area:518400,fps:12,maxFrame:65536,bytes:160*1024}],
   ['screen',{edge:1280,area:921600,fps:8,maxFrame:98304,bytes:160*1024}],
 ]);
-const maxFrameFor=version=>version===2?98304:49152;
-const frameHighFor=peer=>peer.version===2?98331:65536;
-const controlHighFor=peer=>peer.version===2?114688:98304;
+const maxFrameFor=version=>version>=2?98304:49152;
+const frameHighFor=peer=>peer.version>=2?98331:65536;
+const controlHighFor=peer=>peer.version>=2?114688:98304;
 const maxStreams=2, aggregateBytes=768*1024;
 const maxControl=1024;
 const sessionPattern = /^[A-Za-z0-9_-]{43}$/;
@@ -165,7 +165,7 @@ export function communityMedia(store, origin) {
       sessionHash:hash(token), userId:actor.id, cid, chid, key, transport, version,
       expiresAt:store.now()+ticketLifetime, deadline:at+ticketLifetime*1000,
     });
-    return {ticket,expiresIn:ticketLifetime,...(version===2?{version:2}:{})};
+    return {ticket,expiresIn:ticketLifetime,...(version>=2?{version}:{})};
   }
   function validateRecord(record, touch = false) {
     const actor = store.authenticateHash(record.sessionHash,touch);
@@ -260,7 +260,7 @@ export function communityMedia(store, origin) {
     return {expiresAt:store.now()+seconds,deadline:performance.now()+seconds*1000};
   }
   function visibleTo(peer,source) {
-    return source?.owner.key===peer.key&&(peer.version===2||source.profile==='legacy');
+    return source?.owner.key===peer.key&&(peer.version>=2||source.profile==='legacy');
   }
   function snapshot(peer) {
     const participants=[...(rooms.get(peer.key)??[])].sort((a,b)=>a.userId-b.userId)
@@ -268,8 +268,11 @@ export function communityMedia(store, origin) {
     const visible=[...streams.values()].filter(s=>visibleTo(peer,s))
       .sort((a,b)=>a.streamId-b.streamId)
       .map(s=>({streamId:s.streamId,ownerId:s.owner.userId,kind:s.kind,width:s.width,height:s.height,
-        fps:s.fps,controlCapable:s.controlCapable,controllerId:s.grant?.controller.userId??0,
-        ...(peer.version===2?{profile:s.profile}:{})}));
+        fps:s.fps,controlCapable:s.controlCapable,controllerId:s.grant?.mode==='pointer'?s.grant.controller.userId:0,
+        ...(peer.version>=2?{profile:s.profile}:{}),
+        ...(peer.version===3?{desktopCapable:s.desktopCapable,
+          desktopControllerId:s.grant?.mode==='desktop'?s.grant.controller.userId:0,
+          desktopArmed:s.grant?.mode==='desktop'&&s.grant.armed===true}:{})}));
     return {participants,streams:visible};
   }
   function current(peer){return active.get(peer.userId)===peer;}
@@ -314,16 +317,22 @@ export function communityMedia(store, origin) {
     const pending=source.pending;
     if(!pending)return;
     source.pending=null;
-    const msg={type:'control.denied',streamId:source.streamId,requestId:pending.requestId,reason};
+    const msg={type:pending.mode==='desktop'?'desktop.denied':'control.denied',
+      streamId:source.streamId,requestId:pending.requestId,reason};
     notice(source.owner,msg);notice(pending.requester,msg);
   }
   function revoke(source,reason) {
     const grant=source.grant;
     if(!grant)return;
     source.grant=null; // invalidate before notifications or any subsequent input
-    const msg={type:'control.revoked',streamId:source.streamId,grantId:grant.grantId,reason};
-    // A slow owner cannot accumulate old pointer updates after revocation.
-    notice(source.owner,msg);notice(grant.controller,msg);
+    const desktop=grant.mode==='desktop';
+    const msg={type:desktop?'desktop.revoked':'control.revoked',streamId:source.streamId,grantId:grant.grantId,reason};
+    // Terminate an owner with queued data on desktop revocation rather than
+    // put the invalidation behind potentially stale input. In-flight network
+    // bytes cannot be recalled; owner also enforces a local grant deadline.
+    if(desktop&&current(source.owner)&&source.owner.ws.bufferedAmount>0)evict(source.owner,1008,'slow',true);
+    else notice(source.owner,msg);
+    notice(grant.controller,msg);
   }
   function stopSource(source,reason) {
     if(streams.get(source.streamId)!==source)return false;
@@ -365,13 +374,16 @@ export function communityMedia(store, origin) {
     return visibleTo(peer,source)?source:undefined;
   }
   function start(peer,body) {
-    const v2=peer.version===2, profile=v2?body.profile:'legacy', limits=profiles.get(profile);
+    const v2=peer.version>=2,v3=peer.version===3,profile=v2?body.profile:'legacy',limits=profiles.get(profile);
+    const desktopCapable=v3?body.desktopCapable:false;
     const keys=['type','kind','width','height','fps','controlCapable'];
     if(v2)keys.push('profile');
+    if(v3)keys.push('desktopCapable');
     if(!fields(body,...keys)||!limits||!['camera','screen'].includes(body.kind)||
        (profile==='screen'&&body.kind!=='screen')||!dimensions(body.width,body.height,limits)||
        !Number.isInteger(body.fps)||body.fps<1||body.fps>limits.fps||
-       typeof body.controlCapable!=='boolean'||(body.kind!=='screen'&&body.controlCapable))
+       typeof body.controlCapable!=='boolean'||(body.kind!=='screen'&&body.controlCapable)||
+       typeof desktopCapable!=='boolean'||(desktopCapable&&(peer.transport!=='native'||body.kind!=='screen'||!body.controlCapable)))
       return error(peer,'invalid_request');
     if(peer.source)return error(peer,'media_busy');
     if(!checkActor(peer))return;
@@ -380,12 +392,12 @@ export function communityMedia(store, origin) {
        (body.kind==='screen'&&ownRoom.some(s=>s.kind==='screen')))return error(peer,'media_full');
     if(nextStream>0xffffffff)return error(peer,'media_unavailable');
     const source={owner:peer,streamId:nextStream++,kind:body.kind,width:body.width,height:body.height,
-      fps:body.fps,controlCapable:body.controlCapable,lastSeq:-1,profile,limits,
+      fps:body.fps,controlCapable:body.controlCapable,desktopCapable,lastSeq:-1,profile,limits,
       frames:bucket(2,body.fps),bytes:bucket(2*limits.maxFrame,limits.bytes),
       egress:bucket(128*1024,aggregateBytes),deliveryCursor:0,pending:null,grant:null};
     peer.source=source;streams.set(source.streamId,source);
     notice(peer,{type:'started',streamId:source.streamId,kind:source.kind,width:source.width,height:source.height,fps:source.fps,
-      ...(v2?{profile}:{})});
+      ...(v2?{profile}:{}),...(v3?{desktopCapable}:{})});
     publish(peer.key);
   }
   function stop(peer,body) {
@@ -412,29 +424,48 @@ export function communityMedia(store, origin) {
       notice(peer,{type:'watching',streamId:body.streamId,enabled:false});
     }
   }
-  function requestControl(peer,body) {
+  const assistPrefix=mode=>mode==='desktop'?'desktop':'control';
+  function desktopBusy(peer,except) {
+    // Do not allow a peer to remotely control or be controlled by two
+    // independent desktop grants (including pending/unarmed requests).
+    for(const source of streams.values()) {
+      if(source===except)continue;
+      if(source.pending?.mode==='desktop'&&(source.owner===peer||source.pending.requester===peer))return true;
+      if(source.grant?.mode==='desktop'&&(source.owner===peer||source.grant.controller===peer))return true;
+    }
+    return false;
+  }
+  function grantExpiryReason(grant) {
+    if(expired(grant))return 'expired';
+    if(grant.mode==='desktop'&&!grant.armed&&expired(grant.armUntil))return 'unarmed';
+    return null;
+  }
+  function requestControl(peer,body,mode='pointer') {
     if(!fields(body,'type','streamId')||!positiveU32(body.streamId))return error(peer,'invalid_request');
-    const source=target(peer,body.streamId);
+    const source=target(peer,body.streamId),desktop=mode==='desktop';
     if(!source)return error(peer,'not_found');
-    if(source.owner===peer||source.kind!=='screen'||!source.controlCapable||!peer.watching.has(source.streamId))
+    if(source.owner===peer||source.kind!=='screen'||!source.controlCapable||!peer.watching.has(source.streamId)||
+       (desktop&&(peer.version!==3||source.owner.version!==3||source.owner.transport!=='native'||!source.desktopCapable)))
       return error(peer,'not_granted');
-    if(!checkActor(peer))return;
+    if(!checkActor(peer)||!checkActor(source.owner,false))return;
     if(source.pending&&expired(source.pending))deny(source,'expired');
-    if(source.grant&&expired(source.grant)){revoke(source,'expired');publish(peer.key);}
-    if(!current(peer)||streams.get(source.streamId)!==source||!peer.watching.has(source.streamId))return;
-    if(source.pending||source.grant)return error(peer,'media_busy');
+    const reason=source.grant&&grantExpiryReason(source.grant);
+    if(reason){revoke(source,reason);publish(peer.key);}
+    if(!current(peer)||!current(source.owner)||streams.get(source.streamId)!==source||!peer.watching.has(source.streamId))return;
+    if(source.pending||source.grant||(desktop&&(desktopBusy(peer,source)||desktopBusy(source.owner,source))))
+      return error(peer,'media_busy');
     if(nextRequest>0xffffffff)return error(peer,'media_unavailable');
-    const requestId=nextRequest++;
-    source.pending={requestId,requester:peer,...nowDeadline(15)};
-    if(!notice(peer,{type:'control.pending',streamId:source.streamId,requestId}))return;
-    notice(source.owner,{type:'control.request',streamId:source.streamId,requestId,
+    const requestId=nextRequest++,prefix=assistPrefix(mode);
+    source.pending={requestId,requester:peer,mode,...nowDeadline(15)};
+    if(!notice(peer,{type:prefix+'.pending',streamId:source.streamId,requestId}))return;
+    notice(source.owner,{type:prefix+'.request',streamId:source.streamId,requestId,
       requesterId:peer.userId,requesterName:peer.username});
   }
-  function answerControl(peer,body) {
+  function answerControl(peer,body,mode='pointer') {
     if(!fields(body,'type','streamId','requestId','allow')||!positiveU32(body.streamId)||
        !positiveU32(body.requestId)||typeof body.allow!=='boolean')return error(peer,'invalid_request');
     const source=peer.source;
-    if(source?.streamId!==body.streamId||source.pending?.requestId!==body.requestId)
+    if(source?.streamId!==body.streamId||source.pending?.requestId!==body.requestId||source.pending.mode!==mode)
       return error(peer,'not_granted');
     if(!checkActor(peer))return;
     const pending=source.pending;
@@ -444,20 +475,45 @@ export function communityMedia(store, origin) {
     }
     if(!body.allow){deny(source,'declined');return;}
     if(!checkActor(pending.requester,false))return;
+    if(source.pending!==pending||!current(peer)||streams.get(source.streamId)!==source)return;
+    const desktop=mode==='desktop';
+    if(desktop&&(!source.desktopCapable||peer.version!==3||peer.transport!=='native'||pending.requester.version!==3||
+      desktopBusy(peer,source)||desktopBusy(pending.requester,source))){deny(source,'declined');return;}
     if(nextGrant>0xffffffff){deny(source,'declined');return error(peer,'media_unavailable');}
     source.pending=null;
-    const grantId=nextGrant++;
-    source.grant={grantId,controller:pending.requester,lastSeq:-1,...nowDeadline(120)};
-    const msg={type:'control.granted',streamId:source.streamId,grantId,ownerId:peer.userId,
-      controllerId:pending.requester.userId,expiresIn:120};
+    const grantId=nextGrant++,expiresIn=desktop?60:120;
+    source.grant={grantId,controller:pending.requester,mode,lastSeq:-1,...nowDeadline(expiresIn),
+      ...(desktop?{armed:false,armUntil:nowDeadline(12)}:{})};
+    const msg={type:assistPrefix(mode)+'.granted',streamId:source.streamId,grantId,ownerId:peer.userId,
+      controllerId:pending.requester.userId,expiresIn,...(desktop?{requestId:pending.requestId}:{})};
     if(notice(peer,msg)&&source.grant?.grantId===grantId)notice(pending.requester,msg);
     publish(peer.key);
   }
-  function revokeControl(peer,body) {
+  function armDesktop(peer,body) {
+    if(!fields(body,'type','streamId','grantId')||!positiveU32(body.streamId)||!positiveU32(body.grantId))
+      return error(peer,'invalid_request');
+    const source=peer.source,grant=source?.grant;
+    if(!grant||grant.mode!=='desktop'||grant.grantId!==body.grantId||source.streamId!==body.streamId||grant.armed||
+       peer.version!==3||peer.transport!=='native'||!source.desktopCapable)return error(peer,'not_granted');
+    const reason=grantExpiryReason(grant);
+    if(reason){revoke(source,reason);publish(peer.key);return;}
+    if(!current(grant.controller)||!grant.controller.watching.has(source.streamId)){
+      revoke(source,'unwatch');publish(peer.key);return;
+    }
+    if(!checkActor(peer)||!checkActor(grant.controller,false)||source.grant!==grant||!current(peer))return;
+    const expiresIn=Math.floor(Math.min(grant.expiresAt-store.now(),(grant.deadline-performance.now())/1000));
+    if(expiresIn<1){revoke(source,'expired');publish(peer.key);return;}
+    grant.armed=true;
+    const msg={type:'desktop.armed',streamId:source.streamId,grantId:grant.grantId,
+      ownerId:peer.userId,controllerId:grant.controller.userId,expiresIn};
+    if(notice(peer,msg)&&source.grant===grant)notice(grant.controller,msg);
+    publish(peer.key);
+  }
+  function revokeControl(peer,body,mode='pointer') {
     if(!fields(body,'type','streamId','grantId')||!positiveU32(body.streamId)||!positiveU32(body.grantId))
       return error(peer,'invalid_request');
     const source=target(peer,body.streamId), grant=source?.grant;
-    if(!grant||grant.grantId!==body.grantId||(source.owner!==peer&&grant.controller!==peer))
+    if(!grant||grant.mode!==mode||grant.grantId!==body.grantId||(source.owner!==peer&&grant.controller!==peer))
       return error(peer,'not_granted');
     revoke(source,source.owner===peer?'owner':'controller');
     publish(peer.key);
@@ -469,7 +525,7 @@ export function communityMedia(store, origin) {
        !positiveU32(body.grantId)||!u32(body.seq)||!Number.isInteger(body.x)||body.x<0||body.x>65535||
        !Number.isInteger(body.y)||body.y<0||body.y>65535) return error(peer,'invalid_request');
     const source=target(peer,body.streamId),grant=source?.grant;
-    if(!grant||grant.grantId!==body.grantId||grant.controller!==peer||!peer.watching.has(source.streamId))return;
+    if(!grant||grant.mode!=='pointer'||grant.grantId!==body.grantId||grant.controller!==peer||!peer.watching.has(source.streamId))return;
     if(expired(grant)){revoke(source,'expired');publish(peer.key);return;}
     if(body.seq<=grant.lastSeq)return;
     grant.lastSeq=body.seq;
@@ -477,13 +533,109 @@ export function communityMedia(store, origin) {
     notice(source.owner,{type:'input',streamId:source.streamId,grantId:grant.grantId,
       seq:body.seq,x:body.x,y:body.y,controllerId:peer.userId});
   }
+  // A valid desktop event is a small, exact typed value. No held state,
+  // modifiers, executable/command/clipboard/file payload or arbitrary string.
+  const desktopKeys=new Set(['Enter','Tab','Backspace','Delete','Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown']);
+  const coordinate=n=>Number.isInteger(n)&&n>=0&&n<=65535;
+  const printable=/^[\p{L}\p{M}\p{N}\p{P}\p{S}\p{Zs}]$/u;
+  function desktopEvent(event) {
+    if(!event||typeof event!=='object'||Array.isArray(event))return;
+    switch(event.type){
+      case 'move':
+        if(fields(event,'type','x','y')&&coordinate(event.x)&&coordinate(event.y))
+          return {type:'move',x:event.x,y:event.y};break;
+      case 'click':
+        if(fields(event,'type','x','y','button')&&coordinate(event.x)&&coordinate(event.y)&&['left','right'].includes(event.button))
+          return {type:'click',x:event.x,y:event.y,button:event.button};break;
+      case 'scroll':
+        if(fields(event,'type','x','y','delta')&&coordinate(event.x)&&coordinate(event.y)&&
+           Number.isInteger(event.delta)&&event.delta!==0&&Math.abs(event.delta)<=3)
+          return {type:'scroll',x:event.x,y:event.y,delta:event.delta};break;
+      case 'text':
+        if(fields(event,'type','text')&&typeof event.text==='string'&&Array.from(event.text).length===1&&printable.test(event.text))
+          return {type:'text',text:event.text};break;
+      case 'key':
+        if(fields(event,'type','key')&&desktopKeys.has(event.key))return {type:'key',key:event.key};break;
+    }
+  }
+  // The raw JSON is already parsed/size-bounded. Detect duplicate keys
+  // (including escaped spellings) in desktop commands to avoid ambiguity.
+  // Existing pointer and older media JSON parsing are left unchanged.
+  function duplicateKeys(raw) {
+    const scopes=[];
+    for(let i=0;i<raw.length;i++){
+      if(raw[i]==='{')scopes.push(new Set());
+      else if(raw[i]==='}')scopes.pop();
+      else if(raw[i]==='"'){
+        const start=i;
+        for(i++;i<raw.length;i++){
+          if(raw[i]==='\\')i++;
+          else if(raw[i]==='"')break;
+        }
+        let j=i+1;
+        while(j<raw.length&&/\s/u.test(raw[j]))j++;
+        if(raw[j]===':'&&scopes.length){
+          const key=JSON.parse(raw.slice(start,i+1)),scope=scopes.at(-1);
+          if(scope.has(key))return true;
+          scope.add(key);
+        }
+      }
+    }
+    return false;
+  }
+  function desktopInput(peer,body,raw) {
+    const source=positiveU32(body.streamId)?target(peer,body.streamId):null,grant=source?.grant;
+    const matching=grant?.mode==='desktop'&&grant.grantId===body.grantId&&grant.controller===peer&&
+      peer.version===3&&source.desktopCapable&&current(source.owner)&&peer.watching.has(source.streamId);
+    // A hard ingress budget bounds parsing/validation work. Ordinary motion
+    // has a second softer rate limit; abusive flood terminates the peer.
+    if(!take(peer.desktopIngress)){
+      if(matching){revoke(source,'limited');publish(peer.key);}
+      return evict(peer,1008,'limited');
+    }
+    if(duplicateKeys(raw)||!fields(body,'type','streamId','grantId','seq','event')||!positiveU32(body.streamId)||
+       !positiveU32(body.grantId)||!u32(body.seq))return error(peer,'invalid_request');
+    const event=desktopEvent(body.event);
+    if(!event)return error(peer,'invalid_request');
+    if(!matching)return; // wrong person/source/version/mode grants no information
+    const reason=grantExpiryReason(grant);
+    if(reason){revoke(source,reason);publish(peer.key);return;}
+    if(body.seq<=grant.lastSeq)return;
+    // Burn the sequence even if not armed or rate-dropped; no replay of
+    // pre-arm or dropped input after the owner's later intervention.
+    grant.lastSeq=body.seq;
+    if(!grant.armed)return;
+    const movement=event.type==='move';
+    if(movement&&!take(peer.desktopMove))return;
+    if(!movement&&!take(event.type==='text'?peer.desktopText:peer.desktopAction)){
+      revoke(source,'limited');publish(peer.key);return;
+    }
+    // Exact live membership and session checked for BOTH peers on each
+    // forwarded event without refreshing idle activity. No app-side queue.
+    if(!checkActor(peer,false)||!checkActor(source.owner,false)||
+       !current(peer)||!current(source.owner)||streams.get(source.streamId)!==source||source.grant!==grant||
+       !peer.watching.has(source.streamId))return;
+    const after=grantExpiryReason(grant);
+    if(after){revoke(source,after);publish(peer.key);return;}
+    // Never queue remote actions behind slow display/media/control writes.
+    // Movement may drop, but clicks/scroll/keys/text fail closed on backlog.
+    if(source.owner.ws.bufferedAmount>0){
+      if(!movement){revoke(source,'limited');publish(peer.key);}
+      return;
+    }
+    if(!notice(source.owner,{type:'desktop.input',streamId:source.streamId,grantId:grant.grantId,
+      seq:body.seq,event,controllerId:peer.userId}))return;
+  }
   function control(peer,data) {
     if(data.length>maxControl)return evict(peer,1009,'protocol');
-    let body;
-    try{body=JSON.parse(data.toString('utf8'));}catch{return evict(peer,1008,'protocol');}
+    let body;const raw=data.toString('utf8');
+    try{body=JSON.parse(raw);}catch{return evict(peer,1008,'protocol');}
     if(!body||typeof body!=='object'||Array.isArray(body))return evict(peer,1008,'protocol');
     if(body.type==='input')return pointer(peer,body);
+    if(body.type==='desktop.input'&&peer.version===3)return desktopInput(peer,body,raw);
     if(!take(peer.controls))return evict(peer,1008,'limited');
+    if(typeof body.type==='string'&&body.type.startsWith('desktop.')&&(peer.version!==3||duplicateKeys(raw)))
+      return error(peer,'invalid_request');
     switch(body.type) {
       case 'pong':
         if(!fields(body,'type','n')||!u32(body.n)||!peer.ping||peer.ping.n!==body.n)
@@ -495,6 +647,10 @@ export function communityMedia(store, origin) {
       case 'control.request':return requestControl(peer,body);
       case 'control.answer':return answerControl(peer,body);
       case 'control.revoke':return revokeControl(peer,body);
+      case 'desktop.request':return requestControl(peer,body,'desktop');
+      case 'desktop.answer':return answerControl(peer,body,'desktop');
+      case 'desktop.arm':return armDesktop(peer,body);
+      case 'desktop.revoke':return revokeControl(peer,body,'desktop');
       default:return error(peer,'invalid_request');
     }
   }
@@ -536,8 +692,10 @@ export function communityMedia(store, origin) {
   }
   function attachPeer(ws,record,actor) {
     const peer={...record,ws,username:actor.username,source:null,watching:new Set(),
-      controls:bucket(12,6),pointerIngress:bucket(16,60),pointer:bucket(8,30),ingress:bucket(8,record.version===2?16:12),
-      ingressBytes:bucket(2*maxFrameFor(record.version),record.version===2?200*1024:160*1024),
+      controls:bucket(12,6),pointerIngress:bucket(16,60),pointer:bucket(8,30),
+      desktopIngress:bucket(16,40),desktopMove:bucket(8,25),desktopAction:bucket(4,8),desktopText:bucket(8,20),
+      ingress:bucket(8,record.version>=2?16:12),
+      ingressBytes:bucket(2*maxFrameFor(record.version),record.version>=2?200*1024:160*1024),
       ping:null,pingNumber:0,nextPing:performance.now()+10000};
     active.set(peer.userId,peer);
     if(!rooms.has(peer.key))rooms.set(peer.key,new Set());
@@ -562,7 +720,7 @@ export function communityMedia(store, origin) {
     });
     ws.on('close',()=>{if(detach(peer,'left'))publish(peer.key);});
     if(!notice(peer,{type:'ready',version:peer.version,communityId:peer.cid,channelId:peer.chid,
-      selfId:peer.userId,codec:peer.version===2?'jpeg2':'jpeg1',...snapshot(peer)}))return;
+      selfId:peer.userId,codec:peer.version>=2?'jpeg2':'jpeg1',...snapshot(peer)}))return;
     publish(peer.key);
   }
   function upgrade(req,socket,head) {
@@ -657,7 +815,8 @@ export function communityMedia(store, origin) {
     const at = performance.now();
     for(const source of streams.values()) {
       if(source.pending&&expired(source.pending))deny(source,'expired');
-      if(source.grant&&expired(source.grant)){revoke(source,'expired');publish(source.owner.key);}
+      const reason=source.grant&&grantExpiryReason(source.grant);
+      if(reason){revoke(source,reason);publish(source.owner.key);}
     }
     for (const peer of active.values()) {
       if (peer.ping) {

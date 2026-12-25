@@ -57,7 +57,7 @@ async function start(t) {
   const ticket=async(a,cid,chid,web=false,status=200,headers={},purpose='media',version=1)=>
     (await call(path(cid,chid,web,true,purpose),version===1?{}:{version},a?.cookie,status,headers)).data;
   async function connect(cid,chid,token,{web=false,cookie,status=101,headers={},purpose='media',fetchMetadata=true,protocolHeaders,omitOrigin=false,version=1}={}) {
-    const p=purpose==='media'?(version===2?'takt.media.jpeg.v2':protocol):(version===2?'takt.voice.pcmu16.v2':'takt.voice.pcmu.v1');
+    const p=purpose==='media'?(version===3?'takt.media.jpeg.control.v3':version===2?'takt.media.jpeg.v2':protocol):(version===2?'takt.voice.pcmu16.v2':'takt.voice.pcmu.v1');
     const ws=new WebSocket(base.replace('https:','wss:')+path(cid,chid,web,false,purpose),
       web?[p,(purpose==='media'?prefix:'takt.voice.ticket.')+token]:[p],
       {ca:tls.cert,minVersion:'TLSv1.3',followRedirects:false,handshakeTimeout:5000,
@@ -96,7 +96,7 @@ async function start(t) {
   }
   async function join(a,cid,chid,web=false,version=1,purpose='media'){
     const grant=await ticket(a,cid,chid,web,200,{},purpose,version);assert.equal(grant.expiresIn,15);
-    assert.match(grant.ticket,/^[A-Za-z0-9_-]{43}$/);assert.equal(grant.version,version===2?2:undefined);
+    assert.match(grant.ticket,/^[A-Za-z0-9_-]{43}$/);assert.equal(grant.version,version>=2?version:undefined);
     return connect(cid,chid,grant.ticket,{web,cookie:web?a.cookie:undefined,version,purpose});
   }
   return {store,admin,call,user,act,group,ticket,connect,join,advance:s=>{clock+=s;}};
@@ -331,7 +331,7 @@ test('quality tickets are purpose, version, transport, session and room bound; l
   const {cid,voice:[one,two]}=await f.group(a,[b],1);
   for(const purpose of ['voice','media']){
     const route=path(cid,one,true,true,purpose);
-    for(const data of [{version:1},{version:3},{version:'2'},{version:2,extra:true}])
+    for(const data of [{version:1},{version:4},{version:'2'},{version:2,extra:true},...(purpose==='voice'?[{version:3}]:[])])
       assert.equal((await f.call(route,data,a.cookie,400)).data.error,'invalid_request');
     const old=await f.ticket(a,cid,one,true,200,{},purpose);
     assert.deepEqual(Object.keys(old).sort(),['expiresIn','ticket']);
@@ -475,4 +475,290 @@ test('media v2 profiles have explicit limits, old roster and payload isolation, 
   await f.call('/api/logout',{},b.cookie);
   assert.deepEqual(await B.closed(),{code:1008,reason:'session'});
   await C.read(m=>m.type==='roster'&&m.streams.length===0);
+});
+
+
+// Synthetic consent and typed events only. No operating-system input,
+// real screen/camera, recording or live account is used in these tests.
+const deskStart={type:'start',kind:'screen',width:48,height:32,fps:5,controlCapable:true,profile:'legacy',desktopCapable:true};
+const desktopPacket=(streamId,grantId,seq,event)=>({type:'desktop.input',streamId,grantId,seq,event});
+const move=(x=123,y=456)=>({type:'move',x,y});
+async function desktopRequest(viewer,owner,streamId){
+  viewer.send({type:'desktop.request',streamId});
+  const pending=await viewer.read(m=>m.type==='desktop.pending'&&m.streamId===streamId);
+  const request=await owner.read(m=>m.type==='desktop.request'&&m.requestId===pending.requestId);
+  assert.equal(request.requesterId,viewer.ready.selfId);
+  assert.equal(typeof request.requesterName,'string');
+  return request;
+}
+async function desktopApprove(viewer,owner,request){
+  const {streamId,requestId}=request;
+  owner.send({type:'desktop.answer',streamId,requestId,allow:true});
+  const grant=await viewer.read(m=>m.type==='desktop.granted'&&m.requestId===requestId);
+  const other=await owner.read(m=>m.type==='desktop.granted'&&m.requestId===requestId);
+  assert.deepEqual(grant,other);assert.equal(grant.expiresIn,60);
+  return grant;
+}
+async function desktopArm(viewer,owner,grant){
+  owner.send({type:'desktop.arm',streamId:grant.streamId,grantId:grant.grantId});
+  const armed=await viewer.read(m=>m.type==='desktop.armed'&&m.grantId===grant.grantId);
+  const other=await owner.read(m=>m.type==='desktop.armed'&&m.grantId===grant.grantId);
+  assert.deepEqual(armed,other);assert(armed.expiresIn>=1&&armed.expiresIn<=60);
+  return armed;
+}
+async function desktopGrant(viewer,owner,streamId){
+  const req=await desktopRequest(viewer,owner,streamId);
+  return desktopApprove(viewer,owner,req);
+}
+const expectError=async(peer,code)=>peer.read(m=>m.type==='error'&&m.code===code);
+const deskControl=m=>m.type==='desktop.input';
+
+test('v3 ticket version and authenticated session scope; native explicit screen capability only; no old roster fields',{timeout:30000},async t=>{
+  const f=await start(t),a=await f.user('local_host'),b=await f.user('web_viewer'),c=await f.user('old_viewer');
+  const {cid,voice:[one,two]}=await f.group(a,[b,c],1);
+  const issue=async(account,web)=> {
+    const grant=await f.ticket(account,cid,one,web,200,{},'media',3);
+    assert.deepEqual(Object.keys(grant).sort(),['expiresIn','ticket','version']);assert.equal(grant.version,3);
+    return grant.ticket;
+  };
+  const wrong=await issue(a,false);
+  await f.connect(cid,one,wrong,{version:2,status:401});
+  await f.connect(cid,one,wrong,{version:3,status:401});
+  const old=(await f.ticket(a,cid,one,false,200,{},'media',2)).ticket;
+  await f.connect(cid,one,old,{version:3,status:401});
+  await f.connect(cid,one,old,{version:2,status:401});
+  const other=await f.call('/api/login',b.credentials);
+  const wrongSession=await issue(b,true);
+  await f.connect(cid,one,wrongSession,{version:3,web:true,cookie:other.cookie,status:401});
+  await f.connect(cid,one,wrongSession,{version:3,web:true,cookie:b.cookie,status:401});
+  const wrongRoom=await issue(b,true);
+  await f.connect(cid,two,wrongRoom,{version:3,web:true,cookie:b.cookie,status:401});
+  await f.connect(cid,one,wrongRoom,{version:3,web:true,cookie:b.cookie,status:401});
+  const nativeTicket=await issue(a,false);
+  await f.connect(cid,one,nativeTicket,{version:3,web:true,cookie:a.cookie,status:401});
+  await f.connect(cid,one,nativeTicket,{version:3,status:401});
+  const A=await f.join(a,cid,one,false,3),B=await f.join(b,cid,one,true,3),C=await f.join(c,cid,one,false,2);
+  assert.equal(A.ready.codec,'jpeg2');assert.equal(B.ready.codec,'jpeg2');
+  B.send(deskStart);await expectError(B,'invalid_request'); // browser cannot advertise native assistance
+  for(const invalid of [{...deskStart,kind:'camera',controlCapable:false},{...deskStart,controlCapable:false},{...deskStart,desktopCapable:'true'}]){
+    A.send(invalid);await expectError(A,'invalid_request');
+  }
+  A.send({...deskStart,desktopCapable:false});const first=await beginAck(A);
+  assert.equal(first.desktopCapable,false);
+  await watch(B,first.streamId);B.send({type:'desktop.request',streamId:first.streamId});await expectError(B,'not_granted');
+  A.send({type:'stop',streamId:first.streamId});await A.read(m=>m.type==='stopped'&&m.streamId===first.streamId);
+  A.send(deskStart);const started=await beginAck(A);assert.equal(started.desktopCapable,true);
+  const sid=started.streamId;
+  const newRow=(await B.read(m=>m.type==='roster'&&m.streams.some(s=>s.streamId===sid))).streams.find(s=>s.streamId===sid);
+  const oldRow=(await C.read(m=>m.type==='roster'&&m.streams.some(s=>s.streamId===sid))).streams.find(s=>s.streamId===sid);
+  assert.equal(newRow.desktopCapable,true);assert.equal(newRow.desktopControllerId,0);assert.equal(newRow.desktopArmed,false);
+  assert(!Object.hasOwn(oldRow,'desktopCapable')&&!Object.hasOwn(oldRow,'desktopControllerId')&&!Object.hasOwn(oldRow,'desktopArmed'));
+  C.send({type:'desktop.request',streamId:sid});await expectError(C,'invalid_request');
+  B.send({type:'desktop.request',streamId:sid});await expectError(B,'not_granted');
+  await watch(B,sid);A.frame(sid,0);imageMatches(await B.image(),A,sid,0);
+  await noEvent(A,m=>m.type==='desktop.request'); // watching never requests control
+});
+
+
+test('desktop consent and local arm, exact sender/mode/stream/sequence and typed bounded events',{timeout:35000},async t=>{
+  const f=await start(t),a=await f.user('consent_host'),b=await f.user('named_viewer'),c=await f.user('other_peer'),d=await f.user('legacy_two');
+  const {cid,voice:[one]}=await f.group(a,[b,c,d]);
+  const A=await f.join(a,cid,one,false,3),B=await f.join(b,cid,one,true,3),
+        C=await f.join(c,cid,one,false,3),D=await f.join(d,cid,one,false,2);
+  A.send(deskStart);const {streamId:sid}=await beginAck(A);
+  await watch(B,sid);await watch(C,sid);await watch(D,sid);
+
+  // The existing named pointer permission cannot authorize operating-system
+  // events, even when controller/stream/grant IDs otherwise match.
+  const pointer=await ask(B,A,sid);
+  B.send(desktopPacket(sid,pointer.grantId,0,move()));await noEvent(A,deskControl);
+  B.send({type:'desktop.request',streamId:sid});await expectError(B,'media_busy');
+  B.send({type:'input',streamId:sid,grantId:pointer.grantId,seq:0,x:1,y:2});
+  await A.read(m=>m.type==='input'&&m.grantId===pointer.grantId);
+  B.send({type:'desktop.revoke',streamId:sid,grantId:pointer.grantId});await expectError(B,'not_granted');
+  B.send({type:'control.revoke',streamId:sid,grantId:pointer.grantId});
+  await A.read(m=>m.type==='control.revoked'&&m.grantId===pointer.grantId);
+
+  const req=await desktopRequest(B,A,sid);
+  C.send({type:'desktop.request',streamId:sid});await expectError(C,'media_busy');
+  B.send({type:'desktop.request',streamId:sid});await expectError(B,'media_busy');
+  D.send({type:'control.request',streamId:sid});await expectError(D,'media_busy');
+  C.send({type:'desktop.answer',streamId:sid,requestId:req.requestId,allow:true});await expectError(C,'not_granted');
+  A.send({type:'control.answer',streamId:sid,requestId:req.requestId,allow:true});await expectError(A,'not_granted');
+  const grant=await desktopApprove(B,A,req);
+  assert.notEqual(grant.grantId,pointer.grantId);
+  const unarmed=(await B.read(m=>m.type==='roster'&&m.streams.some(s=>s.streamId===sid&&s.desktopControllerId===B.ready.selfId))).streams.find(s=>s.streamId===sid);
+  assert.equal(unarmed.desktopArmed,false);assert.equal(unarmed.controllerId,0);
+  B.send(desktopPacket(sid,grant.grantId,1,move()));await noEvent(A,deskControl);
+  B.send({type:'desktop.arm',streamId:sid,grantId:grant.grantId});await expectError(B,'not_granted');
+  A.send({type:'desktop.arm',streamId:sid,grantId:grant.grantId+1});await expectError(A,'not_granted');
+  const armed=await desktopArm(B,A,grant);
+  assert(armed.expiresIn<=60);
+  A.send({type:'desktop.arm',streamId:sid,grantId:grant.grantId});await expectError(A,'not_granted'); // no renewal
+  const armedRow=(await C.read(m=>m.type==='roster'&&m.streams.some(s=>s.streamId===sid&&s.desktopArmed===true))).streams.find(s=>s.streamId===sid);
+  assert.equal(armedRow.desktopControllerId,B.ready.selfId);assert.equal(armedRow.controllerId,0);
+  assert(!D.events.some(m=>m.type.startsWith('desktop.')));
+  assert(D.events.filter(m=>m.type==='roster').every(m=>m.streams.every(s=>!Object.hasOwn(s,'desktopControllerId'))));
+
+  // Replay of a pre-arm sequence, forged controller, wrong stream and wrong
+  // mode are invisible to the owner. A new sequence is forwarded exactly.
+  B.send(desktopPacket(sid,grant.grantId,1,move()));C.send(desktopPacket(sid,grant.grantId,100,move()));
+  B.send(desktopPacket(sid+1,grant.grantId,2,move()));
+  B.send({type:'input',streamId:sid,grantId:grant.grantId,seq:2,x:1,y:2});
+  await noEvent(A,m=>deskControl(m)||m.type==='input');
+  for(const [seq,event] of [
+    [2,move(0,65535)],[3,{type:'click',x:50,y:100,button:'left'}],
+    [4,{type:'click',x:65535,y:0,button:'right'}],[5,{type:'scroll',x:10,y:20,delta:-3}],
+    [6,{type:'text',text:'\u00e9'}],[7,{type:'text',text:'\u{1f600}'}],[8,{type:'key',key:'ArrowLeft'}],
+  ]){
+    const packet=desktopPacket(sid,grant.grantId,seq,event);
+    B.send(packet);
+    assert.deepEqual(await A.read(m=>m.type==='desktop.input'&&m.seq===seq),{...packet,controllerId:B.ready.selfId});
+    await delay(60);
+  }
+  B.send(desktopPacket(sid,grant.grantId,8,{type:'key',key:'Enter'}));await noEvent(A,deskControl);
+  B.send({type:'control.revoke',streamId:sid,grantId:grant.grantId});await expectError(B,'not_granted');
+
+  // Reject anything outside the tiny typed event language, including
+  // duplicate JSON keys/escapes, control code points, scripts or chords.
+  const invalid=[
+    {type:'move',x:-1,y:0},{type:'move',x:0.5,y:0},{type:'move',x:0,y:65536},
+    {type:'click',x:0,y:0,button:'middle'}, {type:'scroll',x:0,y:0,delta:0},
+    {type:'scroll',x:0,y:0,delta:4},{type:'key',key:'Alt+Tab'},{type:'key',key:'Meta'},
+    {type:'text',text:'ab'},{type:'text',text:'a\n'},{type:'text',text:'\u200d'},
+    {type:'text',text:'\u0000'},{type:'text',text:'\ud800'},{type:'text',text:'\ue000'},
+    {type:'text',text:'\u2028'},{type:'drag',x:0,y:0,toX:1,toY:1},
+    {type:'move',x:0,y:0,extra:true},{type:'exec',command:'synthetic'},
+  ];
+  for(let i=0;i<invalid.length;i++){
+    B.send(desktopPacket(sid,grant.grantId,20+i,invalid[i]));await expectError(B,'invalid_request');await delay(40);
+  }
+  const duplicate=JSON.stringify(desktopPacket(sid,grant.grantId,60,move())).replace('"x":123','"x":123,"\\u0078":124');
+  B.ws.send(duplicate);await expectError(B,'invalid_request');
+  await noEvent(A,deskControl);
+  // Positive valid event after malformed packets proves no silent widening;
+  // a stale earlier grant or sequence still has no effect.
+  B.send(desktopPacket(sid,grant.grantId,61,move(12,34)));
+  assert.equal((await A.read(m=>deskControl(m)&&m.seq===61)).event.x,12);
+  B.send({type:'desktop.revoke',streamId:sid,grantId:grant.grantId});
+  assert.equal((await A.read(m=>m.type==='desktop.revoked'&&m.grantId===grant.grantId)).reason,'controller');
+  B.send(desktopPacket(sid,grant.grantId,62,move()));
+  await noEvent(A,deskControl);
+  const after=(await B.read(m=>m.type==='roster'&&m.streams.some(s=>s.streamId===sid&&s.desktopControllerId===0))).streams.find(s=>s.streamId===sid);
+  assert.equal(after.desktopArmed,false);
+});
+
+
+test('desktop requests, unarmed grant and armed grant expire separately; no stale arm, renewal, cross-room or unwatch replay',{timeout:30000},async t=>{
+  const f=await start(t),a=await f.user('expiry_host'),b=await f.user('expiry_viewer'),c=await f.user('other_room');
+  const {cid,voice:[one,two]}=await f.group(a,[b,c],1);
+  const A=await f.join(a,cid,one,false,3),B=await f.join(b,cid,one,true,3),C=await f.join(c,cid,two,false,3);
+  A.send(deskStart);const {streamId:sid}=await beginAck(A);await watch(B,sid);
+  C.send({type:'desktop.request',streamId:sid});await expectError(C,'not_found');
+  C.send(desktopPacket(sid,1,0,move()));await noEvent(A,deskControl);
+  const pending=await desktopRequest(B,A,sid);
+  f.advance(16);
+  assert.equal((await B.read(m=>m.type==='desktop.denied'&&m.requestId===pending.requestId)).reason,'expired');
+  await A.read(m=>m.type==='desktop.denied'&&m.requestId===pending.requestId);
+  A.send({type:'desktop.answer',streamId:sid,requestId:pending.requestId,allow:true});await expectError(A,'not_granted');
+  const unarmed=await desktopGrant(B,A,sid);
+  f.advance(13);
+  assert.equal((await B.read(m=>m.type==='desktop.revoked'&&m.grantId===unarmed.grantId)).reason,'unarmed');
+  A.send({type:'desktop.arm',streamId:sid,grantId:unarmed.grantId});await expectError(A,'not_granted');
+  const armed=await desktopGrant(B,A,sid);await desktopArm(B,A,armed);
+  assert.notEqual(armed.grantId,unarmed.grantId);
+  C.send(desktopPacket(sid,armed.grantId,0,move()));await noEvent(A,deskControl);
+  f.advance(61);
+  B.send(desktopPacket(sid,armed.grantId,0,move()));
+  assert.equal((await B.read(m=>m.type==='desktop.revoked'&&m.grantId===armed.grantId)).reason,'expired');
+  await noEvent(A,deskControl);
+  const fresh=await desktopGrant(B,A,sid);await desktopArm(B,A,fresh);
+  await watch(B,sid,false);
+  assert.equal((await B.read(m=>m.type==='desktop.revoked'&&m.grantId===fresh.grantId)).reason,'unwatch');
+  await watch(B,sid);
+  B.send(desktopPacket(sid,fresh.grantId,10,move()));await noEvent(A,deskControl);
+  // A fresh explicit request may be declined; no implicit regrant after expiry.
+  const decline=await desktopRequest(B,A,sid);
+  A.send({type:'desktop.answer',streamId:sid,requestId:decline.requestId,allow:false});
+  assert.equal((await B.read(m=>m.type==='desktop.denied'&&m.requestId===decline.requestId)).reason,'declined');
+});
+
+test('desktop scope revokes synchronously on source stop, exact session replacement, member loss and owner logout',{timeout:30000},async t=>{
+  const f=await start(t),a=await f.user('revoke_host'),b=await f.user('revoke_viewer'),c=await f.user('new_viewer');
+  const {cid,voice:[one]}=await f.group(a,[b,c]);
+  const A=await f.join(a,cid,one,false,3),B=await f.join(b,cid,one,true,3),C=await f.join(c,cid,one,true,3);
+  A.send(deskStart);const first=(await beginAck(A)).streamId;await watch(B,first);
+  const g1=await desktopGrant(B,A,first);await desktopArm(B,A,g1);
+  A.send({type:'stop',streamId:first});
+  assert.equal((await B.read(m=>m.type==='desktop.revoked'&&m.grantId===g1.grantId)).reason,'stopped');
+  await A.read(m=>m.type==='stopped'&&m.streamId===first);
+  A.send(deskStart);const sid=(await beginAck(A)).streamId;assert.notEqual(sid,first);
+  await watch(B,sid);B.send(desktopPacket(sid,g1.grantId,1,move()));await noEvent(A,deskControl);
+  const g2=await desktopGrant(B,A,sid);await desktopArm(B,A,g2);
+  await f.call('/api/logout',{},b.cookie);
+  assert.deepEqual(await B.closed(),{code:1008,reason:'session'});
+  assert.equal((await A.read(m=>m.type==='desktop.revoked'&&m.grantId===g2.grantId)).reason,'access');
+  const newB=await f.call('/api/login',b.credentials);
+  const B2=await f.join(newB,cid,one,true,3);assert.equal(B2.ready.selfId,B.ready.selfId);
+  await watch(B2,sid);B2.send(desktopPacket(sid,g2.grantId,2,move()));await noEvent(A,deskControl);
+  const g3=await desktopGrant(B2,A,sid);await desktopArm(B2,A,g3);
+  await f.act(a,'member.remove',{communityId:cid,userId:B.ready.selfId});
+  assert.deepEqual(await B2.closed(),{code:1008,reason:'not_found'});
+  assert.equal((await A.read(m=>m.type==='desktop.revoked'&&m.grantId===g3.grantId)).reason,'access');
+  await watch(C,sid);C.send(desktopPacket(sid,g3.grantId,3,move()));await noEvent(A,deskControl);
+  await delay(500);
+  const g4=await desktopGrant(C,A,sid);await desktopArm(C,A,g4);
+  await f.call('/api/logout',{},a.cookie);
+  assert.deepEqual(await A.closed(),{code:1008,reason:'session'});
+  assert.equal((await C.read(m=>m.type==='desktop.revoked'&&m.grantId===g4.grantId)).reason,'access');
+  await C.read(m=>m.type==='roster'&&m.streams.length===0);
+});
+
+
+test('desktop discrete action budget revokes instead of queueing or replaying',{timeout:25000},async t=>{
+  const f=await start(t),a=await f.user('rate_host'),b=await f.user('rate_controller');
+  const {cid,voice:[one]}=await f.group(a,[b]);
+  const A=await f.join(a,cid,one,false,3),B=await f.join(b,cid,one,true,3);
+  A.send(deskStart);const {streamId:sid}=await beginAck(A);await watch(B,sid);
+  const grant=await desktopGrant(B,A,sid);await desktopArm(B,A,grant);
+  // Pace by actual receipt, not a socket flood: the discrete action bucket
+  // itself must revoke the grant, even with a fast responsive owner.
+  let delivered=0,revoked;
+  for(let seq=0;seq<16&&!revoked;seq++){
+    B.send(desktopPacket(sid,grant.grantId,seq,{type:'click',x:5,y:6,button:'left'}));
+    const result=await wait(()=>{
+      const j=B.events.findIndex(m=>m.type==='desktop.revoked'&&m.grantId===grant.grantId);
+      if(j>=0)return {revoked:B.events.splice(j,1)[0]};
+      const i=A.events.findIndex(m=>deskControl(m)&&m.seq===seq);
+      if(i>=0)return {input:A.events.splice(i,1)[0]};
+    },'Discrete event or revoke missing');
+    if(result.revoked)revoked=result.revoked;else delivered++;
+  }
+  assert(revoked&&revoked.reason==='limited','action rate budget must revoke');
+  assert(delivered<=8,'too many discrete actions in immediate burst');
+  B.send(desktopPacket(sid,grant.grantId,100,move()));await noEvent(A,m=>deskControl(m)&&m.seq===100);
+  await delay(250);
+  assert(!A.events.some(m=>deskControl(m)&&m.seq===100),'late desktop replay');
+});
+
+test('desktop hard input flood fails closed, owner disconnect or revoke, no further forwarding',{timeout:25000},async t=>{
+  const f=await start(t),a=await f.user('flood_host'),b=await f.user('flood_controller'),c=await f.user('other_watcher');
+  const {cid,voice:[one]}=await f.group(a,[b,c]);
+  const A=await f.join(a,cid,one,false,3),B=await f.join(b,cid,one,true,3),C=await f.join(c,cid,one,true,3);
+  A.send(deskStart);const {streamId:sid}=await beginAck(A);
+  await watch(B,sid);await watch(C,sid);
+  const grant=await desktopGrant(B,A,sid);await desktopArm(B,A,grant);
+  for(let seq=0;seq<40;seq++)B.send(desktopPacket(sid,grant.grantId,seq,move(seq,seq)));
+  assert.deepEqual(await B.closed(),{code:1008,reason:'limited'});
+  // In-flight transport bytes cannot be recalled. The server invalidates
+  // routing first, and may terminate a backlogged host rather than enqueue
+  // a revoke behind stale input. Either outcome clears local permission.
+  const cleared=await wait(()=>A.events.find(m=>m.type==='desktop.revoked'&&m.grantId===grant.grantId)||
+    (A.ws.readyState===WebSocket.CLOSED?{closed:true}:undefined),'Owner did not fail closed');
+  assert(cleared.closed||cleared.reason==='limited');
+  const count=A.events.filter(deskControl).length;
+  assert(count<=16);
+  C.send(desktopPacket(sid,grant.grantId,123,move()));
+  await delay(200);assert.equal(A.events.filter(deskControl).length,count);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name LIKE '%desktop%' OR name LIKE '%assist%'").get().n,0);
 });
