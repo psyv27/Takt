@@ -46,3 +46,16 @@ test('720p screen profile is bounded and legacy/motion still reject enhanced dim
   assert.equal(inspectJpeg(header,false,'motion'),null);
   assert.deepEqual([inspectJpeg(header,false,'screen').width,inspectJpeg(header,false,'screen').height],[1280,720]);
 });
+test('desktop events are exact atomic inputs; one scalar, no clipboard or held state',()=>{
+  const valid=context.TaktMedia.desktopEventValid;
+  for(const event of [
+    {type:'move',x:0,y:65535},{type:'click',x:100,y:200,button:'right'},{type:'scroll',x:1,y:2,delta:-3},
+    {type:'text',text:'Ж'},{type:'text',text:'😀'},{type:'text',text:' '},{type:'key',key:'ArrowRight'}
+  ])assert.ok(valid(event));
+  for(const event of [
+    {type:'move',x:-1,y:0},{type:'move',x:1,y:65536},{type:'click',x:1,y:1,button:'middle'},
+    {type:'scroll',x:1,y:2,delta:0},{type:'scroll',x:1,y:2,delta:4},{type:'text',text:'ab'},{type:'text',text:'a\n'},
+    {type:'text',text:'\u200f'},{type:'text',text:'\ud800'},{type:'key',key:'F4'},{type:'key',key:'Control'},
+    {type:'key',key:'Tab',ctrl:true},{type:'clipboard',text:'secret'},{type:'pointerDown',x:1,y:1}
+  ])assert.equal(valid(event),false);
+});

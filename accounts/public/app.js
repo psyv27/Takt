@@ -751,7 +751,7 @@ function mediaChanged(type) {
     const state=media.snapshot(),src=state.source,info=byId('media-stats');
     if(src&&info)info.textContent=mediaStats(src);
     for(const watcher of state.watchers){const info=byId('media-viewer-stats-'+watcher.streamId);if(info)info.textContent=viewerStats(watcher);}
-    return;
+    refreshDesktopStatus(state.desktopGrant);return;
   }
   renderPersistentMedia();
   if(voiceView&&currentCommunity) {
@@ -780,19 +780,23 @@ function mediaStats(src) {
 function renderPersistentMedia() {
   const strip=byId('media-strip'),mobile=byId('mobile-media'),state=media.snapshot(),src=state.source;
   strip.replaceChildren();mobile.replaceChildren();
-  const active=Boolean(src||state.watchers.length||state.incoming||state.outgoing||state.grant);
+  const active=Boolean(src||state.watchers.length||state.incoming||state.outgoing||state.grant||state.desktopGrant||state.desktopOutgoing);
   strip.hidden=mobile.hidden=!active;
   if(!active)return;
   let label=src?(mediaName(src.kind)+(src.phase==='active'?' · трансляция':' · подготовка')):'Видео · просмотр';
   if(state.incoming)label='Запрос указателя: '+state.incoming.requesterName;
   if(state.grant)label='Совместный указатель разрешён';
+  if(state.desktopOutgoing)label='Запрос управления ПК';
+  if(state.desktopGrant)label=state.desktopGrant.armed?'Управление ПК активно':'Ожидание активации на ПК';
   strip.append(button(label,revealMediaRoom,'media-strip-open',src?.kind==='screen'?'screen':'camera'));
   const actions=el('div','media-strip-actions');
   if(src)actions.append(button('Остановить '+(src.kind==='screen'?'экран':'камеру'),()=>media.stop(),'media-stop','stop'));
   if(state.grant)actions.append(button('Отозвать указатель',()=>media.cancelControl(),'media-stop','pointer'));
+  if(state.desktopGrant||state.desktopOutgoing)actions.append(button('Остановить управление',()=>media.cancelDesktop(),'media-stop desktop-stop','stop'));
   strip.append(actions);
   if(src)mobile.append(button('Остановить '+(src.kind==='screen'?'экран':'камеру'),()=>media.stop(),'icon-button media-stop-mobile','stop'));
-  else mobile.append(button(label,revealMediaRoom,'icon-button media-open-mobile','camera'));
+  if(state.desktopGrant||state.desktopOutgoing)mobile.append(button('Остановить управление',()=>media.cancelDesktop(),'icon-button media-stop-mobile desktop-stop','stop'));
+  else if(!src)mobile.append(button(label,revealMediaRoom,'icon-button media-open-mobile','camera'));
 }
 function showMediaSettings() {
   const state=media.snapshot(),prefs=state.settings;
@@ -834,33 +838,129 @@ function syncLocalPreview(surface,preview,src) {
   if(live.parentNode!==surface)surface.append(live);
   if(preview.overlay){preview.overlay.className='media-pointer-overlay';if(preview.overlay.parentNode!==surface)surface.append(preview.overlay);}
 }
+function desktopStatus(grant) {
+  const deadline=grant.armed?grant.expiresAt:Math.min(grant.expiresAt,grant.armDeadline);
+  const seconds=Math.max(0,Math.ceil((deadline-performance.now())/1000));
+  if(!grant.armed)return 'Ожидаем отдельное включение управления на ПК хозяина · '+seconds+' с';
+  return 'Управление разрешено · '+seconds+' с · '+(!grant.fresh?'Кадры устарели, ввод остановлен':grant.focused?'Ввод направляется только с этой панели':'Нажмите на кадр или поле ввода, чтобы начать');
+}
+function refreshDesktopStatus(grant) {
+  const status=byId('desktop-control-countdown');if(status&&grant)status.textContent=desktopStatus(grant);
+  for(const mode of ['pointer','scroll']){
+    const b=byId('desktop-mode-'+mode);if(b&&grant)b.setAttribute('aria-pressed',String(grant.touchMode===mode));
+  }
+}
+function renderDesktopPanel(owner,g) {
+  const panel=el('div','desktop-control-panel '+(g.armed?'desktop-active':'desktop-wait'));
+  panel.dataset.grantId=String(g.grantId);panel.dataset.armed=String(g.armed);
+  const status=el('p','desktop-countdown',desktopStatus(g));status.id='desktop-control-countdown';
+  panel.append(el('div','desktop-panel-heading',el('strong','',g.armed?'Управление ПК · '+owner:'Разрешение от '+owner+' получено'),
+    button('Остановить управление',()=>media.cancelDesktop(),'media-stop desktop-stop','stop')),status);
+  if(!g.armed){
+    panel.append(el('p','description','Хозяин Windows должен отдельно включить управление на своём ПК. До этого никакие действия не передаются.'));
+    return panel;
+  }
+  panel.append(el('p','description','Управление только видимым рабочим столом Windows. Первый клик мышью выбирает фокус; следующий клик передаётся. Esc вне поля ввода останавливает управление. Касание телефона выбирает точку, а кнопки выполняют клик.'));
+  const modes=el('div','desktop-actions');
+  for(const [mode,label] of [['pointer','Касание: выбрать точку'],['scroll','Касание: прокрутка']]){
+    const b=button(label,e=>media.desktopAction(g.streamId,'touchMode',mode,e),'desktop-mode');
+    b.id='desktop-mode-'+mode;b.setAttribute('aria-pressed',String(g.touchMode===mode));modes.append(b);
+  }
+  const actions=el('div','desktop-actions');
+  for(const [label,type,value] of [['Левый клик','click','left'],['Правый клик','click','right'],['Прокрутить ↑','scroll',1],['Прокрутить ↓','scroll',-1]])
+    actions.append(button(label,e=>media.desktopAction(g.streamId,type,value,e),'desktop-action'));
+  const keyboard=el('input','desktop-text-input');keyboard.type='text';keyboard.inputMode='text';keyboard.maxLength=2;
+  keyboard.autocomplete='off';keyboard.autocapitalize='off';keyboard.spellcheck=false;
+  keyboard.setAttribute('autocorrect','off');keyboard.setAttribute('aria-label','Клавиатура удалённого ПК');
+  keyboard.placeholder='Нажмите и печатайте по одному символу';
+  // A touch scroll/capture gesture can suppress the following compatibility
+  // click on mobile Chromium/WebKit. Focus on the explicit trusted tap of
+  // this field itself; never acquire keyboard focus on grant or roster update.
+  keyboard.addEventListener('pointerdown',e=>{if(e.isTrusted&&e.isPrimary)keyboard.focus({preventScroll:true});});
+  const oneScalar=t=>typeof t==='string'&&Array.from(t).length===1&&/^[\p{L}\p{M}\p{N}\p{P}\p{S}\p{Zs}]$/u.test(t);
+  // This dedicated visible field remains empty; intended typed scalars are
+  // sent immediately only while armed/focused. No clipboard access or paste.
+  for(const name of ['paste','drop','cut'])keyboard.addEventListener(name,e=>e.preventDefault());
+  keyboard.addEventListener('beforeinput',e=>{
+    if(!e.isTrusted){e.preventDefault();return;}
+    if(e.isComposing||e.inputType==='insertCompositionText'||/paste|drop|replacement/i.test(e.inputType||'')){e.preventDefault();return;}
+    if(!e.cancelable)return; // POS/older browser input event fallback below
+    e.preventDefault();
+    if(e.inputType==='insertText'&&oneScalar(e.data))media.desktopAction(g.streamId,'text',e.data,e);
+    else if(e.inputType==='deleteContentBackward')media.desktopAction(g.streamId,'key','Backspace',e);
+    else if(e.inputType==='deleteContentForward')media.desktopAction(g.streamId,'key','Delete',e);
+    else if(e.inputType==='insertLineBreak'||e.inputType==='insertParagraph')media.desktopAction(g.streamId,'key','Enter',e);
+    keyboard.value='';
+  });
+  keyboard.addEventListener('input',e=>{
+    const value=e.data??keyboard.value;
+    if(e.isTrusted&&!e.isComposing&&e.inputType==='insertText'&&oneScalar(value))media.desktopAction(g.streamId,'text',value,e);
+    keyboard.value='';
+  });
+  keyboard.addEventListener('compositionend',()=>{keyboard.value='';});
+  keyboard.addEventListener('keydown',e=>{
+    if(!e.isTrusted||e.isComposing)return;
+    if(e.key==='Escape'){e.preventDefault();media.cancelDesktop('Управление остановлено.');return;}
+    if(((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='v')||(e.shiftKey&&e.key==='Insert')){e.preventDefault();return;}
+    if(e.ctrlKey||e.metaKey||e.altKey||e.shiftKey||e.repeat)return;
+    if(['Enter','Backspace','Delete','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown'].includes(e.key)){
+      e.preventDefault();media.desktopAction(g.streamId,'key',e.key,e);
+    }
+  });
+  const keys=el('div','desktop-actions desktop-keys');
+  for(const [key,label] of [['ArrowLeft','←'],['ArrowUp','↑'],['ArrowDown','↓'],['ArrowRight','→'],['Enter','Enter'],['Backspace','⌫'],['Delete','Del'],['Tab','Tab'],['Escape','Esc на ПК'],['Home','Home'],['End','End'],['PageUp','PgUp'],['PageDown','PgDn']])
+    keys.append(button(label,e=>media.desktopAction(g.streamId,'key',key,e),'desktop-action'));
+  panel.append(modes,actions,el('label','desktop-key-label','Клавиатура удалённого ПК',keyboard),
+    el('p','hint','Набираемые символы сразу передаются. Не вводите пароли или платёжные данные. Вставка, сочетания клавиш и файлы отключены.'),keys);
+  return panel;
+}
 function refreshMediaSection() {
   const old=byId('media-workspace');if(!old)return;
-  const local=old.querySelector('.media-local'),preview=media.localElements(),src=media.snapshot().source;
-  // WebKit may pause a video that is even briefly reparented into a detached
-  // subtree. Keep the current live video, local card and workspace continuously
-  // connected; replace only the surrounding controls, roster and info.
-  if(!src||!preview?.video||local?.querySelector('video')!==preview.video||!preview.video.isConnected){old.replaceWith(renderMediaSection());return;}
-  const next=renderMediaSection(true),oldGrid=old.querySelector('.media-grid'),nextGrid=next.querySelector('.media-grid');
-  const desired=nextGrid?.querySelector('.media-local');
-  if(!oldGrid||!desired){old.replaceWith(renderMediaSection());return;}
-  local.querySelector('.media-card-heading').replaceWith(desired.querySelector('.media-card-heading'));
-  local.querySelector('.media-info').replaceWith(desired.querySelector('.media-info'));
-  syncLocalPreview(local.querySelector('.media-surface'),preview,src);
-  for(const card of [...oldGrid.children])if(card!==local)card.remove();
-  for(const card of [...nextGrid.children])if(card!==desired)oldGrid.append(card);
+  const state=media.snapshot(),local=old.querySelector('.media-local'),preview=media.localElements(),src=state.source;
+  const keepLocal=Boolean(src&&preview?.video&&local?.querySelector('video')===preview.video&&preview.video.isConnected);
+  const grant=state.desktopGrant;
+  const remote=grant?old.querySelector('[data-peer-stream="'+grant.streamId+'"]'):null;
+  const remotePanel=remote?.querySelector('.desktop-control-panel');
+  const keepRemote=Boolean(grant&&remote&&remotePanel?.dataset.grantId===String(grant.grantId)&&remotePanel.dataset.armed===String(grant.armed)&&
+    remote.querySelector('.media-frame')===media.viewerElement(grant.streamId));
+  // A source video and an armed controller card must remain continuously
+  // attached. In particular never reparent a focused remote keyboard during
+  // a roster or quality update.
+  if(!keepLocal&&!keepRemote){old.replaceWith(renderMediaSection());return;}
+  const next=renderMediaSection(keepLocal,keepRemote?grant.streamId:0),oldGrid=old.querySelector('.media-grid'),nextGrid=next.querySelector('.media-grid');
+  if(!oldGrid||!nextGrid){old.replaceWith(renderMediaSection());return;}
+  const preserve=new Map();
+  if(keepLocal){
+    const desired=nextGrid.querySelector('.media-local');if(!desired){old.replaceWith(renderMediaSection());return;}
+    local.querySelector('.media-card-heading').replaceWith(desired.querySelector('.media-card-heading'));
+    local.querySelector('.media-info').replaceWith(desired.querySelector('.media-info'));
+    syncLocalPreview(local.querySelector('.media-surface'),preview,src);preserve.set(desired,local);
+  }
+  if(keepRemote){
+    const desired=nextGrid.querySelector('[data-peer-stream="'+grant.streamId+'"]');if(!desired){old.replaceWith(renderMediaSection());return;}
+    remote.querySelector('.media-card-heading').replaceWith(desired.querySelector('.media-card-heading'));
+    remote.querySelector('.media-info').replaceWith(desired.querySelector('.media-info'));
+    preserve.set(desired,remote);refreshDesktopStatus(grant);
+  }
+  for(const card of [...oldGrid.children])if(![...preserve.values()].includes(card))card.remove();
+  let anchor=oldGrid.firstChild;
+  for(const card of [...nextGrid.children]){
+    const stable=preserve.get(card);
+    if(stable)anchor=stable.nextSibling;
+    else oldGrid.insertBefore(card,anchor);
+  }
   const original=[...old.children];let afterGrid=false;
-  for(const child of [...next.children]) {
+  for(const child of [...next.children]){
     if(child===nextGrid){afterGrid=true;continue;}
     if(afterGrid)old.append(child);else old.insertBefore(child,oldGrid);
   }
   for(const child of original)if(child!==oldGrid)child.remove();
 }
-function renderMediaSection(preserveLocal=false) {
+function renderMediaSection(preserveLocal=false,preserveRemote=0) {
   const state=media.snapshot(),section=el('section','media-workspace');
   section.id='media-workspace';
   const caps=media.capabilities(),src=state.source;
-  const top=el('div','media-heading',el('div','',el('h2','','Видео и демонстрация'),el('small','',state.version===2?'JPEG · камера до 540p / 12 fps · экран до 720p / 8 fps':'JPEG · до 540p / 5 fps')),
+  const top=el('div','media-heading',el('div','',el('h2','','Видео и демонстрация'),el('small','',state.version>=2?'JPEG · камера до 540p / 12 fps · экран до 720p / 8 fps':'JPEG · до 540p / 5 fps')),
     button('Качество видео',showMediaSettings,'icon-button','settings'));
   const toolbar=el('div','media-toolbar');
   if(state.phase==='connecting')toolbar.append(el('p','hint','Подключение к видео…'));
@@ -877,7 +977,7 @@ function renderMediaSection(preserveLocal=false) {
   }
   if(state.phase==='ready')toolbar.append(button('Выйти из видео',()=>media.disconnect(),'media-leave','close'));
   section.append(top,toolbar);
-  if(state.phase==='ready'&&!src&&state.version===2&&state.settings.profile!=='legacy')section.append(el('p','hint','Улучшенные профили видны только обновлённым клиентам. Для старых клиентов выберите совместимый профиль в настройках качества.'));
+  if(state.phase==='ready'&&!src&&state.version>=2&&state.settings.profile!=='legacy')section.append(el('p','hint','Улучшенные профили видны только обновлённым клиентам. Для старых клиентов выберите совместимый профиль в настройках качества.'));
   if(src?.phase==='active')section.append(el('p','hint','Кадры отправляются в сервер. Другие участники должны нажать «Смотреть» в этом же канале.'+(src.profile==='legacy'?'':' Этот улучшенный профиль видят только обновлённые клиенты.')));
   if(state.issue)section.append(callDiagnostic(state.issue));
   if(state.phase==='ready'&&!caps.viewer)section.append(callDiagnostic('Этот браузер не умеет показывать JPEG-трансляции.'));
@@ -900,16 +1000,16 @@ function renderMediaSection(preserveLocal=false) {
     const title=el('div','media-card-heading',el('strong','',owner+' · '+mediaName(stream.kind)),el('small','',stream.width+'×'+stream.height+' · до '+stream.fps+' кадр/с'));
     const surface=el('div','media-surface media-remote');
     const canvas=media.viewerElement(stream.streamId);
+    const desktopGrant=state.desktopGrant?.streamId===stream.streamId?state.desktopGrant:null;
     if(canvas){
-      canvas.className='media-frame';
-      canvas.setAttribute('aria-label','Трансляция '+owner);
-      surface.append(canvas);
+      if(preserveRemote!==stream.streamId){canvas.className='media-frame';canvas.setAttribute('aria-label','Трансляция '+owner);surface.append(canvas);}
       if(!watcher?.frames)surface.append(el('p','media-wait','Ожидание первого кадра…'));
     }else surface.append(icon(stream.kind==='screen'?'screen':'camera'),el('p','description','Доступна трансляция'));
     const controls=el('div','media-card-controls');
-    const watch=button(watcher?'Остановить просмотр':'Смотреть',()=>media.watch(stream.streamId,!watcher),
+    const stoppingWatch=state.unwatching.includes(stream.streamId);
+    const watch=button(stoppingWatch?'Остановка просмотра…':watcher?'Остановить просмотр':'Смотреть',()=>media.watch(stream.streamId,!watcher),
       watcher?'':'primary',watcher?'stop':'screen');
-    watch.disabled=!watcher&&!caps.viewer;
+    watch.disabled=stoppingWatch||(!watcher&&!caps.viewer);
     watch.dataset.streamId=String(stream.streamId);
     controls.append(watch);
     if(watcher&&watcher.phase==='watching'&&stream.kind==='screen'&&stream.controlCapable) {
@@ -918,13 +1018,33 @@ function renderMediaSection(preserveLocal=false) {
       if(granted)controls.append(button('Прекратить указатель',()=>media.cancelControl(),'media-stop','pointer'));
       else {
         const req=button(pending?'Запрос отправлен':'Запросить указатель',()=>media.requestControl(stream.streamId),'pointer-request-button','pointer');
-        req.disabled=Boolean(pending||stream.controllerId||state.grant||state.outgoing);
+        req.disabled=Boolean(pending||stream.controllerId||stream.desktopControllerId||state.grant||state.outgoing||state.desktopGrant||state.desktopOutgoing);
         controls.append(req);
+      }
+    }
+    if(state.version===3&&stream.desktopCapable&&watcher?.phase==='watching'){
+      if(desktopGrant)controls.append(button('Остановить управление',()=>media.cancelDesktop(),'media-stop desktop-stop','stop'));
+      else {
+        const pending=state.desktopOutgoing?.streamId===stream.streamId;
+        const req=button(pending?'Запрос управления отправлен':'Запросить управление ПК · '+owner,e=>media.requestDesktop(stream.streamId,e),'desktop-request-button');
+        req.disabled=Boolean(!watcher.frames||pending||stream.controllerId||stream.desktopControllerId||state.grant||state.outgoing||state.desktopGrant||state.desktopOutgoing||state.incoming);
+        controls.append(req);
+        if(pending)controls.append(button('Отменить запрос',()=>media.cancelDesktop(),'desktop-cancel-request'));
       }
     }
     const info=watcher?el('small','media-info',viewerStats(watcher)):el('small','media-info',profileLabel(stream.profile));
     if(watcher)info.id='media-viewer-stats-'+stream.streamId;
-    grid.append(el('article','media-card',title,surface,info,controls));
+    const card=el('article','media-card',title,surface,info,controls);
+    card.dataset.peerStream=String(stream.streamId);
+    if(desktopGrant){
+      card.append(renderDesktopPanel(owner,desktopGrant));
+      if(preserveRemote!==stream.streamId){
+        media.bindDesktopScope(stream.streamId,card);
+        const overlay=media.desktopOverlayElement(stream.streamId);
+        if(overlay){overlay.className='media-pointer-overlay desktop-target-overlay';overlay.setAttribute('aria-hidden','true');surface.append(overlay);}
+      }
+    }
+    grid.append(card);
   }
   if(grid.children.length)section.append(grid);
   else section.append(el('p','media-empty','Пока никто не показывает камеру или экран.'));
@@ -945,7 +1065,7 @@ function renderMediaSection(preserveLocal=false) {
       el('p','description',g.role==='owner'?'Указатель виден поверх вашего предпросмотра.':'Двигайте указатель по кадру. Клики и клавиатура не передаются.'),
       button('Отозвать разрешение',()=>media.cancelControl(),'media-stop pointer-revoke','pointer')));
   }
-  section.append(el('p','media-privacy','Камера и экран включаются только вашим действием. Передача по TLS, без записи в Takt и без сквозного шифрования.'));
+  section.append(el('p','media-privacy','Камера и экран включаются только вашим действием. Передача по TLS, без записи в Takt и без сквозного шифрования. Веб-демонстрация принимает только совместный указатель; управление ПК доступно только для отдельного разрешения хозяина Windows.'));
   return section;
 }
 

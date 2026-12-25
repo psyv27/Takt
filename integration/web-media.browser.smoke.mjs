@@ -206,8 +206,8 @@ for(const mobileEntry of [false,true]) test(
       await gesture('.voice-room-controls button[aria-label="Выключить микрофон"]');
       await when('voice.snapshot()?.micOn===false','mobile touch mute');
     }
-    const version=await evaluate('media.snapshot().version');if(expectV2)assert.equal(version,2);
-    assert.ok(await evaluate('media.session.ws.protocol===(media.snapshot().version===2?"takt.media.jpeg.v2":"takt.media.jpeg.v1")&&!media.session.ws.url.includes("?")'));
+    const version=await evaluate('media.snapshot().version');if(expectV2)assert.ok(version>=2);
+    assert.ok(await evaluate('media.session.ws.protocol===(media.snapshot().version===3?"takt.media.jpeg.control.v3":media.snapshot().version===2?"takt.media.jpeg.v2":"takt.media.jpeg.v1")&&!media.session.ws.url.includes("?")'));
     await evaluate('window.__enhancedFixture='+String(expectV2));
     await gesture('button[aria-label="Качество видео"]');
     await has('#modal','Качество видео');
