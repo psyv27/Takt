@@ -29,7 +29,7 @@ jobs:
         if: github.ref == 'refs/heads/feature/group-voice-ci'
         with:
           node-version: '24'
-      - name: Native WinHTTP trusted loopback WSS smoke (development CI only)
+      - name: Native WinHTTP trusted loopback voice and media WSS smoke (development CI only)
         if: github.ref == 'refs/heads/feature/group-voice-ci'
         timeout-minutes: 4
         shell: pwsh

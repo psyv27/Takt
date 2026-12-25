@@ -109,18 +109,18 @@ try {
     $env:TAKT_VOICE_TEST_PASSWORD_B=$state.b.password
     # Actual production WinHTTP client, trusted TLS, synthetic PCMU only.
     # Bound the child test so a native driver/socket cannot hold trust open.
-    Write-Host 'CI fixture: local Accounts fixture ready; starting native WinHTTP test.'
+    Write-Host 'CI fixture: local Accounts fixture ready; starting native WinHTTP voice and media tests.'
     $cargo=(Get-Command cargo.exe -ErrorAction Stop).Source
     $testInfo=[Diagnostics.ProcessStartInfo]::new($cargo)
     $testInfo.UseShellExecute=$false;$testInfo.CreateNoWindow=$true
     $testInfo.WorkingDirectory=$repo
-    foreach($arg in @('test','--release','--locked','--bin','takt','isolated_winhttp_voice_ticket_and_synthetic_wire_roundtrip','--','--ignored','--test-threads=1')){$testInfo.ArgumentList.Add($arg)}
+    foreach($arg in @('test','--release','--locked','--bin','takt','isolated_winhttp_','--','--ignored','--test-threads=1')){$testInfo.ArgumentList.Add($arg)}
     $testProcess=[Diagnostics.Process]::Start($testInfo)
     try {
         if(!$testProcess.WaitForExit(90000)){$testProcess.Kill($true);$testProcess.WaitForExit();throw 'Native WinHTTP fixture timed out'}
-        if($testProcess.ExitCode){throw 'Native WinHTTP voice fixture test failed'}
+        if($testProcess.ExitCode){throw 'Native WinHTTP voice/media fixture tests failed'}
     } finally {$testProcess.Dispose()}
-    Write-Host 'CI fixture: native WinHTTP test passed.'
+    Write-Host 'CI fixture: native WinHTTP voice and media tests passed.'
 } finally {
     try {
         foreach($name in $names){Remove-Item -LiteralPath ('Env:TAKT_VOICE_TEST_'+$name) -ErrorAction SilentlyContinue}
