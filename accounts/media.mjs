@@ -1,0 +1,648 @@
+// Independent camera/screen JPEG room over the existing Accounts HTTPS origin.
+// No recording or OS input: optional assistance is pointer annotation only.
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { STATUS_CODES } from 'node:http';
+import { performance } from 'node:perf_hooks';
+import { WebSocketServer, WebSocket } from 'ws';
+import { fail, RequestError } from './identity.mjs';
+
+const protocol = 'takt.media.jpeg.v1';
+const browserProtocolPrefix = 'takt.media.ticket.';
+const maxRoom = 8, maxPeers = 16, maxTickets = 64, maxRateUsers = 512;
+const ticketLifetime = 15, ticketRateWindow = 60, ticketRateMax = 10;
+const maxFrame=49152, maxPayload=maxFrame+9, frameHigh=65536, controlHigh=98304;
+const maxStreams=2, sourceBytes=80*1024, aggregateBytes=1024*1024;
+const maxControl=1024;
+const sessionPattern = /^[A-Za-z0-9_-]{43}$/;
+const mediaPath = /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/media$/;
+export const mediaTicketPath = /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/media-ticket$/;
+const webMediaPath = /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/media-web$/;
+export const mediaWebTicketPath = /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/media-web-ticket$/;
+const hash = value => createHash('sha256').update(value, 'ascii').digest('hex');
+const validId = id => Number.isSafeInteger(id) && id > 0;
+const roomKey = (cid, chid) => cid + ':' + chid;
+const u32 = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
+const bucket = (burst, rate) => ({tokens:burst, burst, rate, at:performance.now()});
+function take(b,amount=1) {
+  const now = performance.now();
+  b.tokens = Math.min(b.burst, b.tokens + Math.max(0, now-b.at) * b.rate / 1000);
+  b.at = now;
+  if (b.tokens < amount) return false;
+  b.tokens-=amount;
+  return true;
+}
+function singleVoiceHeader(req, name) {
+  const values = req.headersDistinct[name];
+  return values?.length === 1 ? values[0] : undefined;
+}
+// Require a unique Cookie header and a unique session cookie name. Neither
+// cookie nor the ticket protocol token is retained beyond upgrade processing.
+function browserSessionCookie(req) {
+  const cookie = singleVoiceHeader(req,'cookie');
+  if (typeof cookie !== 'string') return;
+  let session, seen = false;
+  for (const raw of cookie.split(';')) {
+    const part = raw.trim(), equals = part.indexOf('=');
+    const name = (equals < 0 ? part : part.slice(0,equals)).trim();
+    if (name !== '__Host-takt') continue;
+    if (seen || !part.startsWith('__Host-takt=')) return;
+    seen = true;
+    session = part.slice('__Host-takt='.length);
+    if (!sessionPattern.test(session)) return;
+  }
+  return session;
+}
+function browserToken(offer) {
+  if (typeof offer !== 'string' || !offer.startsWith(browserProtocolPrefix)) return;
+  const token = offer.slice(browserProtocolPrefix.length);
+  return sessionPattern.test(token) ? token : undefined;
+}
+const trimOws = value => value.replace(/^[ \t]+|[ \t]+$/g,'');
+function exactBrowserOffers(offers) {
+  if (typeof offers !== 'string') return false;
+  const entries = offers.split(',').map(trimOws);
+  return entries.length===2 && entries[0]===protocol && Boolean(browserToken(entries[1]));
+}
+function sameSession(cookie, record) {
+  return typeof cookie === 'string' && timingSafeEqual(
+    Buffer.from(hash(cookie),'hex'), Buffer.from(record.sessionHash,'hex'));
+}
+function closeReason(err) {
+  if (err instanceof RequestError && err.message === 'session') return 'session';
+  if (err instanceof RequestError && err.message === 'not_found') return 'not_found';
+  return 'internal';
+}
+function rejectUpgrade(socket, status, code) {
+  const bytes = Buffer.from(JSON.stringify({error:code}));
+  if (!socket.destroyed && socket.writable) {
+    socket.end('HTTP/1.1 ' + status + ' ' + (STATUS_CODES[status] ?? 'Error') +
+      '\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: application/json; charset=utf-8' +
+      '\r\nContent-Length: ' + bytes.length + '\r\n\r\n' + bytes.toString('utf8'));
+    const timer = setTimeout(() => socket.destroy(), 1000);
+    timer.unref();
+  }
+}
+
+// This object only belongs to one Accounts service process. Runtime state is
+// deliberately bounded and ephemeral (including admission and roster state).
+export function communityMedia(store, origin) {
+  const url = new URL(origin);
+  const active = new Map(); // authenticated userId -> peer
+  const rooms = new Map(); // verified communityId:channelId -> Set(peer)
+  const tickets = new Map(); // ticket SHA-256 -> session hash and exact target
+  const rates = new Map();
+  const streams=new Map();
+  const publishing=new Set(), dirty=new Set();
+  const egress=bucket(256*1024,aggregateBytes);
+  let nextStream=1,nextRequest=1,nextGrant=1,stopped=false,timer;
+  const wss = new WebSocketServer({
+    noServer:true, clientTracking:false, autoPong:false, perMessageDeflate:false, maxPayload,
+    handleProtocols: protocols => {
+      // ws receives the ordered, parsed protocol set; select only the
+      // canonical identifier, NEVER echo the admission token.
+      const offers=[...protocols];
+      return offers[0]===protocol &&
+        (offers.length===1 || (offers.length===2 && browserToken(offers[1]))) ? protocol : false;
+    },
+  });
+
+  // Global owner can administrate but cannot silently join a voice channel.
+  // Match the established community text rule: actual enabled membership.
+  function authorize(actor, cid, chid) {
+    if (!validId(actor.id) || !validId(cid) || !validId(chid)) fail(400, 'invalid_request');
+    const permitted = store.db.prepare(`SELECT 1 FROM channels c
+      JOIN community_members m ON m.community_id=c.community_id
+      JOIN users u ON u.id=m.user_id AND u.disabled=0
+      WHERE c.community_id=? AND c.id=? AND c.kind='voice' AND m.user_id=?`)
+      .get(cid, chid, actor.id);
+    if (!permitted) fail(404, 'not_found');
+  }
+  function capacity(userId, key) {
+    if (active.has(userId)) fail(409, 'media_busy');
+    if ((rooms.get(key)?.size ?? 0) >= maxRoom) fail(409, 'media_full');
+    if (stopped || active.size >= maxPeers) fail(503, 'media_unavailable');
+  }
+  function expired(ticket) {
+    return store.now() >= ticket.expiresAt || performance.now() >= ticket.deadline;
+  }
+  function prune() {
+    const at = performance.now();
+    for (const [k,v] of tickets) if (expired(v)) tickets.delete(k);
+    for (const [id,v] of rates) if (at >= v.until) rates.delete(id);
+  }
+  function issue(actor, token, cid, chid, transport='native') {
+    // API caller authenticated actor within the current SQLite transaction.
+    if (!store.db.isTransaction) throw new Error('Media ticket needs a transaction');
+    if (transport !== 'native' && transport !== 'web') fail(400,'invalid_request');
+    authorize(actor, cid, chid);
+    const key = roomKey(cid, chid);
+    capacity(actor.id,key);
+    prune();
+    const at = performance.now();
+    let rate = rates.get(actor.id);
+    if (!rate) {
+      if (rates.size >= maxRateUsers) fail(503, 'media_unavailable');
+      rate = {count:0, until:at + ticketRateWindow * 1000};
+      rates.set(actor.id, rate);
+    }
+    if (rate.count >= ticketRateMax) fail(429,'media_limited');
+    rate.count++;
+    // Each account may hold only its latest pending ticket.
+    for (const [k,v] of tickets) if (v.userId === actor.id) tickets.delete(k);
+    if (tickets.size >= maxTickets) fail(503, 'media_unavailable');
+    const ticket = randomBytes(32).toString('base64url');
+    tickets.set(hash(ticket), {
+      sessionHash:hash(token), userId:actor.id, cid, chid, key, transport,
+      expiresAt:store.now()+ticketLifetime, deadline:at+ticketLifetime*1000,
+    });
+    return {ticket,expiresIn:ticketLifetime};
+  }
+  function validateRecord(record, touch = false) {
+    const actor = store.authenticateHash(record.sessionHash,touch);
+    if (actor.id !== record.userId) fail(401,'session');
+    authorize(actor,record.cid,record.chid);
+    return actor;
+  }
+  // Sender dimensions are declared once per start, then verified against
+  // actual SOF0. Only baseline single-scan JPEG without arbitrary metadata is
+  // accepted; the server never decodes raster pixels or stores image bytes.
+  function dimensions(width,height) {
+    return Number.isInteger(width) && Number.isInteger(height) &&
+      width>0 && height>0 && width<=960 && height<=960 && width*height<=518400;
+  }
+  function jpeg(data,width,height) {
+    if (data.length<32 || data.length>maxFrame || data[0]!==0xff || data[1]!==0xd8 ||
+        data.at(-2)!==0xff || data.at(-1)!==0xd9) return false;
+    let pos=2, ids=null, quant=false,huffman=false;
+    while (pos<data.length-2) {
+      if(data[pos++]!==0xff)return false;
+      while(data[pos]===0xff)pos++;
+      const marker=data[pos++];
+      if(pos+2>data.length)return false;
+      const len=data.readUInt16BE(pos);
+      if(len<2||pos+len>data.length-2)return false;
+      const body=data.subarray(pos+2,pos+len);
+      pos+=len;
+      if(marker===0xe0) {
+        // JFIF with no embedded thumbnail. No EXIF/ICC/custom APP blocks.
+        if(body.length!==14||body.subarray(0,5).toString('latin1')!=='JFIF\x00'||
+           body[7]>2||body[12]!==0||body[13]!==0)return false;
+      } else if(marker===0xee) {
+        // Fixed Adobe color-transform marker used by some baseline encoders.
+        if(body.length!==12||body.subarray(0,5).toString('ascii')!=='Adobe'||body[11]>2)return false;
+      } else if(marker===0xdb) {
+        if(!body.length||body.length%65!==0)return false;
+        for(let n=0;n<body.length;n+=65) {
+          if(body[n]>3||body.subarray(n+1,n+65).includes(0))return false;
+        }
+        quant=true;
+      } else if(marker===0xc4) {
+        let n=0;
+        while(n<body.length) {
+          if(n+17>body.length||(body[n]>>4)>1||(body[n]&15)>3)return false;
+          let total=0;for(let i=1;i<=16;i++)total+=body[n+i];
+          if(!total||total>256||n+17+total>body.length)return false;
+          n+=17+total;
+        }
+        if(!n)return false;huffman=true;
+      } else if(marker===0xc0) {
+        if(ids||body.length<9||body[0]!==8||
+           body.readUInt16BE(1)!==height||body.readUInt16BE(3)!==width)return false;
+        const count=body[5];
+        if((count!==1&&count!==3)||body.length!==6+3*count)return false;
+        ids=new Set();
+        for(let n=6;n<body.length;n+=3) {
+          const h=body[n+1]>>4,v=body[n+1]&15;
+          if(ids.has(body[n])||h<1||h>4||v<1||v>4||body[n+2]>3)return false;
+          ids.add(body[n]);
+        }
+      } else if(marker===0xdd) {
+        if(body.length!==2)return false;
+      } else if(marker===0xda) {
+        if(!ids||!quant||!huffman||body.length<6||body[0]!==ids.size||
+           body.length!==4+2*ids.size)return false;
+        const selectors=new Set();
+        for(let n=1;n<1+2*ids.size;n+=2) {
+          if(!ids.has(body[n])||selectors.has(body[n])||(body[n+1]>>4)>3||(body[n+1]&15)>3)return false;
+          selectors.add(body[n]);
+        }
+        if(body.at(-3)!==0||body.at(-2)!==63||body.at(-1)!==0)return false;
+        let entropy=false;
+        while(pos<data.length) {
+          if(data[pos++]!==0xff){entropy=true;continue;}
+          while(data[pos]===0xff)pos++;
+          const next=data[pos++];
+          if(next===0){entropy=true;continue;}
+          if(next>=0xd0&&next<=0xd7)continue;
+          return next===0xd9&&entropy&&pos===data.length;
+        }
+        return false;
+      } else return false;
+    }
+    return false;
+  }
+  function fields(data,...keys) {
+    return data && typeof data==='object' && !Array.isArray(data) &&
+      Object.keys(data).length===keys.length && keys.every(k=>Object.hasOwn(data,k));
+  }
+  function positiveU32(n) { return u32(n)&&n>0; }
+  function nowDeadline(seconds) {
+    return {expiresAt:store.now()+seconds,deadline:performance.now()+seconds*1000};
+  }
+  function snapshot(key) {
+    const participants=[...(rooms.get(key)??[])].sort((a,b)=>a.userId-b.userId)
+      .map(p=>({userId:p.userId,username:p.username}));
+    const visible=[...streams.values()].filter(s=>s.owner.key===key)
+      .sort((a,b)=>a.streamId-b.streamId)
+      .map(s=>({streamId:s.streamId,ownerId:s.owner.userId,kind:s.kind,width:s.width,height:s.height,
+        fps:s.fps,controlCapable:s.controlCapable,controllerId:s.grant?.controller.userId??0}));
+    return {participants,streams:visible};
+  }
+  function current(peer){return active.get(peer.userId)===peer;}
+  function send(peer,payload,binary=false) {
+    if(!current(peer)||peer.ws.readyState!==WebSocket.OPEN||
+       peer.ws.bufferedAmount+Buffer.byteLength(payload)>controlHigh)return false;
+    try {
+      peer.ws.send(payload,{binary,compress:false},err=>{if(err)evict(peer,1011,'internal',true);});
+      return true;
+    } catch {return false;}
+  }
+  function notice(peer,obj) {
+    if(!current(peer))return false;
+    if(send(peer,JSON.stringify(obj)))return true;
+    evict(peer,1008,'slow',true);
+    return false;
+  }
+  function error(peer,code){notice(peer,{type:'error',code});}
+  function closeSocket(peer,code,reason,immediate=false) {
+    if(peer.ws.readyState===WebSocket.CLOSED)return;
+    if(immediate||peer.ws.bufferedAmount>controlHigh){peer.ws.terminate();return;}
+    try{peer.ws.close(code,reason);}catch{peer.ws.terminate();}
+    setTimeout(()=>{if(peer.ws.readyState!==WebSocket.CLOSED)peer.ws.terminate();},1000).unref();
+  }
+  function publish(key) {
+    if(publishing.has(key)){dirty.add(key);return;}
+    publishing.add(key);
+    try {
+      do {
+        dirty.delete(key);
+        const set=rooms.get(key);
+        if(!set?.size)break;
+        const body=JSON.stringify({type:'roster',...snapshot(key)});
+        for(const peer of set) if(!send(peer,body)) evict(peer,1008,'slow',true);
+      }while(dirty.has(key));
+    } finally {publishing.delete(key);dirty.delete(key);}
+  }
+  function deny(source,reason) {
+    const pending=source.pending;
+    if(!pending)return;
+    source.pending=null;
+    const msg={type:'control.denied',streamId:source.streamId,requestId:pending.requestId,reason};
+    notice(source.owner,msg);notice(pending.requester,msg);
+  }
+  function revoke(source,reason) {
+    const grant=source.grant;
+    if(!grant)return;
+    source.grant=null; // invalidate before notifications or any subsequent input
+    const msg={type:'control.revoked',streamId:source.streamId,grantId:grant.grantId,reason};
+    // A slow owner cannot accumulate old pointer updates after revocation.
+    notice(source.owner,msg);notice(grant.controller,msg);
+  }
+  function stopSource(source,reason) {
+    if(streams.get(source.streamId)!==source)return false;
+    streams.delete(source.streamId);
+    source.owner.source=null;
+    for(const peer of rooms.get(source.owner.key)??[])peer.watching.delete(source.streamId);
+    deny(source,reason);revoke(source,reason);
+    return true;
+  }
+  function detach(peer,reason) {
+    if(!current(peer))return false;
+    active.delete(peer.userId);
+    const set=rooms.get(peer.key);
+    set.delete(peer);
+    if(!set.size)rooms.delete(peer.key);
+    if(peer.source)stopSource(peer.source,reason);
+    for(const source of streams.values()) {
+      if(source.pending?.requester===peer)deny(source,reason);
+      if(source.grant?.controller===peer)revoke(source,reason);
+    }
+    peer.watching.clear();
+    return true;
+  }
+  function evict(peer,code=1008,reason='protocol',immediate=false,announce=true) {
+    if(!detach(peer,['session','not_found','internal'].includes(reason)?'access':'left'))return;
+    closeSocket(peer,code,reason,immediate);
+    if(announce)publish(peer.key);
+  }
+  function checkActor(peer,touch=true) {
+    try{store.transaction(()=>validateRecord(peer,touch));return true;}
+    catch(err){
+      const reason=closeReason(err);
+      evict(peer,reason==='internal'?1011:1008,reason,peer.ws.bufferedAmount>0);
+      return false;
+    }
+  }
+  function target(peer,id) {
+    const source=streams.get(id);
+    return source?.owner.key===peer.key?source:undefined;
+  }
+  function start(peer,body) {
+    if(!fields(body,'type','kind','width','height','fps','controlCapable')||
+       !['camera','screen'].includes(body.kind)||!dimensions(body.width,body.height)||
+       !Number.isInteger(body.fps)||body.fps<1||body.fps>5||
+       typeof body.controlCapable!=='boolean'||(body.kind!=='screen'&&body.controlCapable))
+      return error(peer,'invalid_request');
+    if(peer.source)return error(peer,'media_busy');
+    if(!checkActor(peer))return;
+    const ownRoom=[...streams.values()].filter(s=>s.owner.key===peer.key);
+    if(streams.size>=maxStreams||ownRoom.length>=2||
+       (body.kind==='screen'&&ownRoom.some(s=>s.kind==='screen')))return error(peer,'media_full');
+    if(nextStream>0xffffffff)return error(peer,'media_unavailable');
+    const source={owner:peer,streamId:nextStream++,kind:body.kind,width:body.width,height:body.height,
+      fps:body.fps,controlCapable:body.controlCapable,lastSeq:-1,
+      frames:bucket(2,body.fps),bytes:bucket(2*maxFrame,sourceBytes),pending:null,grant:null};
+    peer.source=source;streams.set(source.streamId,source);
+    notice(peer,{type:'started',streamId:source.streamId,kind:source.kind,width:source.width,height:source.height,fps:source.fps});
+    publish(peer.key);
+  }
+  function stop(peer,body) {
+    if(!fields(body,'type','streamId')||!positiveU32(body.streamId))return error(peer,'invalid_request');
+    if(peer.source?.streamId!==body.streamId)return error(peer,'not_granted');
+    if(!checkActor(peer))return;
+    stopSource(peer.source,'stopped');
+    notice(peer,{type:'stopped',streamId:body.streamId});
+    publish(peer.key);
+  }
+  function watch(peer,body) {
+    if(!fields(body,'type','streamId','enabled')||!positiveU32(body.streamId)||typeof body.enabled!=='boolean')
+      return error(peer,'invalid_request');
+    const source=target(peer,body.streamId);
+    if(!source||source.owner===peer)return error(peer,'not_found');
+    if(!checkActor(peer))return;
+    if(body.enabled) {
+      if(notice(peer,{type:'watching',streamId:body.streamId,enabled:true}))
+        peer.watching.add(body.streamId);
+    } else {
+      peer.watching.delete(body.streamId);
+      if(source.pending?.requester===peer)deny(source,'unwatch');
+      if(source.grant?.controller===peer){revoke(source,'unwatch');publish(peer.key);}
+      notice(peer,{type:'watching',streamId:body.streamId,enabled:false});
+    }
+  }
+  function requestControl(peer,body) {
+    if(!fields(body,'type','streamId')||!positiveU32(body.streamId))return error(peer,'invalid_request');
+    const source=target(peer,body.streamId);
+    if(!source)return error(peer,'not_found');
+    if(source.owner===peer||source.kind!=='screen'||!source.controlCapable||!peer.watching.has(source.streamId))
+      return error(peer,'not_granted');
+    if(!checkActor(peer))return;
+    if(source.pending&&expired(source.pending))deny(source,'expired');
+    if(source.grant&&expired(source.grant)){revoke(source,'expired');publish(peer.key);}
+    if(!current(peer)||streams.get(source.streamId)!==source||!peer.watching.has(source.streamId))return;
+    if(source.pending||source.grant)return error(peer,'media_busy');
+    if(nextRequest>0xffffffff)return error(peer,'media_unavailable');
+    const requestId=nextRequest++;
+    source.pending={requestId,requester:peer,...nowDeadline(15)};
+    if(!notice(peer,{type:'control.pending',streamId:source.streamId,requestId}))return;
+    notice(source.owner,{type:'control.request',streamId:source.streamId,requestId,
+      requesterId:peer.userId,requesterName:peer.username});
+  }
+  function answerControl(peer,body) {
+    if(!fields(body,'type','streamId','requestId','allow')||!positiveU32(body.streamId)||
+       !positiveU32(body.requestId)||typeof body.allow!=='boolean')return error(peer,'invalid_request');
+    const source=peer.source;
+    if(source?.streamId!==body.streamId||source.pending?.requestId!==body.requestId)
+      return error(peer,'not_granted');
+    if(!checkActor(peer))return;
+    const pending=source.pending;
+    if(expired(pending)){deny(source,'expired');return;}
+    if(!current(pending.requester)||!pending.requester.watching.has(source.streamId)){
+      deny(source,'unwatch');return;
+    }
+    if(!body.allow){deny(source,'declined');return;}
+    if(!checkActor(pending.requester,false))return;
+    if(nextGrant>0xffffffff){deny(source,'declined');return error(peer,'media_unavailable');}
+    source.pending=null;
+    const grantId=nextGrant++;
+    source.grant={grantId,controller:pending.requester,lastSeq:-1,...nowDeadline(120)};
+    const msg={type:'control.granted',streamId:source.streamId,grantId,ownerId:peer.userId,
+      controllerId:pending.requester.userId,expiresIn:120};
+    if(notice(peer,msg)&&source.grant?.grantId===grantId)notice(pending.requester,msg);
+    publish(peer.key);
+  }
+  function revokeControl(peer,body) {
+    if(!fields(body,'type','streamId','grantId')||!positiveU32(body.streamId)||!positiveU32(body.grantId))
+      return error(peer,'invalid_request');
+    const source=target(peer,body.streamId), grant=source?.grant;
+    if(!grant||grant.grantId!==body.grantId||(source.owner!==peer&&grant.controller!==peer))
+      return error(peer,'not_granted');
+    revoke(source,source.owner===peer?'owner':'controller');
+    publish(peer.key);
+  }
+  function pointer(peer,body) {
+    if(!take(peer.pointerIngress))return evict(peer,1008,'limited');
+    if(!take(peer.pointer))return; // latest-only annotation, never queue
+    if(!fields(body,'type','streamId','grantId','seq','x','y')||!positiveU32(body.streamId)||
+       !positiveU32(body.grantId)||!u32(body.seq)||!Number.isInteger(body.x)||body.x<0||body.x>65535||
+       !Number.isInteger(body.y)||body.y<0||body.y>65535) return error(peer,'invalid_request');
+    const source=target(peer,body.streamId),grant=source?.grant;
+    if(!grant||grant.grantId!==body.grantId||grant.controller!==peer||!peer.watching.has(source.streamId))return;
+    if(expired(grant)){revoke(source,'expired');publish(peer.key);return;}
+    if(body.seq<=grant.lastSeq)return;
+    grant.lastSeq=body.seq;
+    // There is no keyboard, button, clipboard, file or OS event in this format.
+    notice(source.owner,{type:'input',streamId:source.streamId,grantId:grant.grantId,
+      seq:body.seq,x:body.x,y:body.y,controllerId:peer.userId});
+  }
+  function control(peer,data) {
+    if(data.length>maxControl)return evict(peer,1009,'protocol');
+    let body;
+    try{body=JSON.parse(data.toString('utf8'));}catch{return evict(peer,1008,'protocol');}
+    if(!body||typeof body!=='object'||Array.isArray(body))return evict(peer,1008,'protocol');
+    if(body.type==='input')return pointer(peer,body);
+    if(!take(peer.controls))return evict(peer,1008,'limited');
+    switch(body.type) {
+      case 'pong':
+        if(!fields(body,'type','n')||!u32(body.n)||!peer.ping||peer.ping.n!==body.n)
+          return evict(peer,1008,'protocol');
+        peer.ping=null;peer.nextPing=performance.now()+10000;return;
+      case 'start':return start(peer,body);
+      case 'stop':return stop(peer,body);
+      case 'watch':return watch(peer,body);
+      case 'control.request':return requestControl(peer,body);
+      case 'control.answer':return answerControl(peer,body);
+      case 'control.revoke':return revokeControl(peer,body);
+      default:return error(peer,'invalid_request');
+    }
+  }
+  function frame(peer,data) {
+    if(!take(peer.ingress)||!take(peer.ingressBytes,data.length))return evict(peer,1008,'limited');
+    if(data.length<10||data.length>maxPayload||data[0]!==1)return evict(peer,1008,'protocol');
+    const id=data.readUInt32BE(1),seq=data.readUInt32BE(5),source=peer.source;
+    // Stale or foreign IDs cannot send a frame, even between stop/restart.
+    if(!source||id!==source.streamId||seq<=source.lastSeq)return;
+    source.lastSeq=seq;
+    if(!take(source.frames)||!take(source.bytes,data.length-9))return;
+    const image=data.subarray(9);
+    if(!jpeg(image,source.width,source.height))return evict(peer,1008,'protocol');
+    const viewers=[...(rooms.get(peer.key)??[])].filter(p=>p!==peer&&p.watching.has(id));
+    if(!viewers.length)return;
+    const out=Buffer.allocUnsafe(17+image.length);
+    out[0]=2;out.writeBigUInt64BE(BigInt(peer.userId),1);out.writeUInt32BE(id,9);out.writeUInt32BE(seq,13);
+    image.copy(out,17);
+    // Rotate ordering to avoid always preferring the same recipient if the
+    // aggregate forwarded-byte budget is fully consumed. No app frame queue.
+    for(let n=0;n<viewers.length;n++) {
+      const dest=viewers[(n+seq%viewers.length)%viewers.length];
+      if(!current(peer)||streams.get(id)!==source)break;
+      if(!current(dest)||!dest.watching.has(id))continue;
+      if(dest.ws.bufferedAmount>controlHigh){evict(dest,1008,'slow',true);continue;}
+      if(dest.ws.bufferedAmount+out.length>frameHigh||!take(egress,out.length))continue;
+      if(!send(dest,out,true))evict(dest,1008,'slow',true);
+    }
+  }
+  function attachPeer(ws,record,actor) {
+    const peer={...record,ws,username:actor.username,source:null,watching:new Set(),
+      controls:bucket(12,6),pointerIngress:bucket(16,60),pointer:bucket(8,30),ingress:bucket(8,12),
+      ingressBytes:bucket(2*maxFrame,160*1024),ping:null,pingNumber:0,nextPing:performance.now()+10000};
+    active.set(peer.userId,peer);
+    if(!rooms.has(peer.key))rooms.set(peer.key,new Set());
+    rooms.get(peer.key).add(peer);
+    ws.on('message',(data,binary)=>{
+      if(!current(peer))return;
+      if(!Buffer.isBuffer(data))return evict(peer,1008,'protocol');
+      if(binary)frame(peer,data);else control(peer,data);
+    });
+    ws.on('ping',data=>{
+      if(!current(peer))return;
+      if(!take(peer.controls))return evict(peer,1008,'limited');
+      if(ws.bufferedAmount+data.length+2>controlHigh)return evict(peer,1008,'slow',true);
+      try{ws.pong(data,false,err=>{if(err)evict(peer,1011,'internal',true);});}catch{evict(peer,1011,'internal',true);}
+    });
+    ws.on('pong',()=>{if(current(peer)&&!take(peer.controls))evict(peer,1008,'limited');});
+    ws.on('error',()=>{
+      if(!detach(peer,'left'))return;
+      if(ws.readyState===WebSocket.OPEN)closeSocket(peer,1011,'internal');
+      else setTimeout(()=>{if(ws.readyState!==WebSocket.CLOSED)ws.terminate();},1000).unref();
+      publish(peer.key);
+    });
+    ws.on('close',()=>{if(detach(peer,'left'))publish(peer.key);});
+    if(!notice(peer,{type:'ready',version:1,communityId:peer.cid,channelId:peer.chid,
+      selfId:peer.userId,codec:'jpeg1',...snapshot(peer.key)}))return;
+    publish(peer.key);
+  }
+  function upgrade(req,socket,head) {
+    socket.on('error',()=>{}); // fixed failures only; never print request data
+    try {
+      if (stopped) fail(503,'media_unavailable');
+      const host = url.port === '0' ? url.hostname+':'+req.socket.localPort : url.host;
+      // Exact site binding precedes ticket consumption. A malicious site
+      // must not be able to use OR burn someone else's ticket.
+      if (singleVoiceHeader(req,'host') !== host ||
+          singleVoiceHeader(req,'origin') !== 'https://'+host ||
+          (req.headers['sec-fetch-site'] !== undefined &&
+           singleVoiceHeader(req,'sec-fetch-site') !== 'same-origin')) fail(403,'forbidden');
+      const webMatch = req.method === 'GET' && webMediaPath.exec(req.url);
+      const nativeMatch = req.method === 'GET' && mediaPath.exec(req.url);
+      const web = Boolean(webMatch);
+      const match = webMatch || nativeMatch;
+      if (!match) fail(404,'not_found');
+      const cid = Number(match[1]), chid = Number(match[2]);
+      if (!validId(cid) || !validId(chid)) fail(400,'invalid_request');
+      let record, exactOffers;
+      if (web) {
+        const values = req.headersDistinct['sec-websocket-protocol'] ?? [];
+        const offers = singleVoiceHeader(req,'sec-websocket-protocol');
+        exactOffers = exactBrowserOffers(offers);
+        // Consume all identifiable credentials in a syntactically malformed
+        // offer as well. A rejected/duplicate/reordered attempt cannot retry.
+        // Header size is already capped by the HTTPS server.
+        const candidates = new Set(values.flatMap(value=>value.split(','))
+          .map(p=>browserToken(trimOws(p))).filter(Boolean));
+        for (const token of candidates) {
+          const digest = hash(token);
+          const pending = tickets.get(digest);
+          tickets.delete(digest);
+          if (exactOffers) record=pending;
+        }
+        if (!exactOffers || req.headers.authorization !== undefined ||
+            req.headers['x-takt'] !== undefined) fail(400,'invalid_request');
+      } else {
+        if (singleVoiceHeader(req,'x-takt') !== '1') fail(403,'forbidden');
+        const raw = singleVoiceHeader(req,'authorization');
+        if (typeof raw !== 'string' || !raw.startsWith('TaktMedia ') ||
+            !sessionPattern.test(raw.slice(10))) fail(401,'session');
+        const digest = hash(raw.slice(10));
+        record = tickets.get(digest);
+        tickets.delete(digest);
+        exactOffers=singleVoiceHeader(req,'sec-websocket-protocol') === protocol;
+      }
+      if (!record || expired(record) || record.cid !== cid || record.chid !== chid ||
+          record.transport !== (web?'web':'native')) fail(401,'session');
+      // A second login of the same user is NOT the same session. Browser
+      // admission requires this exact cookie's session hash, constant-time.
+      if (web && !sameSession(browserSessionCookie(req),record)) fail(401,'session');
+      if (record.revoked) fail(record.revoked==='session'?401:record.revoked==='not_found'?404:503, record.revoked==='internal'?'media_unavailable':record.revoked);
+      const wsKey = singleVoiceHeader(req,'sec-websocket-key');
+      if (!exactOffers ||
+          singleVoiceHeader(req,'upgrade')?.toLowerCase() !== 'websocket' ||
+          !singleVoiceHeader(req,'connection')?.toLowerCase().split(',').some(s=>s.trim()==='upgrade') ||
+          singleVoiceHeader(req,'sec-websocket-version') !== '13' ||
+          typeof wsKey !== 'string' || !/^[A-Za-z0-9+/]{22}==$/.test(wsKey) ||
+          (!web && req.headers.cookie !== undefined)) fail(400,'invalid_request');
+      // No await: consume, recheck access/capacity and attach are synchronous
+      // on the same service loop, preserving the revocation ordering.
+      const actor = store.transaction(() => validateRecord(record));
+      capacity(actor.id,record.key);
+      wss.handleUpgrade(req,socket,head,ws=>attachPeer(ws,record,actor));
+    } catch (error) {
+      const known = error instanceof RequestError;
+      rejectUpgrade(socket,known?error.status:500,known?error.message:'internal');
+    }
+  }
+  // Called synchronously after account/group mutation commits. Watchdog also
+  // handles idle/absolute expiry, database-worker changes and ping liveness.
+  function revalidateAll() {
+    if (stopped) return;
+    prune();
+    for (const record of tickets.values()) {
+      if (record.revoked) continue;
+      try { validateRecord(record); }
+      catch (error) { record.revoked=closeReason(error); }
+    }
+    for (const peer of active.values()) {
+      try { validateRecord(peer); }
+      catch (error) {
+        const reason=closeReason(error);
+        evict(peer,reason==='internal'?1011:1008,reason,peer.ws.bufferedAmount>0);
+      }
+    }
+  }
+  function sweep() {
+    revalidateAll();
+    const at = performance.now();
+    for(const source of streams.values()) {
+      if(source.pending&&expired(source.pending))deny(source,'expired');
+      if(source.grant&&expired(source.grant)){revoke(source,'expired');publish(source.owner.key);}
+    }
+    for (const peer of active.values()) {
+      if (peer.ping) {
+        if (at - peer.ping.sent >= 20000) evict(peer,1008,'slow');
+      } else if (at >= peer.nextPing) {
+        const n = peer.pingNumber++ >>> 0;
+        peer.ping = {n,sent:at};
+        if (!send(peer,JSON.stringify({type:'ping',n}))) evict(peer,1008,'slow',true);
+      }
+    }
+  }
+  function matches(path){return mediaPath.test(path)||webMediaPath.test(path);}
+  function startWatchdog(){timer=setInterval(sweep,1000);timer.unref();}
+  function shutdown() {
+    if(stopped)return;
+    stopped=true;clearInterval(timer);tickets.clear();rates.clear();
+    for(const peer of active.values())evict(peer,1000,'',true,false);
+    wss.close();
+  }
+  return {issue,matches,upgrade,startWatchdog,revalidateAll,shutdown};
+}

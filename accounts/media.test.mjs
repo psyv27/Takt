@@ -1,0 +1,257 @@
+// Actual HTTPS/WSS loopback only; all accounts and the JPEG are synthetic.
+// Solid-color 48x32 baseline JPEG generated from an in-memory bitmap.
+import {test,before} from 'node:test';
+import assert from 'node:assert/strict';
+import {request} from 'node:https';
+import {randomBytes} from 'node:crypto';
+import {once} from 'node:events';
+import {setTimeout as delay} from 'node:timers/promises';
+import {WebSocket} from 'ws';
+import {testCertificate} from './test-cert.mjs';
+import {openAccounts,accountServer} from './service.mjs';
+
+const JPEG=Buffer.from('/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD58ooor70+KCiiigAooooAKKKKACiiigAooooA/9k=','base64');
+const protocol='takt.media.jpeg.v1', prefix='takt.media.ticket.';
+let tls;
+before(()=>{tls=testCertificate();});
+const creds=username=>({username,password:randomBytes(24).toString('base64url')});
+const path=(cid,chid,web,ticket=false,purpose='media')=>
+  '/api/communities/'+cid+'/channels/'+chid+'/'+purpose+(web?'-web':'')+(ticket?'-ticket':'');
+const wait=async(fn,label='Timeout')=>{
+  const end=Date.now()+5000;
+  for(;;){const result=fn();if(result!==undefined&&result!==false&&result!==null)return result;
+    if(Date.now()>end)throw new Error(label);await delay(10);}
+};
+async function start(t) {
+  let clock=1798200000;
+  const store=openAccounts(':memory:',()=>clock), owner=creds('media_global_owner');
+  await store.initialize(owner);
+  const server=accountServer(store,{...tls,origin:'https://127.0.0.1:0'});
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  const base='https://127.0.0.1:'+server.address().port,sockets=[];
+  t.after(async()=>{
+    for(const ws of sockets)if(ws.readyState!==WebSocket.CLOSED)ws.terminate();
+    await new Promise(done=>server.close(done));store.close();
+  });
+  async function call(route,body,cookie,status=200,headers={}) {
+    const req=request(base+route,{ca:tls.cert,minVersion:'TLSv1.3',agent:false,timeout:5000,
+      method:body===undefined?'GET':'POST',
+      headers:{...(cookie?{Cookie:cookie}:{}),...(body===undefined?{}:{Origin:base,'X-Takt':'1','Content-Type':'application/json'}),...headers}});
+    req.on('timeout',()=>req.destroy(new Error('HTTP timeout')));
+    const response=once(req,'response');req.end(body===undefined?undefined:JSON.stringify(body));
+    const [res]=await response,parts=[];for await(const part of res)parts.push(part);
+    assert.equal(res.statusCode,status,'HTTP '+route);
+    return {data:res.headers['content-type']?.includes('application/json')?JSON.parse(Buffer.concat(parts)):null,
+      cookie:res.headers['set-cookie']?.[0]?.split(';')[0],headers:res.headers};
+  }
+  const admin=await call('/api/login',owner);
+  async function user(name){const credentials=creds(name);return {...await call('/api/register',credentials),credentials};}
+  const act=async(a,action,args)=> (await call('/api/action',{action,...args},a.cookie)).data;
+  async function group(a,members=[],extra=0) {
+    const {communityId:cid}=await act(a,'community.create',{name:'Fixture'});
+    for(const m of members){const {code}=await act(a,'invite.create',{communityId:cid});await act(m,'invite.accept',{code});}
+    for(let i=0;i<extra;i++)await act(a,'channel.create',{communityId:cid,kind:'voice',name:'Other '+i});
+    const d=(await call('/api/communities/'+cid,undefined,a.cookie)).data;
+    return {cid,voice:d.channels.filter(c=>c.kind==='voice').map(c=>c.id),text:d.channels.find(c=>c.kind==='text').id};
+  }
+  const ticket=async(a,cid,chid,web=false,status=200,headers={},purpose='media')=>
+    (await call(path(cid,chid,web,true,purpose),{},a?.cookie,status,headers)).data;
+  async function connect(cid,chid,token,{web=false,cookie,status=101,headers={},purpose='media'}={}) {
+    const p=purpose==='media'?protocol:'takt.voice.pcmu.v1';
+    const ws=new WebSocket(base.replace('https:','wss:')+path(cid,chid,web,false,purpose),
+      web?[p,(purpose==='media'?prefix:'takt.voice.ticket.')+token]:[p],
+      {ca:tls.cert,minVersion:'TLSv1.3',followRedirects:false,handshakeTimeout:5000,
+        headers:{Origin:base,...(web?{...(cookie?{Cookie:cookie}:{}),'Sec-Fetch-Site':'same-origin'}:
+          {Authorization:(purpose==='media'?'TaktMedia ':'TaktVoice ')+token,'X-Takt':'1'}),...headers}});
+    sockets.push(ws);
+    let closed=null,chosen;const events=[],frames=[];
+    ws.on('upgrade',res=>{chosen=res.headers['sec-websocket-protocol'];});
+    ws.on('error',()=>{});ws.on('close',(code,reason)=>closed={code,reason:reason.toString()});
+    ws.on('message',(data,binary)=>{
+      if(binary){frames.push(Buffer.from(data));return;}
+      const m=JSON.parse(data.toString());
+      if(m.type==='ping')ws.send(JSON.stringify({type:'pong',n:m.n}));else events.push(m);
+    });
+    const result=await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{ws.terminate();reject(new Error('Upgrade timeout'));},5000);
+      const done=v=>{clearTimeout(timer);resolve(v);};
+      ws.once('open',()=>done(101));
+      ws.once('unexpected-response',(req,res)=>{res.resume();res.once('end',()=>{req.destroy();done(res.statusCode);});});
+      ws.once('error',e=>{if(status===101){clearTimeout(timer);reject(e);}});
+    });
+    assert.equal(result,status,'WSS status');if(result!==101)return;
+    assert.equal(chosen,p);assert.equal(ws.protocol,p);assert.equal(ws.extensions,'');
+    const read=fn=>wait(()=>{const i=events.findIndex(fn);return i<0?undefined:events.splice(i,1)[0];},'Control missing');
+    const ready=await read(m=>m.type==='ready');
+    return {ws,ready,events,frames,read,closed:()=>wait(()=>closed,'Close missing'),
+      send:body=>ws.send(JSON.stringify(body)),
+      frame:(streamId,seq,jpeg=JPEG)=>{
+        const b=Buffer.alloc(9+jpeg.length);b[0]=1;b.writeUInt32BE(streamId,1);b.writeUInt32BE(seq,5);jpeg.copy(b,9);ws.send(b);
+      },
+      image:()=>wait(()=>frames.shift(),'Image missing')};
+  }
+  async function join(a,cid,chid,web=false){
+    const grant=await ticket(a,cid,chid,web);assert.equal(grant.expiresIn,15);
+    assert.match(grant.ticket,/^[A-Za-z0-9_-]{43}$/);
+    return connect(cid,chid,grant.ticket,{web,cookie:web?a.cookie:undefined});
+  }
+  return {store,admin,call,user,act,group,ticket,connect,join,advance:s=>{clock+=s;}};
+}
+const begin=(peer,kind='screen',width=48,height=32)=>peer.send({type:'start',kind,width,height,fps:5,controlCapable:kind==='screen'});
+const watch=async(peer,id,enabled=true)=>{peer.send({type:'watch',streamId:id,enabled});await peer.read(m=>m.type==='watching'&&m.streamId===id&&m.enabled===enabled);};
+const beginAck=async peer=>peer.read(m=>m.type==='started');
+function imageMatches(packet,owner,id,seq){
+  assert.equal(packet[0],2);assert.equal(packet.readBigUInt64BE(1),BigInt(owner.ready.selfId));
+  assert.equal(packet.readUInt32BE(9),id);assert.equal(packet.readUInt32BE(13),seq);
+  assert.deepEqual(packet.subarray(17),JPEG);
+}
+const noEvent=async(peer,fn)=>{await delay(80);assert(!peer.events.some(fn));};
+const noImage=async(...peers)=>{await delay(80);assert(peers.every(p=>p.frames.length===0));};
+async function ask(viewer,owner,streamId,allow=true){
+  viewer.send({type:'control.request',streamId});
+  const pending=await viewer.read(m=>m.type==='control.pending'&&m.streamId===streamId);
+  const req=await owner.read(m=>m.type==='control.request'&&m.requestId===pending.requestId);
+  assert.equal(req.requesterId,viewer.ready.selfId);
+  owner.send({type:'control.answer',streamId,requestId:req.requestId,allow});
+  if(allow){
+    const g=await viewer.read(m=>m.type==='control.granted'&&m.streamId===streamId);
+    const og=await owner.read(m=>m.type==='control.granted'&&m.grantId===g.grantId);
+    assert.deepEqual(g,og);assert.equal(g.expiresIn,120);
+    return g;
+  }
+  await viewer.read(m=>m.type==='control.denied'&&m.requestId===req.requestId);
+  await owner.read(m=>m.type==='control.denied'&&m.requestId===req.requestId);
+}
+test('media independent from voice: explicit start/watch, mixed transport JPEG, consent pointer only and revocation',{timeout:35000},async t=>{
+  const f=await start(t);
+  const a=await f.user('alice'),b=await f.user('boris'),c=await f.user('carol');
+  const {cid,voice:[one],text}=await f.group(a,[b,c]);
+  assert.equal((await f.ticket(f.admin,cid,one,true,404)).error,'not_found');
+  assert.equal((await f.ticket(a,cid,text,false,404)).error,'not_found');
+  const A=await f.join(a,cid,one), B=await f.join(b,cid,one,true), C=await f.join(c,cid,one);
+  assert.equal(A.ready.codec,'jpeg1');assert.equal(A.ready.communityId,cid);assert.equal(A.ready.channelId,one);
+  await A.read(m=>m.type==='roster'&&m.participants.length===3);
+  A.frame(1,0);await noImage(B,C); // not yet started
+  begin(A);const {streamId:id}=await beginAck(A);
+  await B.read(m=>m.type==='roster'&&m.streams.some(s=>s.streamId===id&&s.controlCapable));
+  A.frame(id,1);await noImage(B,C); // not watched
+  await watch(B,id);A.frame(id,2);imageMatches(await B.image(),A,id,2);await noImage(C,A);
+  C.send({type:'control.request',streamId:id});await C.read(m=>m.type==='error'&&m.code==='not_granted');
+
+  B.send({type:'control.request',streamId:id});
+  const pending=await B.read(m=>m.type==='control.pending'&&m.streamId===id);
+  const req=await A.read(m=>m.type==='control.request'&&m.requestId===pending.requestId);
+  assert.equal(req.requesterName,b.data.user.username);
+  C.send({type:'control.answer',streamId:id,requestId:req.requestId,allow:true});
+  await C.read(m=>m.type==='error'&&m.code==='not_granted');
+  B.send({type:'input',streamId:id,grantId:1,seq:0,x:0,y:0});await noEvent(A,m=>m.type==='input');
+  A.send({type:'control.answer',streamId:id,requestId:req.requestId,allow:true});
+  const grant=await B.read(m=>m.type==='control.granted');
+  await A.read(m=>m.type==='control.granted'&&m.grantId===grant.grantId);
+  const input={type:'input',streamId:id,grantId:grant.grantId,seq:0,x:65535,y:1234};
+  B.send(input);assert.deepEqual(await A.read(m=>m.type==='input'),{...input,controllerId:B.ready.selfId});
+  C.send({...input,seq:1});B.send(input); // wrong sender and replay
+  B.send({...input,seq:2,button:'left'});await B.read(m=>m.type==='error'&&m.code==='invalid_request');
+  await noEvent(A,m=>m.type==='input');await noEvent(C,m=>m.type==='input');
+  await watch(B,id,false);
+  assert.equal((await A.read(m=>m.type==='control.revoked'&&m.grantId===grant.grantId)).reason,'unwatch');
+  B.send({...input,seq:3});await noEvent(A,m=>m.type==='input');
+  await watch(B,id,true);
+  await ask(B,A,id,false);
+  const newGrant=await ask(B,A,id);
+  assert.notEqual(newGrant.grantId,grant.grantId);
+  f.advance(121);
+  assert.equal((await A.read(m=>m.type==='control.revoked'&&m.grantId===newGrant.grantId)).reason,'expired');
+  const last=await ask(B,A,id);
+  await watch(C,id);
+  await delay(240);A.frame(id,3);
+  imageMatches(await B.image(),A,id,3);imageMatches(await C.image(),A,id,3);
+  // Same account can use voice independently; closing voice does not end media.
+  const voice=await f.connect(cid,one,(await f.ticket(b,cid,one,false,200,{},'voice')).ticket,{purpose:'voice'});
+  assert.equal(voice.ready.codec,'pcmu8k40');voice.ws.close();await voice.closed();
+  A.send({type:'stop',streamId:id});await A.read(m=>m.type==='stopped'&&m.streamId===id);
+  await B.read(m=>m.type==='control.revoked'&&m.grantId===last.grantId);
+  await C.read(m=>m.type==='roster'&&m.streams.length===0);
+  A.frame(id,4);await noImage(B,C);
+  begin(A);const fresh=(await beginAck(A)).streamId;assert.notEqual(fresh,id);await watch(B,fresh);
+  A.frame(id,5);await noImage(B);
+  await delay(240);A.frame(fresh,0);imageMatches(await B.image(),A,fresh,0);
+  const final=await ask(B,A,fresh);
+  await f.act(a,'member.remove',{communityId:cid,userId:b.data.user.id});
+  assert.deepEqual(await B.closed(),{code:1008,reason:'not_found'});
+  await A.read(m=>m.type==='control.revoked'&&m.grantId===final.grantId);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name LIKE '%media%'").get().n,0);
+});
+test('media tickets are session, channel, purpose and transport scoped; camera policy and expiry',{timeout:30000},async t=>{
+  const f=await start(t);const a=await f.user('alice'),b=await f.user('boris');
+  const {cid,voice:[one,two]}=await f.group(a,[b],1);
+  const page=await f.call('/',undefined);
+  assert.match(page.headers['permissions-policy'],/camera=\(self\).*display-capture=\(self\).*geolocation=\(\)/);
+  await f.ticket(a,cid,one,true,403,{Origin:'https://wrong.invalid'});
+  const web=(await f.ticket(a,cid,one,true)).ticket;
+  await f.connect(cid,one,web,{web:true,cookie:b.cookie,status:401});
+  await f.connect(cid,one,web,{web:true,cookie:a.cookie,status:401});
+  const native=(await f.ticket(a,cid,one,false)).ticket;
+  await f.connect(cid,one,native,{web:true,cookie:a.cookie,status:401});
+  const cross=(await f.ticket(a,cid,one,true)).ticket;
+  await f.connect(cid,one,cross,{status:401});
+  const scope=(await f.ticket(b,cid,one,false)).ticket;
+  await f.connect(cid,two,scope,{status:401});await f.connect(cid,one,scope,{status:401});
+  const stale=(await f.ticket(b,cid,one,true)).ticket;f.advance(16);
+  await f.connect(cid,one,stale,{web:true,cookie:b.cookie,status:401});
+  const voice=(await f.ticket(a,cid,one,false,200,{},'voice')).ticket;
+  await f.connect(cid,one,voice,{status:401});
+  const media=(await f.ticket(a,cid,one,false)).ticket;
+  await f.connect(cid,one,media,{status:401,purpose:'voice'});
+  const A=await f.connect(cid,one,media);
+  await f.call('/api/logout',{},a.cookie);
+  assert.deepEqual(await A.closed(),{code:1008,reason:'session'});
+});
+test('resource caps, malformed JPEG dimensions and metadata, no stale camera or pointer privilege',{timeout:30000},async t=>{
+  const f=await start(t);const a=await f.user('alice'),b=await f.user('boris'),c=await f.user('carol');
+  const {cid,voice:[one,two]}=await f.group(a,[b,c],1);
+  const A=await f.join(a,cid,one), B=await f.join(b,cid,one), C=await f.join(c,cid,two);
+  begin(A);const id=(await beginAck(A)).streamId;
+  begin(A,'camera');await A.read(m=>m.type==='error'&&m.code==='media_busy');
+  begin(B);await B.read(m=>m.type==='error'&&m.code==='media_full'); // one screen per room
+  begin(B,'camera');const cam=(await beginAck(B)).streamId;
+  begin(C,'camera');await C.read(m=>m.type==='error'&&m.code==='media_full'); // 2 global
+  await watch(A,cam);A.send({type:'control.request',streamId:cam});await A.read(m=>m.type==='error'&&m.code==='not_granted');
+  C.send({type:'watch',streamId:id,enabled:true});await C.read(m=>m.type==='error'&&m.code==='not_found');
+  const metadata=Buffer.concat([JPEG.subarray(0,2),Buffer.from([255,225,0,8,69,120,105,102,0,0]),JPEG.subarray(2)]);
+  B.frame(cam,0,metadata);assert.equal((await B.closed()).reason,'protocol');
+  begin(C,'camera',47,32);const wrong=(await beginAck(C)).streamId;
+  C.frame(wrong,0);assert.equal((await C.closed()).reason,'protocol');
+  A.send({type:'stop',streamId:id});await A.read(m=>m.type==='stopped');
+  begin(A);const fresh=(await beginAck(A)).streamId;
+  A.ws.send(Buffer.alloc(49162));assert.equal((await A.closed()).code,1009);
+  assert.notEqual(id,fresh);
+});
+
+test('media rate limiter drops excess frames rather than queuing them; pending assistance expires',{timeout:25000},async t=>{
+  const f=await start(t),a=await f.user('alice'),b=await f.user('boris');
+  const {cid,voice:[one]}=await f.group(a,[b]);
+  const A=await f.join(a,cid,one),B=await f.join(b,cid,one,true);
+  assert.equal((await f.ticket(a,cid,one,false,409)).error,'media_busy');
+  A.send({type:'start',kind:'screen',width:48,height:32,fps:1,controlCapable:true});
+  const id=(await beginAck(A)).streamId;
+  await watch(B,id);
+  for(let seq=0;seq<6;seq++)A.frame(id,seq);
+  imageMatches(await B.image(),A,id,0);imageMatches(await B.image(),A,id,1);
+  await delay(1250);assert.equal(B.frames.length,0,'rate-dropped frames must not be replayed later');
+  A.frame(id,6);imageMatches(await B.image(),A,id,6);
+  B.send({type:'control.request',streamId:id});
+  const request=await B.read(m=>m.type==='control.pending');
+  await A.read(m=>m.type==='control.request'&&m.requestId===request.requestId);
+  f.advance(16);
+  const denied=await A.read(m=>m.type==='control.denied'&&m.requestId===request.requestId);
+  assert.equal(denied.reason,'expired');
+  await B.read(m=>m.type==='control.denied'&&m.requestId===request.requestId);
+  A.send({type:'control.answer',streamId:id,requestId:request.requestId,allow:true});
+  await A.read(m=>m.type==='error'&&m.code==='not_granted');
+  await noEvent(B,m=>m.type==='control.granted');
+  const grant=await ask(B,A,id);
+  await f.act(f.admin,'user.revoke',{userId:b.data.user.id});
+  assert.deepEqual(await B.closed(),{code:1008,reason:'session'});
+  await A.read(m=>m.type==='control.revoked'&&m.grantId===grant.grantId);
+});

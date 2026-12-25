@@ -4,6 +4,7 @@ import { openStore, fail, fields, RequestError, sessionLifetime } from './identi
 import { communitySchema, communities } from './communities.mjs';
 import { messageSchema, textMessages } from './messages.mjs';
 import { communityVoice, ticketPath, webTicketPath, singleVoiceHeader, browserSessionCookie } from './voice.mjs';
+import { communityMedia, mediaTicketPath, mediaWebTicketPath } from './media.mjs';
 
 export const openAccounts = (path, now) => openStore(path, communitySchema, messageSchema, now);
 const messages = {
@@ -27,6 +28,10 @@ const messages = {
   voice_full: 'Голосовой канал заполнен (не более восьми участников).',
   voice_limited: 'Слишком много голосовых подключений. Повторите через минуту.',
   voice_unavailable: 'Голосовой сервис заполнен или недоступен. Попробуйте позже.',
+  media_busy: 'Ваш аккаунт уже подключён к медиа-каналу.',
+  media_full: 'Достигнут лимит видео или участников.',
+  media_limited: 'Слишком много медиа-подключений. Повторите через минуту.',
+  media_unavailable: 'Медиа-сервис недоступен. Попробуйте позже.',
   invalid_invite: 'Приглашение недействительно или срок его действия истёк.',
   already_member: 'Вы уже состоите в этом сообществе.',
   limit_reached: 'Достигнут лимит. Удалите ненужные записи и повторите.',
@@ -39,6 +44,7 @@ const assets = new Map([
   ['/app.js', ['app.js','text/javascript']],
   ['/voice-web.js', ['voice-web.js','text/javascript']],
   ['/voice-worklet.js', ['voice-worklet.js','text/javascript']],
+  ['/media-web.js', ['media-web.js','text/javascript']],
   ['/sw.js', ['sw.js','text/javascript']],
   ['/manifest.webmanifest', ['manifest.webmanifest','application/manifest+json']],
   ['/takt-192.png', ['takt-192.png','image/png']],
@@ -84,6 +90,7 @@ export function accountServer(store, {key, cert, origin}) {
   const groups = communities(store.db, {fail, audit:store.audit, now:store.now});
   const chat = textMessages(store.db, {fail, now:store.now});
   const voice = communityVoice(store, origin);
+  const media = communityMedia(store, origin);
   const server = createServer({
     key, cert, minVersion:'TLSv1.3', maxHeaderSize: 8192, handshakeTimeout: 5000,
     headersTimeout: 8000, requestTimeout: 12000, connectionsCheckingInterval: 2000,
@@ -97,7 +104,7 @@ export function accountServer(store, {key, cert, origin}) {
     res.setHeader('Referrer-Policy','no-referrer');
     res.setHeader('X-Content-Type-Options','nosniff');
     res.setHeader('Cross-Origin-Resource-Policy','same-origin');
-    res.setHeader('Permissions-Policy','camera=(), microphone=(self), speaker-selection=(self), display-capture=(), geolocation=()');
+    res.setHeader('Permissions-Policy','camera=(self), microphone=(self), speaker-selection=(self), display-capture=(self), geolocation=()');
     try {
       // Derive the accepted site from startup configuration only. Loopback tests
       // may ask the OS for an ephemeral port; it never comes from a request.
@@ -117,7 +124,9 @@ export function accountServer(store, {key, cert, origin}) {
       if (post && (req.headers.origin !== 'https://' + host || req.headers['x-takt'] !== '1')) {
         fail(403, 'forbidden');
       }
-      const webTicket = post && webTicketPath.exec(req.url);
+      const webVoiceTicket = post && webTicketPath.exec(req.url);
+      const webMediaTicket = post && mediaWebTicketPath.exec(req.url);
+      const webTicket = webVoiceTicket || webMediaTicket;
       // Browser-only ticket routes also reject ambiguous duplicate security
       // headers before any authenticated action. Legacy native API unchanged.
       if (webTicket && (singleVoiceHeader(req,'host') !== host ||
@@ -131,13 +140,15 @@ export function accountServer(store, {key, cert, origin}) {
         const fn = req.url === '/api/register' ? store.register : store.login;
         const session = await fn(data, req.socket.remoteAddress, token);
         voice.revalidateAll(); // sign-in can replace/revoke an older session
+        media.revalidateAll();
         setSession(res, session.token);
         return json(res,200,{user:session.user});
       }
 
       const history = !post && /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/messages$/.exec(req.url);
-      const mediaTicket = webTicket || (post && ticketPath.exec(req.url));
-      if (mediaTicket) store.limitAction(token);
+      const voiceTicket = webVoiceTicket || (post && ticketPath.exec(req.url));
+      const mediaTicket = webMediaTicket || (post && mediaTicketPath.exec(req.url));
+      if (voiceTicket || mediaTicket) store.limitAction(token);
       if (post && req.url === '/api/action') store.limitAction(token, data.action === 'message.send');
       if (history) store.limitHistory(token);
       const result = store.transaction(() => {
@@ -151,9 +162,10 @@ export function accountServer(store, {key, cert, origin}) {
           if (history) return chat.history(actor, Number(history[1]), Number(history[2]));
           const match = /^\/api\/communities\/([1-9][0-9]{0,15})$/.exec(req.url);
           if (match) return groups.detail(actor, Number(match[1]));
-        } else if (mediaTicket) {
+        } else if (voiceTicket || mediaTicket) {
           fields(data);
-          return voice.issue(actor,token,Number(mediaTicket[1]),Number(mediaTicket[2]),webTicket?'web':'native');
+          const match=mediaTicket || voiceTicket;
+          return (mediaTicket?media:voice).issue(actor,token,Number(match[1]),Number(match[2]),webTicket?'web':'native');
         } else if (req.url === '/api/logout' || req.url === '/api/logout-all') {
           fields(data);
           store.logout(actor, token, req.url === '/api/logout-all');
@@ -169,8 +181,11 @@ export function accountServer(store, {key, cert, origin}) {
       });
       // Only committed mutations can evict media sessions. Run on this
       // same turn before another WebSocket frame or response can be handled.
-      if (post && !mediaTicket && (['/api/logout','/api/logout-all'].includes(req.url) ||
-          (req.url === '/api/action' && data.action !== 'message.send'))) voice.revalidateAll();
+      if (post && !voiceTicket && !mediaTicket && (['/api/logout','/api/logout-all'].includes(req.url) ||
+          (req.url === '/api/action' && data.action !== 'message.send'))) {
+        voice.revalidateAll();
+        media.revalidateAll();
+      }
       if (post && ['/api/logout','/api/logout-all'].includes(req.url)) setSession(res,null);
       json(res, 200, result);
     } catch (err) {
@@ -180,7 +195,7 @@ export function accountServer(store, {key, cert, origin}) {
       const code = known ? err.message : 'internal';
       if (!req.complete) res.setHeader('Connection','close');
       if (code === 'limited') res.setHeader('Retry-After','900');
-      if (['action_limited','message_limited','history_limited','voice_limited'].includes(code)) res.setHeader('Retry-After','60');
+      if (['action_limited','message_limited','history_limited','voice_limited','media_limited'].includes(code)) res.setHeader('Retry-After','60');
       json(res, known ? err.status : 500, {error:code,message:messages[code]});
     }
   });
@@ -189,6 +204,6 @@ export function accountServer(store, {key, cert, origin}) {
   // Close idle connected sockets as well as timing out incomplete headers,
   // requests and handshakes. An idle peer must not hold a slot forever.
   server.setTimeout(15000);
-  voice.attach(server);
+  voice.attach(server,media);
   return server;
 }

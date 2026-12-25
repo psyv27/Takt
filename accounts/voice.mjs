@@ -415,13 +415,20 @@ export function communityVoice(store, origin) {
       }
     }
   }
-  function attach(server) {
-    server.on('upgrade',upgrade);
+  function attach(server,media) {
+    // Each authorized channel has an independent WSS transport. Route exact
+    // media paths first, preserving native/web voice paths and audio limits.
+    server.on('upgrade',(req,socket,head)=>{
+      if(media?.matches(req.url))media.upgrade(req,socket,head);
+      else upgrade(req,socket,head);
+    });
+    media?.startWatchdog();
     timer=setInterval(sweep,1000);
     timer.unref();
     // HTTP closeAllConnections() does not close upgraded WebSockets.
     const close=server.close;
     server.close=function(...args) {
+      media?.shutdown();
       shutdown();
       return close.apply(this,args);
     };

@@ -217,7 +217,7 @@ test('browser CSRF, exact origin/host and exact cookie session binding', {timeou
   assert(csp.includes("connect-src 'self' wss://"+f.host+";"));
   assert(csp.includes("worker-src 'self';"));
   assert(!csp.includes('wss://*'));
-  assert.equal(page.headers['permissions-policy'],'camera=(), microphone=(self), speaker-selection=(self), display-capture=(), geolocation=()');
+  assert.equal(page.headers['permissions-policy'],'camera=(self), microphone=(self), speaker-selection=(self), display-capture=(self), geolocation=()');
   const badHost=await f.rawRequest(['GET / HTTP/1.1','Host: wrong.example','Connection: close']);
   assert(badHost.startsWith('HTTP/1.1 403 '));
   assert.equal(/^Content-Security-Policy: (.+)\r$/mi.exec(badHost)?.[1],csp);
