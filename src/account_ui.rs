@@ -1,6 +1,6 @@
 //! Separate native account/catalog window. Network operations run on one
 //! worker, never on the room/voice UI thread. Guest rooms remain independent.
-use crate::{accounts::{self, Actor, Channel, ChannelKey, Community, Detail, Error, Message, Origin, Secret, Session, HISTORY_LIMIT}, wide, win::*};
+use crate::{accounts::{self, Actor, Channel, ChannelKey, Community, Detail, Error, Message, Origin, Secret, Session, VoiceTicket, HISTORY_LIMIT}, group_voice::{Call,Snapshot}, wide, win::*};
 use std::{cell::RefCell, mem::zeroed, ptr::null, sync::mpsc::{self, Receiver, Sender, TryRecvError}};
 
 const WINDOW_WIDTH: i32 = 630;
@@ -43,6 +43,16 @@ const CHAT_NEW: i32 = 134;
 const SWITCH_SERVER: i32 = 135;
 const DEFAULT_SERVER: i32 = 136;
 const LEGACY: i32 = 137;
+const VOICE_TITLE:i32=138;
+const VOICE_MEMBERS:i32=139;
+const VOICE_MIC:i32=140;
+const VOICE_DEAF:i32=141;
+const VOICE_LEAVE:i32=142;
+const VOICE_PEER_MUTE:i32=143;
+const VOICE_VOLUME_DOWN:i32=144;
+const VOICE_VOLUME_UP:i32=145;
+const VOICE_NOTE:i32=146;
+const VOICE_TIMER:usize=18;
 const BG: u32 = 0x0028241b;
 const FIELD: u32 = 0x00392b29;
 const FG: u32 = 0x00fbf0f2;
@@ -53,12 +63,14 @@ enum Operation {
     Logout(bool), Forget, Refresh, Detail(u64),
     CreateGroup(String), Join(Secret), CreateChannel { group: u64, voice: bool, name: String },
     Messages(ChannelKey), SendMessage { key: ChannelKey, text: String, nonce: String },
+    VoiceTicket(ChannelKey),
 }
 enum Update {
     SignedIn, LoggedOut, Forgotten, Communities(Vec<Community>), Detail(Detail),
     GroupChanged, ChannelChanged(u64),
     Messages { key: ChannelKey, messages: Vec<Message> },
     MessageSent { key: ChannelKey, nonce: String, message: Message },
+    VoiceTicket(VoiceTicket),
 }
 #[derive(Clone, Copy)]
 struct ChatRequest { key: ChannelKey, sending: bool }
@@ -71,7 +83,8 @@ impl Operation {
         }
     }
 }
-struct Reply { user: Option<Actor>, origin: Option<String>, chat_request: Option<ChatRequest>, result: Result<Update, Error> }
+struct Reply { user: Option<Actor>, origin: Option<String>, chat_request: Option<ChatRequest>,
+    voice_request:Option<ChannelKey>, result: Result<Update, Error> }
 
 fn perform(session: &mut Option<Session>, op: Operation) -> Result<Update, Error> {
     match op {
@@ -104,6 +117,7 @@ fn perform(session: &mut Option<Session>, op: Operation) -> Result<Update, Error
             session.as_ref().ok_or(Error::Session)?.create_channel(group, voice, &name)?;
             Ok(Update::ChannelChanged(group))
         }
+        Operation::VoiceTicket(key)=>Ok(Update::VoiceTicket(session.as_ref().ok_or(Error::Session)?.voice_ticket(key)?)),
         Operation::Messages(key)=>Ok(Update::Messages { key, messages:session.as_ref().ok_or(Error::Session)?.messages(key)? }),
         Operation::SendMessage{key,text,nonce}=> {
             let message=session.as_ref().ok_or(Error::Session)?.send_message(key,&text,&nonce)?;
@@ -115,11 +129,12 @@ fn worker(ops: Receiver<Operation>, replies: Sender<Reply>) {
     let mut session = None;
     while let Ok(op) = ops.recv() {
         let chat_request=op.chat_request();
+        let voice_request=if let Operation::VoiceTicket(key)=&op {Some(*key)}else{None};
         let result = perform(&mut session, op);
         if matches!(&result, Err(Error::Session)) { session = None; }
         let user = session.as_ref().map(|s| s.user.clone());
         let origin = session.as_ref().map(|s| s.origin().text().to_owned());
-        if replies.send(Reply { user, origin, chat_request, result }).is_err() { break; }
+        if replies.send(Reply { user, origin, chat_request, voice_request, result }).is_err() { break; }
     }
 }
 
@@ -207,12 +222,15 @@ fn history_text(messages:&[Message])->String {
     result
 }
 
+struct VoiceView {
+    key:ChannelKey,call:Option<Call>,last:Option<Snapshot>,selected:Option<u64>,
+}
 struct Panel {
     w: H, font: H, legacy: H,
     commands: Sender<Operation>, replies: Receiver<Reply>,
     custom_server: bool, pending: bool, user: Option<Actor>, groups: Vec<Community>, selected: Option<u64>, can_manage: bool,
     channels: Vec<Channel>, selected_channel: Option<usize>, is_member: bool,
-    chat: Option<Chat>, retry: Option<RetryDraft>,
+    chat: Option<Chat>, retry: Option<RetryDraft>, voice:Option<VoiceView>,
 }
 impl Drop for Panel {
     fn drop(&mut self) { unsafe { DeleteObject(self.font); } }
@@ -252,7 +270,7 @@ impl Panel {
         button(w,font,JOIN_GROUP,"По приглашению",170,468,143);
         button(w,font,CREATE_TEXT,"Текстовый канал",322,468,143);
         button(w,font,CREATE_VOICE,"Голосовой канал",474,468,138);
-        text(w,font,CATALOG_NOTE,"Текстовый чат доступен участникам. Голосовые каналы пока только каталог. Личные комнаты Takt не изменены.",18,505,594,34);
+        text(w,font,CATALOG_NOTE,"Чат и голос доступны участникам. Выберите канал. Для выхода из голоса нажмите «Покинуть голос».",18,505,594,34);
         text(w,font,CHAT_TITLE,"",18,235,594,22);
         multiline(w,font,CHAT_HISTORY,true,18,261,594,152);
         multiline(w,font,CHAT_INPUT,false,18,420,473,45);
@@ -261,8 +279,17 @@ impl Panel {
         button(w,font,CHAT_REFRESH,"Обновить чат",178,474,183);
         button(w,font,CHAT_NEW,"Очистить черновик",370,474,242);
         text(w,font,CHAT_NOTE,"Чат сообщества: TLS, не E2EE. Сервер может читать сообщения. Показано до 50 последних сообщений.",18,505,594,34);
+        text(w,font,VOICE_TITLE,"",18,235,594,22);
+        list(w,font,VOICE_MEMBERS,18,261,594,131);
+        button(w,font,VOICE_MIC,"Включить микрофон",18,403,210);
+        button(w,font,VOICE_DEAF,"Отключить звук",236,403,190);
+        button(w,font,VOICE_LEAVE,"Покинуть голос",435,403,177);
+        button(w,font,VOICE_PEER_MUTE,"Заглушить участника",18,445,220);
+        button(w,font,VOICE_VOLUME_DOWN,"Громкость −25%",246,445,179);
+        button(w,font,VOICE_VOLUME_UP,"Громкость +25%",433,445,179);
+        text(w,font,VOICE_NOTE,"Голос: TLS, не E2EE. Сервер может слышать аудио. Микрофон включается только вами.",18,494,594,45);
         let state = Self { w, font, legacy:0, commands, replies, custom_server:false, pending:false, user:None, groups:Vec::new(), selected:None, can_manage:false,
-            channels:Vec::new(),selected_channel:None,is_member:false,chat:None,retry:None };
+            channels:Vec::new(),selected_channel:None,is_member:false,chat:None,retry:None,voice:None };
         state.enable_controls();
         Some(state)
     }
@@ -282,6 +309,8 @@ impl Panel {
     unsafe fn enable_controls(&self) {
         let signed = self.user.is_some();
         let chatting=signed && self.chat.is_some();
+        let voicing=signed && self.voice.is_some();
+        let catalog=!chatting&&!voicing;
         self.show(SERVER,self.custom_server);
         self.show(DEFAULT_SERVER,!self.custom_server);
         self.show(SWITCH_SERVER,!signed);
@@ -291,16 +320,38 @@ impl Panel {
         for id in [USER,PASSWORD,USER_LABEL,PASSWORD_LABEL,LOGIN,REGISTER] { self.show(id,!signed); }
         for id in [ACTOR,LOGOUT,LOGOUT_ALL,REFRESH,FORGET] { self.show(id,signed); }
         for id in [SERVER,USER,PASSWORD,LOGIN,REGISTER] { self.enable(id,!signed && !self.pending); }
-        for id in [LOGOUT,LOGOUT_ALL,REFRESH,FORGET] {
-            self.enable(id,signed && !self.pending);
-        }
-        for id in [GROUP_LABEL,CHANNEL_LABEL,ROLE,GROUPS,CHANNELS,VALUE_LABEL,VALUE,CREATE_GROUP,JOIN_GROUP,CREATE_TEXT,CREATE_VOICE,OPEN_CHAT,CATALOG_NOTE] { self.show(id,!chatting); }
-        for id in [GROUPS,CHANNELS,VALUE,CREATE_GROUP,JOIN_GROUP] { self.enable(id,signed && !chatting && !self.pending); }
-        for id in [CREATE_TEXT,CREATE_VOICE] { self.enable(id,signed && !chatting && !self.pending && self.can_manage); }
-        self.enable(OPEN_CHAT,signed && !chatting && !self.pending && self.is_member && self.selected_channel.and_then(|i|self.channels.get(i)).is_some_and(|c|!c.voice));
+        for id in [LOGOUT,LOGOUT_ALL,FORGET] { self.enable(id,signed && !self.pending); }
+        self.enable(REFRESH,signed && !self.pending && !voicing);
+        for id in [GROUP_LABEL,CHANNEL_LABEL,ROLE,GROUPS,CHANNELS,VALUE_LABEL,VALUE,CREATE_GROUP,JOIN_GROUP,CREATE_TEXT,CREATE_VOICE,OPEN_CHAT,CATALOG_NOTE] { self.show(id,catalog); }
+        for id in [GROUPS,CHANNELS,VALUE,CREATE_GROUP,JOIN_GROUP] { self.enable(id,signed && catalog && !self.pending); }
+        for id in [CREATE_TEXT,CREATE_VOICE] { self.enable(id,signed && catalog && !self.pending && self.can_manage); }
+        let selected=self.selected_channel.and_then(|i|self.channels.get(i));
+        self.set(OPEN_CHAT,if selected.is_some_and(|c|c.voice) {"Войти в голос"}else{"Открыть чат"});
+        self.enable(OPEN_CHAT,signed && catalog && !self.pending && self.is_member && selected.is_some());
         for id in [CHAT_TITLE,CHAT_HISTORY,CHAT_INPUT,CHAT_SEND,CHAT_BACK,CHAT_REFRESH,CHAT_NEW,CHAT_NOTE] { self.show(id,chatting); }
         for id in [CHAT_INPUT,CHAT_SEND,CHAT_BACK,CHAT_REFRESH,CHAT_NEW] { self.enable(id,chatting && !self.pending); }
         self.enable(CHAT_HISTORY,chatting);
+        for id in [VOICE_TITLE,VOICE_MEMBERS,VOICE_MIC,VOICE_DEAF,VOICE_LEAVE,VOICE_PEER_MUTE,VOICE_VOLUME_DOWN,VOICE_VOLUME_UP,VOICE_NOTE] {
+            self.show(id,voicing);
+        }
+        self.enable(VOICE_LEAVE,voicing); // cancel even while ticket is in flight
+        let snapshot=self.voice.as_ref().and_then(|view|view.last.as_ref());
+        let ready=snapshot.is_some_and(|s|s.ready&&s.active);
+        self.enable(VOICE_MEMBERS,ready);
+        self.enable(VOICE_MIC,ready&&snapshot.is_some_and(|s|s.desired||(!s.mic_pending&&!s.server_mic)));
+        self.enable(VOICE_DEAF,ready);
+        if let Some(s)=snapshot {
+            self.set(VOICE_MIC,if s.desired && s.mic_pending {"Отменить включение"}else if s.desired {"Выключить микрофон"}else if s.mic_pending {"Ожидаем отключения…"}else{"Включить микрофон"});
+            self.set(VOICE_DEAF,if s.deaf {"Включить звук"} else {"Отключить звук"});
+        }else {
+            self.set(VOICE_MIC,"Включить микрофон");self.set(VOICE_DEAF,"Отключить звук");
+        }
+        let selected_id=self.voice.as_ref().and_then(|v|v.selected);
+        let peer=snapshot.and_then(|s|s.participants.iter().find(|p|Some(p.member.user_id)==selected_id&&p.member.user_id!=s.self_id));
+        self.set(VOICE_PEER_MUTE,if peer.is_some_and(|p|p.local_muted){"Вернуть звук участника"}else{"Заглушить участника"});
+        self.enable(VOICE_PEER_MUTE,ready&&peer.is_some());
+        self.enable(VOICE_VOLUME_DOWN,ready&&peer.is_some_and(|p|p.volume>0));
+        self.enable(VOICE_VOLUME_UP,ready&&peer.is_some_and(|p|p.volume<200));
     }
     unsafe fn submit(&mut self, op: Operation, label: &str) {
         if self.pending { return; }
@@ -317,8 +368,68 @@ impl Panel {
     unsafe fn confirm(&self, message: &str) -> bool {
         MessageBoxW(self.w,wide(message).as_ptr(),wide("Takt — аккаунт").as_ptr(),0x24 | 0x100) == 6
     }
+    unsafe fn open_selected(&mut self) {
+        if self.selected_channel.and_then(|i|self.channels.get(i)).is_some_and(|c|c.voice){ self.open_voice(); }
+        else { self.open_chat(); }
+    }
+    unsafe fn open_voice(&mut self) {
+        if self.pending||!self.is_member||self.user.is_none()||self.voice.is_some()||self.chat.is_some(){return}
+        let Some(community)=self.selected else{return};
+        let Some(channel)=self.selected_channel.and_then(|i|self.channels.get(i)).filter(|c|c.voice)else{return};
+        let key=ChannelKey{community,channel:channel.id};
+        let group=self.groups.iter().find(|g|g.id==community).map(|g|g.name.as_str()).unwrap_or("");
+        self.set(VOICE_TITLE,&format!("{group} / Голос · {}",channel.name));
+        self.voice=Some(VoiceView{key,call:None,last:None,selected:None});
+        SendMessageW(self.child(VOICE_MEMBERS),0x184,0,0);
+        self.submit(Operation::VoiceTicket(key),"Подключение к голосовому каналу…");
+        if !self.pending{self.close_voice();}
+    }
+    unsafe fn close_voice(&mut self){
+        KillTimer(self.w,VOICE_TIMER);
+        // Drop sets a shared cancellation flag immediately (never waits for
+        // a socket/driver on the UI thread).
+        self.voice=None;
+        self.set(VOICE_TITLE,"");
+        SendMessageW(self.child(VOICE_MEMBERS),0x184,0,0);
+        self.enable_controls();
+    }
+    unsafe fn voice_tick(&mut self){
+        let Some(snapshot)=self.voice.as_ref().and_then(|v|v.call.as_ref()).map(Call::snapshot)else{return};
+        if !snapshot.active{
+            self.close_voice();
+            if snapshot.status==Error::Session.message() {
+                // Trusted server indicates the account was revoked; drop local
+                // session too, never carry the old state to another call.
+                self.submit(Operation::Forget,snapshot.status);
+            }else{self.status(snapshot.status);}
+            return;
+        }
+        let old=self.voice.as_ref().and_then(|v|v.last.as_ref());
+        if old==Some(&snapshot){return}
+        let roster_changed=old.is_none_or(|previous|previous.participants!=snapshot.participants||
+            previous.desired!=snapshot.desired||previous.server_mic!=snapshot.server_mic||previous.mic_pending!=snapshot.mic_pending);
+        if roster_changed {
+            let selected=self.voice.as_ref().and_then(|v|v.selected);
+            SendMessageW(self.child(VOICE_MEMBERS),0x184,0,0);
+            for p in &snapshot.participants{
+                let line=if p.member.user_id==snapshot.self_id {
+                    format!("{} (вы)    ·    Микрофон: {}",p.member.username,if snapshot.desired&&snapshot.server_mic&&!snapshot.mic_pending{"вкл."}else{"выкл."})
+                }else{
+                    format!("{}    ·    {}    ·    {}{}%",p.member.username,if p.member.mic{"микрофон вкл."}else{"микрофон выкл."},
+                        if p.local_muted {"заглушён · "}else{""},p.volume)
+                };
+                SendMessageW(self.child(VOICE_MEMBERS),0x180,0,wide(&line).as_ptr() as isize);
+            }
+            if let Some(index)=snapshot.participants.iter().position(|p|Some(p.member.user_id)==selected){
+                SendMessageW(self.child(VOICE_MEMBERS),0x186,index,0);
+            }else if let Some(view)=self.voice.as_mut(){view.selected=None;}
+        }
+        self.status(snapshot.status);
+        if let Some(view)=self.voice.as_mut(){view.last=Some(snapshot);}
+        self.enable_controls();
+    }
     unsafe fn open_chat(&mut self) {
-        if self.pending || !self.is_member || self.user.is_none() { return; }
+        if self.pending || !self.is_member || self.user.is_none() || self.voice.is_some() { return; }
         let Some(community)=self.selected else {return;};
         let Some(channel)=self.selected_channel.and_then(|i|self.channels.get(i)).filter(|c|!c.voice) else {return;};
         let key=ChannelKey{community,channel:channel.id};
@@ -388,8 +499,18 @@ impl Panel {
         self.status("Черновик очищен. Новая отправка получит новый идентификатор.");
     }
     unsafe fn command(&mut self,id:i32,code:usize) {
+        if id==VOICE_LEAVE && code==0 && self.voice.is_some(){
+            self.close_voice();self.status("Вы вышли из голосового канала.");return;
+        }
+        if id==VOICE_MEMBERS && code==1 {
+            let index=SendMessageW(self.child(VOICE_MEMBERS),0x188,0,0) as usize;
+            if let Some(view)=self.voice.as_mut(){
+                view.selected=view.last.as_ref().and_then(|s|s.participants.get(index)).map(|p|p.member.user_id);
+            }
+            self.enable_controls();return;
+        }
         if self.pending { return; }
-        if id == GROUPS && code == 1 {
+        if id == GROUPS && code == 1 && self.voice.is_none() {
             let sel = SendMessageW(self.child(GROUPS),0x188,0,0);
             if let Some(group) = self.groups.get(sel as usize).map(|g| g.id) {
                 self.selected = Some(group);
@@ -398,17 +519,17 @@ impl Panel {
             }
             return;
         }
-        if id==CHANNELS && (code==1 || code==2) {
+        if id==CHANNELS && self.voice.is_none() && (code==1 || code==2) {
             let i=SendMessageW(self.child(CHANNELS),0x188,0,0) as usize;
             self.selected_channel=(i<self.channels.len()).then_some(i);
             self.enable_controls();
-            if code==2 { self.open_chat(); }
+            if code==2 { self.open_selected(); }
             return;
         }
         if code != 0 { return; }
         match id {
             LEGACY if self.legacy!=0 => {
-                self.clear_edit(PASSWORD); self.clear_edit(VALUE); self.close_chat();
+                self.clear_edit(PASSWORD); self.clear_edit(VALUE); self.close_chat();self.close_voice();
                 // First hide primary, then reveal the optional private tool.
                 ShowWindow(self.w,0); ShowWindow(self.legacy,1);
                 SetForegroundWindow(self.legacy);
@@ -433,14 +554,34 @@ impl Panel {
                 self.set(SERVER,origin.text());
                 self.submit(Operation::Login {origin, username:self.read(USER), password, register:id==REGISTER},"Подключение к аккаунту…");
             }
-            LOGOUT => self.submit(Operation::Logout(false),"Завершение сессии…"),
-            LOGOUT_ALL if self.confirm("Завершить все сеансы этого аккаунта на всех устройствах?") =>
-                self.submit(Operation::Logout(true),"Завершение всех сессий…"),
-            FORGET if self.confirm("Удалить локальную сессию? Серверный токен не будет отозван. Используйте это только если сервер недоступен.") =>
-                self.submit(Operation::Forget,"Очистка локальной сессии…"),
+            LOGOUT => {self.close_voice();self.submit(Operation::Logout(false),"Завершение сессии…");}
+            LOGOUT_ALL if self.confirm("Завершить все сеансы этого аккаунта на всех устройствах?") =>{
+                self.close_voice();self.submit(Operation::Logout(true),"Завершение всех сессий…");
+            }
+            FORGET if self.confirm("Удалить локальную сессию? Серверный токен не будет отозван. Используйте это только если сервер недоступен.") =>{
+                self.close_voice();self.submit(Operation::Forget,"Очистка локальной сессии…");
+            }
             REFRESH if self.chat.is_some()=>self.load_messages(),
-            REFRESH => self.submit(Operation::Refresh,"Проверка сессии и загрузка сообществ…"),
-            OPEN_CHAT=>self.open_chat(),
+            REFRESH if self.voice.is_none() => self.submit(Operation::Refresh,"Проверка сессии и загрузка сообществ…"),
+            OPEN_CHAT=>self.open_selected(),
+            VOICE_MIC=>{
+                if let Some(call)=self.voice.as_ref().and_then(|v|v.call.as_ref()){let _=call.toggle_mic();}
+                self.voice_tick();
+            }
+            VOICE_DEAF=>{
+                if let Some(call)=self.voice.as_ref().and_then(|v|v.call.as_ref()){call.toggle_deaf();}
+                self.voice_tick();
+            }
+            VOICE_PEER_MUTE|VOICE_VOLUME_DOWN|VOICE_VOLUME_UP=>{
+                if let Some(view)=self.voice.as_ref(){
+                    if let (Some(peer),Some(call))=(view.selected,view.call.as_ref()){
+                        match id {VOICE_PEER_MUTE=>call.user_mute(peer),
+                            VOICE_VOLUME_DOWN=>call.user_volume(peer,-25),
+                            _=>call.user_volume(peer,25)}
+                    }
+                }
+                self.voice_tick();
+            }
             CHAT_REFRESH=>self.load_messages(),
             CHAT_SEND=>self.send_chat(),
             CHAT_NEW=>self.clear_chat_draft(),
@@ -476,7 +617,7 @@ impl Panel {
     unsafe fn clear_account(&mut self) {
         self.user=None;
         self.retry=None;
-        self.close_chat();
+        self.close_chat();self.close_voice();
         self.clear_groups();
         self.set(ACTOR,"");
         self.clear_edit(VALUE);
@@ -527,6 +668,8 @@ impl Panel {
             Err(e) => {
                 if let Some(request)=reply.chat_request.filter(|_|self.user.is_some()) {
                     self.chat_error(request,e);
+                } else if let Some(key)=reply.voice_request {
+                    if self.voice.as_ref().is_some_and(|v|v.key==key){self.close_voice();self.status(e.message());}
                 } else {
                     self.status(e.message());
                 }
@@ -586,6 +729,21 @@ impl Panel {
                     self.status("История загружена. Нажмите «Обновить чат», чтобы увидеть новые сообщения.");
                 }
             }
+            Ok(Update::VoiceTicket(ticket))=>{
+                if self.user.as_ref().is_some_and(|a|a.id==ticket.self_id) &&
+                    self.voice.as_ref().is_some_and(|v|v.key==ticket.key&&v.call.is_none()) {
+                    if SetTimer(self.w,VOICE_TIMER,100,0)==0 {
+                        self.close_voice();self.status("Не удалось запустить голосовой режим.");
+                    } else {
+                        match Call::start(ticket) {
+                            Ok(call)=>{self.voice.as_mut().unwrap().call=Some(call);self.voice_tick();}
+                            Err(e)=>{self.close_voice();self.status(e.message());}
+                        }
+                    }
+                }
+                // A late ticket for a cancelled/signed-out view is dropped,
+                // never opens another socket or enables microphone.
+            }
             Ok(Update::MessageSent { key,nonce,message }) => {
                 if self.retry.as_ref().is_some_and(|draft|draft.acknowledged(key,&nonce,&message)) {
                     self.retry=None;
@@ -624,11 +782,12 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             if legacy!=0 { DestroyWindow(legacy); }
             return 0;
         }
-        0x2 => { KillTimer(w,TIMER); PANEL.with(|p| { if let Ok(mut state)=p.try_borrow_mut() { state.take(); } }); return 0; }
+        0x2 => { KillTimer(w,TIMER); KillTimer(w,VOICE_TIMER); PANEL.with(|p| { if let Ok(mut state)=p.try_borrow_mut() { state.take(); } }); return 0; }
         0x111 | 0x113 => {
             PANEL.with(|p| {
                 if let Ok(mut state)=p.try_borrow_mut() { if let Some(a)=state.as_mut() {
                     if msg==0x113 && wp==TIMER { a.tick(); }
+                    else if msg==0x113 && wp==VOICE_TIMER { a.voice_tick(); }
                     else if msg==0x111 { a.command((wp & 0xffff) as i32,wp>>16); }
                 } }
             }); return 0;
@@ -725,6 +884,7 @@ mod chat_tests {
     fn chat_operations_require_an_active_session() {
         let key=ChannelKey{community:8,channel:9};
         let mut session=None;
+        assert!(matches!(perform(&mut session,Operation::VoiceTicket(key)),Err(Error::Session)));
         for op in [Operation::Messages(key),Operation::SendMessage{key,text:"x".into(),nonce:"ab".repeat(16)}] {
             assert_eq!(op.chat_request().unwrap().key,key);
             assert!(matches!(perform(&mut session,op),Err(Error::Session)));
@@ -803,6 +963,41 @@ mod review_default_login_smoke {
             assert_eq!(p.read(SERVER), accounts::DEFAULT_ORIGIN);
             assert!(p.read(PASSWORD).is_empty());
             DestroyWindow(w);
+        }
+    }
+}
+
+#[cfg(test)]
+mod voice_ui_tests {
+    use super::*;
+    #[test]
+    fn voice_channel_requires_member_and_explicit_join_and_can_cancel_pending(){
+        unsafe{
+            let w=CreateWindowExW(0,wide("STATIC").as_ptr(),wide("Takt voice UI test").as_ptr(),0,
+                0,0,630,542,0,0,GetModuleHandleW(null()),0);
+            assert_ne!(w,0);
+            let mut panel=Panel::new(w).unwrap();
+            let (tx,rx)=mpsc::channel();panel.commands=tx;
+            panel.user=Some(Actor{id:3,username:"alice".into(),is_owner:false});
+            panel.groups=vec![Community{id:5,name:"Friends".into(),role:"member".into()}];
+            panel.selected=Some(5);panel.channels=vec![Channel{id:7,name:"Lounge".into(),voice:true}];
+            panel.selected_channel=Some(0);
+            panel.enable_controls();
+            assert_eq!(IsWindowEnabled(panel.child(OPEN_CHAT)),0);
+            panel.open_selected();assert!(panel.voice.is_none()&&rx.try_recv().is_err());
+            panel.is_member=true;panel.enable_controls();
+            assert_ne!(IsWindowEnabled(panel.child(OPEN_CHAT)),0);
+            assert_eq!(panel.read(OPEN_CHAT),"Войти в голос");
+            panel.open_selected();
+            assert!(matches!(rx.recv_timeout(std::time::Duration::from_secs(1)),Ok(Operation::VoiceTicket(ChannelKey{community:5,channel:7}))));
+            assert!(panel.voice.as_ref().is_some_and(|v|v.call.is_none()));
+            assert_eq!(IsWindowEnabled(panel.child(VOICE_MIC)),0);
+            assert_ne!(IsWindowEnabled(panel.child(VOICE_LEAVE)),0);
+            panel.command(VOICE_MIC,0); // pending; cannot open audio
+            panel.command(VOICE_LEAVE,0);
+            assert!(panel.voice.is_none());assert!(panel.pending);
+            assert_eq!(IsWindowEnabled(panel.child(VOICE_MIC)),0);
+            KillTimer(w,TIMER);DestroyWindow(w);
         }
     }
 }

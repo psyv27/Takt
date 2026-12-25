@@ -5,8 +5,8 @@ use std::{
     ptr::{addr_of, null, read_volatile},
 };
 pub const BLOCK: usize = 65;
-const SAMPLES: usize = 320;
-type Pcm = [i16; SAMPLES];
+pub const SAMPLES: usize = 320;
+pub type Pcm = [i16; SAMPLES];
 const PCM_BYTES: u32 = size_of::<Pcm>() as u32;
 #[repr(C, packed)]
 struct Format {
@@ -201,7 +201,7 @@ struct Device {
     ev: usize,
     slots: Vec<Box<Slot>>,
     index: usize,
-    codec: Codec,
+    codec: Option<Codec>,
 }
 impl Drop for Device {
     fn drop(&mut self) {
@@ -237,14 +237,17 @@ impl Drop for Device {
     }
 }
 impl Device {
-    fn new(input: bool) -> io::Result<Self> {
+    fn new(input: bool, gsm: bool) -> io::Result<Self> {
+        // The mixed account output queues at most three 40-ms blocks; keep
+        // the legacy and microphone ring size unchanged.
+        let slot_count=if gsm||input{5}else{3};
         let mut dev = Self {
             input,
             h: 0,
             ev: 0,
-            slots: Vec::with_capacity(5),
+            slots: Vec::with_capacity(slot_count),
             index: 0,
-            codec: Codec::open(input)?,
+            codec: if gsm { Some(Codec::open(input)?) } else { None },
         };
         unsafe {
             if input {
@@ -256,7 +259,7 @@ impl Device {
             } else {
                 check(waveOutOpen(&mut dev.h, u32::MAX, &PCM, 0, 0, 0))?;
             }
-            for _ in 0..5 {
+            for _ in 0..slot_count {
                 let b: Box<Slot> = Box::new(zeroed());
                 let p = b.hdr.get();
                 (*p).data = b.pcm.get().cast();
@@ -300,15 +303,35 @@ impl Gate {
         }
     }
 }
+// Keep the legacy GSM API and expose a separate codec-free PCM path for
+// account voice. Both preserve the pre-device cancellation check.
 pub fn capture(
     enabled: impl Fn() -> bool,
     gate_on: impl Fn() -> bool,
     mut send: impl FnMut([u8; BLOCK]),
 ) -> io::Result<()> {
+    capture_frames(true, enabled, gate_on, |samples, codec| {
+        send(codec.as_mut().ok_or_else(|| io::Error::other("Нет кодека GSM"))?.encode(samples)?);
+        Ok(())
+    })
+}
+pub fn capture_pcm(
+    enabled: impl Fn() -> bool,
+    gate_on: impl Fn() -> bool,
+    mut send: impl FnMut(Pcm),
+) -> io::Result<()> {
+    capture_frames(false, enabled, gate_on, |samples, _| {send(*samples); Ok(())})
+}
+fn capture_frames(
+    gsm: bool,
+    enabled: impl Fn() -> bool,
+    gate_on: impl Fn() -> bool,
+    mut send: impl FnMut(&Pcm, &mut Option<Codec>) -> io::Result<()>,
+) -> io::Result<()> {
     if !enabled() {
         return Ok(());
     }
-    let mut d = Device::new(true)?;
+    let mut d = Device::new(true, gsm)?;
     let mut gate = Gate::default();
     while enabled() {
         let s = &d.slots[d.index];
@@ -323,7 +346,7 @@ pub fn capture(
             if (*p).recorded == PCM_BYTES {
                 let samples = &*s.pcm.get();
                 if (!gate_on() || gate.active(samples)) && enabled() {
-                    send(d.codec.encode(samples)?);
+                    send(samples, &mut d.codec)?;
                 }
             }
             if !enabled() {
@@ -339,7 +362,7 @@ pub fn capture(
 pub struct Speaker(Device);
 impl Speaker {
     pub fn open() -> io::Result<Self> {
-        Device::new(false).map(Self)
+        Device::new(false, true).map(Self)
     }
     pub fn play(&mut self, data: &[u8; BLOCK]) -> io::Result<()> {
         let d = &mut self.0;
@@ -349,7 +372,25 @@ impl Speaker {
             if read_volatile(addr_of!((*p).flags)) & 16 != 0 {
                 return Ok(());
             }
-            d.codec.decode(data, &mut *s.pcm.get())?;
+            d.codec.as_mut().ok_or_else(|| io::Error::other("Нет кодека GSM"))?.decode(data, &mut *s.pcm.get())?;
+            check(waveOutWrite(d.h, p, HSIZE))?;
+        }
+        d.advance();
+        Ok(())
+    }
+}
+// One output device for the already mixed account voice PCM. Each slot
+// belongs to WinMM until returned, never overwrite an in-flight buffer.
+pub struct PcmSpeaker(Device);
+impl PcmSpeaker {
+    pub fn open() -> io::Result<Self> { Device::new(false, false).map(Self) }
+    pub fn play(&mut self, data: &Pcm) -> io::Result<()> {
+        let d = &mut self.0;
+        let s = &d.slots[d.index];
+        let p = s.hdr.get();
+        unsafe {
+            if read_volatile(addr_of!((*p).flags)) & 16 != 0 { return Ok(()); }
+            *s.pcm.get() = *data;
             check(waveOutWrite(d.h, p, HSIZE))?;
         }
         d.advance();
@@ -373,6 +414,10 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn cancelled_pcm_capture_does_not_open_a_device() {
+        capture_pcm(||false, ||panic!("gate before capture"), |_|panic!("unexpected audio")).unwrap();
+    }
     #[test]
     fn gsm_system_codec() {
         let mut enc = Codec::open(true).unwrap();

@@ -1,0 +1,355 @@
+//! Account group voice. The UI owns a cancellable call, not an account
+//! credential; one media writer and one receive worker share a WinHTTP socket.
+//! Audio workers are bounded and never capture until a user click is accepted
+//! by the authoritative roster. Legacy private rooms remain independent.
+use crate::{
+    accounts::{self,ChannelKey,Error,VoiceIncoming,VoiceTicket,VoiceSender},
+    audio::{self,PcmSpeaker}, voice_protocol::{self,Control,Mixer,Participant,AUDIO_BYTES,MAX_AUDIO_AGE},
+};
+use std::{
+    collections::VecDeque,
+    sync::{Arc,Condvar,Mutex,atomic::{AtomicBool,Ordering::SeqCst},mpsc::{self,Receiver,SyncSender}},
+    thread,time::{Duration,Instant},
+};
+
+const FRAME:Duration=Duration::from_millis(40);
+const VOICE_TIMEOUT:Duration=Duration::from_secs(20);
+const READY_TIMEOUT:Duration=Duration::from_secs(8);
+const MIC_TIMEOUT:Duration=Duration::from_secs(5);
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ParticipantView {
+    pub member:Participant, pub local_muted:bool,pub volume:u16,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Snapshot {
+    pub active:bool,pub ready:bool,pub desired:bool,pub server_mic:bool,pub mic_pending:bool,
+    pub self_id:u64,pub participants:Vec<ParticipantView>,pub deaf:bool,pub status:&'static str,
+}
+struct State {
+    self_id:u64,self_stream:Option<u32>,key:ChannelKey,roster:Vec<Participant>,
+    desired:bool,server_mic:bool,inflight:Option<(bool,Instant)>,epoch:u64,
+    mixer:Mixer,last_ping:Instant,ready_started:Instant,pongs:VecDeque<u32>,status:&'static str,
+}
+impl State {
+    fn new(key:ChannelKey,self_id:u64)->Self{
+        Self{self_id,self_stream:None,key,roster:Vec::new(),desired:false,server_mic:false,
+            inflight:None,epoch:0,mixer:Mixer::default(),last_ping:Instant::now(),ready_started:Instant::now(),
+            pongs:VecDeque::with_capacity(4),status:"Подключение к голосовому каналу…"}
+    }
+    fn ready(&self)->bool{self.self_stream.is_some()}
+    fn allowed(&self)->bool{self.ready()&&self.desired&&self.server_mic&&self.inflight.is_none()}
+    fn mute_now(&mut self){self.desired=false;self.epoch=self.epoch.wrapping_add(1);}
+    fn want_mic(&mut self)->bool {
+        if self.desired {self.mute_now();return true}
+        // If a previous enable is still in flight, mute locally now and wait
+        // for its ack followed by the disabled ack before any new enable.
+        if !self.ready()||self.server_mic||self.inflight.is_some(){return false}
+        self.desired=true; self.epoch=self.epoch.wrapping_add(1); true
+    }
+    fn mic_command(&mut self)->Option<bool>{
+        if !self.ready()||self.inflight.is_some()||self.desired==self.server_mic{return None}
+        self.inflight=Some((self.desired,Instant::now()));
+        Some(self.desired)
+    }
+    fn accept_roster(&mut self,roster:Vec<Participant>)->Result<(),Error>{
+        let Some(self_stream)=self.self_stream else{return Err(Error::Protocol)};
+        let me=roster.iter().find(|p|p.user_id==self.self_id&&p.stream_id==self_stream).ok_or(Error::Protocol)?;
+        let changed=me.mic!=self.server_mic;
+        if changed && me.mic && !self.inflight.is_some_and(|(want,_)|want) {
+            // The server may not enable a local device without our own
+            // outstanding explicit command.
+            return Err(Error::Protocol)
+        }
+        if changed && !me.mic && !self.inflight.is_some_and(|(want,_)|!want) {
+            // A policy/server-forced mute cannot auto-unmute.
+            self.mute_now();
+        }
+        self.server_mic=me.mic;
+        if self.inflight.is_some_and(|(want,_)|want==me.mic) {self.inflight=None;}
+        self.mixer.roster(&roster,self.self_id);
+        self.roster=roster;
+        Ok(())
+    }
+    fn receive(&mut self,message:Control)->Result<(),Error>{
+        match message {
+            Control::Ready{key,self_id,self_stream,participants}=>{
+                if self.ready()||key!=self.key||self_id!=self.self_id{return Err(Error::Protocol)}
+                self.self_stream=Some(self_stream);self.last_ping=Instant::now();
+                self.accept_roster(participants)?;
+                self.status="Голос подключён.";
+            }
+            Control::Roster(roster)=>self.accept_roster(roster)?,
+            Control::Ping(n)=>{
+                if !self.ready()||self.pongs.len()>=4{return Err(Error::Protocol)}
+                self.last_ping=Instant::now();self.pongs.push_back(n);
+            }
+        }
+        Ok(())
+    }
+    fn snapshot(&self,active:bool)->Snapshot{
+        let participants=self.roster.iter().map(|m|{
+            let (local_muted,volume)=self.mixer.local(m.user_id).unwrap_or((false,100));
+            ParticipantView{member:m.clone(),local_muted,volume}
+        }).collect();
+        Snapshot{active,ready:self.ready(),desired:self.desired,server_mic:self.server_mic,
+            mic_pending:self.inflight.is_some()||self.desired!=self.server_mic,
+            self_id:self.self_id,participants,deaf:self.mixer.deaf(),status:self.status}
+    }
+}
+struct Shared {
+    alive:AtomicBool,state:Mutex<State>,changed:Condvar,
+}
+impl Shared {
+    fn running(&self)->bool{self.alive.load(SeqCst)}
+    fn stop(&self,status:&'static str) {
+        if self.alive.swap(false,SeqCst) {
+            let mut s=self.state.lock().unwrap();s.mute_now();s.server_mic=false;s.mixer.clear();s.status=status;
+        }
+        self.changed.notify_all();
+    }
+    fn can_capture(&self,epoch:u64)->bool{
+        if !self.running(){return false}
+        let state=self.state.lock().unwrap();
+        self.running()&&state.epoch==epoch&&state.allowed()
+    }
+}
+pub struct Call {shared:Arc<Shared>}
+impl Call {
+    pub fn start(ticket:VoiceTicket)->Result<Self,Error>{
+        let shared=Arc::new(Shared{alive:AtomicBool::new(true),state:Mutex::new(State::new(ticket.key,ticket.self_id)),changed:Condvar::new()});
+        let worker=shared.clone();
+        thread::Builder::new().name("takt-group-voice".into()).spawn(move||run(ticket,worker)).map_err(|_|Error::Transport)?;
+        Ok(Self{shared})
+    }
+    pub fn snapshot(&self)->Snapshot{self.shared.state.lock().unwrap().snapshot(self.shared.running())}
+    pub fn toggle_mic(&self)->bool {
+        if !self.shared.running(){return false}
+        let ok=self.shared.state.lock().unwrap().want_mic();
+        self.shared.changed.notify_all();ok
+    }
+    pub fn toggle_deaf(&self){
+        let mut state=self.shared.state.lock().unwrap();
+        let next=!state.mixer.deaf();state.mixer.set_deaf(next);
+        self.shared.changed.notify_all();
+    }
+    pub fn user_mute(&self,id:u64){self.shared.state.lock().unwrap().mixer.mute(id);}
+    pub fn user_volume(&self,id:u64,delta:i16){self.shared.state.lock().unwrap().mixer.volume(id,delta);}
+}
+impl Drop for Call {
+    fn drop(&mut self){self.shared.stop("Вы вышли из голосового канала.")}
+}
+type Captured=(u64,Instant,[u8;AUDIO_BYTES]);
+
+fn capture_worker(shared:Arc<Shared>,out:SyncSender<Captured>){
+    while shared.running(){
+        let mut state=shared.state.lock().unwrap();
+        while shared.running()&&!state.allowed(){ state=shared.changed.wait(state).unwrap(); }
+        if !shared.running(){break}
+        let epoch=state.epoch;drop(state);
+        let result=audio::capture_pcm(||shared.can_capture(epoch),||true,|pcm|{
+            if shared.can_capture(epoch){let _=out.try_send((epoch,Instant::now(),voice_protocol::encode_pcm(&pcm)));}
+        });
+        if result.is_err() {
+            let mut s=shared.state.lock().unwrap();
+            if s.epoch==epoch {
+                s.mute_now();s.status="Не удалось включить микрофон. Проверьте разрешение Windows и устройство.";
+            }
+            shared.changed.notify_all();
+        }
+    }
+}
+fn playback_worker(shared:Arc<Shared>){
+    let mut speaker:Option<PcmSpeaker>=None;let mut failed=false;let mut last_sound=Instant::now();
+    while shared.running(){
+        let start=Instant::now();
+        let (deaf,pcm)={
+            let mut s=shared.state.lock().unwrap();(s.mixer.deaf(),s.mixer.mix())
+        };
+        if deaf{speaker=None;}
+        if let Some(pcm)=pcm {
+            if !failed&&shared.running(){
+                if speaker.is_none(){
+                    speaker=PcmSpeaker::open().ok();
+                    if speaker.is_none(){failed=true;}
+                }
+                if let Some(s)=speaker.as_mut(){if s.play(&pcm).is_err(){failed=true;}}
+                if failed {
+                    speaker=None;
+                    shared.state.lock().unwrap().status="Не удалось воспроизвести звук. Проверьте устройство вывода Windows.";
+                }
+            }
+            last_sound=start;
+        } else if start.duration_since(last_sound)>=Duration::from_secs(1){speaker=None}
+        let remaining=FRAME.saturating_sub(start.elapsed());
+        if remaining>Duration::ZERO{thread::sleep(remaining)}
+    }
+}
+fn writer(mut socket:VoiceSender,shared:Arc<Shared>,captured:Receiver<Captured>){
+    let mut seq=Some(0u32);
+    let result=(||->Result<(),Error>{
+        while shared.running(){
+            let (pongs,mic,expired)={
+                let mut s=shared.state.lock().unwrap();
+                let expired=(!s.ready()&&s.ready_started.elapsed()>READY_TIMEOUT)||
+                    (s.ready()&&s.last_ping.elapsed()>VOICE_TIMEOUT)||
+                    s.inflight.is_some_and(|(_,at)|at.elapsed()>MIC_TIMEOUT);
+                let pongs=s.pongs.drain(..).collect::<Vec<_>>();
+                (pongs,s.mic_command(),expired)
+            };
+            if expired {return Err(Error::Transport)}
+            for n in pongs {socket.text(&format!("{{\"type\":\"pong\",\"n\":{n}}}"))?;}
+            if let Some(want)=mic {
+                socket.text(if want {r#"{"type":"mic","enabled":true}"#}else{r#"{"type":"mic","enabled":false}"#})?;
+            }
+            if let Ok((epoch,at,audio))=captured.recv_timeout(Duration::from_millis(20)){
+                // Before sending a block, service any just-arrived controls.
+                let can_send={
+                    let s=shared.state.lock().unwrap();
+                    shared.running()&&s.epoch==epoch&&s.allowed()&&s.pongs.is_empty()&&at.elapsed()<=MAX_AUDIO_AGE
+                };
+                if can_send{
+                    let current=seq.ok_or(Error::Protocol)?;
+                    socket.binary(&voice_protocol::client_frame(current,audio))?;
+                    seq=current.checked_add(1);
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e)=result {shared.stop(e.message());}
+    socket.shutdown();
+}
+fn run(ticket:VoiceTicket,shared:Arc<Shared>){
+    if !shared.running(){return}
+    let (send,mut recv)=match accounts::voice_connect(ticket) {
+        Ok(pair)=>pair,Err(e)=>{shared.stop(e.message());return}
+    };
+    if !shared.running(){drop(send);return}
+    shared.state.lock().unwrap().ready_started=Instant::now();
+    let (audio_tx,audio_rx)=mpsc::sync_channel(3);
+    let st=shared.clone();
+    let writer=thread::Builder::new().name("takt-voice-send".into()).spawn(move||writer(send,st,audio_rx));
+    let Ok(writer)=writer else{shared.stop("Не удалось запустить голос.");return};
+    let st=shared.clone();
+    let capture=thread::Builder::new().name("takt-voice-capture".into()).spawn(move||capture_worker(st,audio_tx));
+    let st=shared.clone();
+    let playback=thread::Builder::new().name("takt-voice-play".into()).spawn(move||playback_worker(st));
+    if capture.is_err()||playback.is_err(){shared.stop("Не удалось запустить обработку звука.");}
+    while shared.running(){
+        // A blocking receive is isolated from the UI and the send side.
+        let next=recv.next();
+        if !shared.running(){break}
+        let result=match next{
+            Ok(VoiceIncoming::Text(bytes))=>voice_protocol::control(&bytes).and_then(|c|shared.state.lock().unwrap().receive(c)),
+            Ok(VoiceIncoming::Binary(bytes))=>voice_protocol::remote_frame(&bytes).and_then(|f|{
+                let mut s=shared.state.lock().unwrap();
+                if !s.ready(){return Err(Error::Protocol)}
+                s.mixer.push(f);Ok(())
+            }),
+            Ok(VoiceIncoming::Close(reason))=>{shared.stop(reason);break},
+            Err(e)=>Err(e),
+        };
+        if let Err(e)=result{shared.stop(e.message());break}
+        shared.changed.notify_all();
+    }
+    shared.stop("Голосовое соединение закрыто.");
+    drop(recv);
+    let _=writer.join();
+    if let Ok(capture)=capture{let _=capture.join();}
+    if let Ok(playback)=playback{let _=playback.join();}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn state()->State{State::new(ChannelKey{community:4,channel:5},1)}
+    fn me(mic:bool)->Vec<Participant>{vec![Participant{user_id:1,stream_id:8,username:"alice".into(),mic}]}
+    fn connect(s:&mut State){s.receive(Control::Ready{key:s.key,self_id:1,self_stream:8,participants:me(false)}).unwrap()}
+    #[test]fn explicit_unmute_requires_ack_and_cancel_is_immediate(){
+        let mut s=state();assert!(!s.want_mic());connect(&mut s);
+        assert!(!s.allowed());assert!(s.want_mic());assert!(!s.allowed());assert_eq!(s.mic_command(),Some(true));
+        assert!(!s.allowed());s.accept_roster(me(false)).unwrap();assert!(!s.allowed());
+        s.accept_roster(me(true)).unwrap();assert!(s.allowed());
+        assert!(s.want_mic());assert!(!s.allowed());assert!(!s.want_mic());
+        assert_eq!(s.mic_command(),Some(false));s.accept_roster(me(false)).unwrap();
+        assert!(s.want_mic());assert!(!s.allowed());
+    }
+    #[test]fn cancel_pending_enable_cannot_resurrect_with_stale_ack(){
+        let mut s=state();connect(&mut s);assert!(s.want_mic());assert_eq!(s.mic_command(),Some(true));
+        assert!(s.want_mic());assert!(!s.allowed());assert!(!s.want_mic());
+        assert_eq!(s.mic_command(),None);s.accept_roster(me(true)).unwrap();assert!(!s.allowed());
+        assert_eq!(s.mic_command(),Some(false));s.accept_roster(me(false)).unwrap();
+        assert!(!s.allowed());assert!(s.want_mic());assert_eq!(s.mic_command(),Some(true));assert!(!s.allowed());
+    }
+    #[test]fn forged_enable_and_wrong_session_are_rejected(){
+        let mut s=state();connect(&mut s);assert!(s.accept_roster(me(true)).is_err());
+        assert!(s.accept_roster(vec![]).is_err());
+        let mut wrong=state();
+        assert!(wrong.receive(Control::Ready{key:ChannelKey{community:9,channel:5},self_id:1,self_stream:8,participants:me(false)}).is_err());
+    }
+}
+
+#[cfg(test)]
+mod external_wire_test {
+    use super::*;
+    use crate::accounts::{Origin,Secret,Session,VoiceReceiver};
+    fn var(name:&str)->String{std::env::var(name).expect("set the isolated voice test fixture environment")}
+    fn next_control(tx:&mut VoiceSender,rx:&mut VoiceReceiver,mut accept:impl FnMut(Control)->bool){
+        for _ in 0..24{
+            match rx.next().unwrap(){
+                VoiceIncoming::Text(bytes)=>match voice_protocol::control(&bytes).unwrap(){
+                    Control::Ping(n)=>tx.text(&format!("{{\"type\":\"pong\",\"n\":{n}}}")).unwrap(),
+                    other=>if accept(other){return},
+                },
+                VoiceIncoming::Binary(_)=>{},
+                VoiceIncoming::Close(_)=>panic!("fixture voice session closed before acknowledgement"),
+            }
+        }
+        panic!("fixture voice acknowledgement not received")
+    }
+    /// Requires a *trusted HTTPS isolated test service* and two fixture accounts
+    /// already in the same voice channel. Synthetic bytes only; no mic/speaker.
+    #[test]
+    #[ignore="requires an isolated trusted account/voice server, fixture accounts and community/channel IDs"]
+    fn isolated_winhttp_voice_ticket_and_synthetic_wire_roundtrip(){
+        let origin=Origin::parse(&var("TAKT_VOICE_TEST_ORIGIN")).unwrap();
+        let key=ChannelKey{community:var("TAKT_VOICE_TEST_COMMUNITY").parse().unwrap(),channel:var("TAKT_VOICE_TEST_CHANNEL").parse().unwrap()};
+        let a=Session::login(origin.clone(),&var("TAKT_VOICE_TEST_USER_A"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_A")),false).unwrap();
+        let b=Session::login(origin,&var("TAKT_VOICE_TEST_USER_B"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_B")),false).unwrap();
+        assert_ne!(a.user.id,b.user.id);
+        let (mut atx,mut arx)=accounts::voice_connect(a.voice_ticket(key).unwrap()).unwrap();
+        let mut stream=0;
+        next_control(&mut atx,&mut arx,|c|match c{
+            Control::Ready{key:k,self_id,self_stream,participants}=>{assert_eq!(k,key);assert_eq!(self_id,a.user.id);
+                assert!(participants.iter().any(|m|m.user_id==self_id&&!m.mic));stream=self_stream;true},
+            _=>false,
+        });
+        let (mut btx,mut brx)=accounts::voice_connect(b.voice_ticket(key).unwrap()).unwrap();
+        next_control(&mut btx,&mut brx,|c|match c{
+            Control::Ready{key:k,self_id,participants,..}=>{assert_eq!(k,key);assert_eq!(self_id,b.user.id);
+                assert!(participants.iter().any(|m|m.user_id==self_id&&!m.mic));true},
+            _=>false,
+        });
+        atx.text(r#"{"type":"mic","enabled":true}"#).unwrap();
+        next_control(&mut atx,&mut arx,|c|matches!(c,Control::Roster(roster) if roster.iter().any(|m|m.user_id==a.user.id&&m.mic)));
+        let data=voice_protocol::encode_pcm(&[1234;audio::SAMPLES]);
+        atx.binary(&voice_protocol::client_frame(0,data)).unwrap();
+        let mut received=false;
+        for _ in 0..24{
+            match brx.next().unwrap(){
+                VoiceIncoming::Binary(bytes)=>{let f=voice_protocol::remote_frame(&bytes).unwrap();
+                    assert_eq!((f.user_id,f.stream_id,f.seq),(a.user.id,stream,0));assert_eq!(f.audio,data);received=true;break},
+                VoiceIncoming::Text(bytes)=>if let Control::Ping(n)=voice_protocol::control(&bytes).unwrap(){
+                    btx.text(&format!("{{\"type\":\"pong\",\"n\":{n}}}")).unwrap();
+                },
+                VoiceIncoming::Close(_)=>panic!("fixture receiver closed"),
+            }
+        }
+        assert!(received);
+        atx.text(r#"{"type":"mic","enabled":false}"#).unwrap();
+        next_control(&mut atx,&mut arx,|c|matches!(c,Control::Roster(roster) if roster.iter().any(|m|m.user_id==a.user.id&&!m.mic)));
+        atx.shutdown();btx.shutdown();
+        let _=a.logout(false);let _=b.logout(false);
+    }
+}

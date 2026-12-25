@@ -3,6 +3,8 @@
 compile_error!("Build Takt for Windows x64.");
 
 mod audio;
+mod voice_protocol;
+mod group_voice;
 mod account_json;
 mod account_ui;
 mod accounts;

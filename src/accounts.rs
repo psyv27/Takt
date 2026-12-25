@@ -96,6 +96,7 @@ pub enum Error {
     Session, InvalidRequest, NameTaken, BadLogin, Forbidden, NotFound,
     Limited, ActionLimited, MessageLimited, HistoryLimited, Busy, InvalidInvite, AlreadyMember,
     LimitReached, InvalidMessage, Entropy, NonceConflict, MessageExpired, Other,
+    VoiceTicket, VoiceBusy, VoiceLimited, VoiceUnavailable,
 }
 impl Error {
     pub fn message(self) -> &'static str {
@@ -124,11 +125,19 @@ impl Error {
             Self::NonceConflict => "Идентификатор уже связан с другим текстом. Не отправляйте сообщение повторно вслепую.",
             Self::MessageExpired => "Сообщение уже было принято, но удалено из ограниченной истории.",
             Self::Other => "Сервер не смог выполнить запрос.",
+            Self::VoiceTicket => "Голосовой билет истёк или недействителен. Войдите в канал снова.",
+            Self::VoiceBusy => "Вы уже в голосовом канале или канал заполнен.",
+            Self::VoiceLimited => "Превышен лимит голосового сервера. Повторите позже.",
+            Self::VoiceUnavailable => "Голосовой сервер пока недоступен.",
         }
     }
     fn from_response(status: u32, data: &Json) -> Self {
         match (status, data.get("error").and_then(Json::text)) {
             (401, Some("session")) => Self::Session,
+            (401, Some("ticket")) => Self::VoiceTicket,
+            (409, Some("voice_busy" | "voice_full")) => Self::VoiceBusy,
+            (429, Some("voice_limited")) => Self::VoiceLimited,
+            (503, Some("voice_unavailable")) => Self::VoiceUnavailable,
             (401, Some("bad_login")) => Self::BadLogin,
             (400, Some("invalid_username")) => Self::InvalidUsername,
             (400, Some("invalid_password")) => Self::InvalidPassword,
@@ -250,7 +259,12 @@ fn request(origin: &Origin, path: &str, body: Option<&str>, cookie: Option<&Secr
             if read as usize > buf.len() || data.len() + read as usize > MAX_RESPONSE { return Err(Error::Protocol); }
             data.extend_from_slice(&buf[..read as usize]);
         }
-        let json = account_json::parse(&data).ok_or(Error::Protocol)?;
+        let parsed = account_json::parse(&data);
+        if path.ends_with("/voice-ticket") {
+            for b in &mut data { std::ptr::write_volatile(b, 0); }
+            for b in &mut buf { std::ptr::write_volatile(b, 0); }
+        }
+        let json = parsed.ok_or(Error::Protocol)?;
         if status != 200 { return Err(Error::from_response(status, &json)); }
         Ok(Response { json, cookie: session_cookie })
     }
@@ -268,6 +282,23 @@ pub struct Detail { pub community: Community, pub channels: Vec<Channel> }
 pub struct ChannelKey { pub community: u64, pub channel: u64 }
 
 pub const MESSAGE_LIMIT: usize = 500;
+pub const VOICE_SUBPROTOCOL: &str = "takt.voice.pcmu.v1";
+fn voice_path(key: ChannelKey) -> Result<String, Error> {
+    if !valid_id(key.community) || !valid_id(key.channel) { return Err(Error::InvalidRequest); }
+    Ok(format!("/api/communities/{}/channels/{}/voice",key.community,key.channel))
+}
+pub struct VoiceTicket {
+    origin: Origin,
+    ticket: Secret,
+    pub key: ChannelKey,
+    pub self_id: u64,
+    issued: std::time::Instant,
+}
+mod voice_ws;
+pub use voice_ws::{Incoming as VoiceIncoming, Sender as VoiceSender, connect as voice_connect};
+#[cfg(test)]
+pub use voice_ws::Receiver as VoiceReceiver;
+
 pub const HISTORY_LIMIT: usize = 50;
 
 pub struct Message {
@@ -426,6 +457,18 @@ impl Session {
             if voice { "voice" } else { "text" }, account_json::quote(value)))?;
         if r.get("communityId").and_then(Json::number)!=Some(selected) { return Err(Error::Protocol); }
         Ok(())
+    }
+    pub fn voice_ticket(&self,key:ChannelKey)->Result<VoiceTicket,Error> {
+        let path = format!("{}-ticket", voice_path(key)?);
+        let issued=std::time::Instant::now();
+        let result=request(&self.origin,&path,Some("{}"),Some(&self.token),false)?;
+        let Json::Object(mut object)=result.json else {return Err(Error::Protocol)};
+        let Some(Json::Text(ticket))=object.remove("ticket") else {return Err(Error::Protocol)};
+        let ticket=Secret(ticket);
+        if !valid_token(&ticket.0) || object.get("expiresIn").and_then(Json::number)!=Some(15) {
+            return Err(Error::Protocol)
+        }
+        Ok(VoiceTicket{origin:self.origin.clone(),ticket,key,self_id:self.user.id,issued})
     }
     pub fn messages(&self,key:ChannelKey)->Result<Vec<Message>,Error> {
         history(&self.get(&message_path(key)?)?)
