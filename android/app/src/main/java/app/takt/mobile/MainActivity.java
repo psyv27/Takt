@@ -93,6 +93,33 @@ public final class MainActivity extends Activity {
     private final Runnable visualTick=this::renderVisual;
     private final Runnable visualRefresh=this::paintVisual;
 
+    private enum SocialPane { NONE, FRIENDS, OWN, PERSON, DM }
+    private SocialPane social=SocialPane.NONE;
+    private Runnable socialBack;
+    private static final int AVATAR_RESULT=205;
+    private int pickerEpoch=-1,dmFailures;
+    private boolean avatarPreparing,dmCanSend,dmConflict,dmUnconfirmed;
+    private byte[] pendingAvatar;
+    private SocialData.Profile currentProfile;
+    private FrameLayout socialAvatar;
+    private android.graphics.Bitmap socialBitmap;
+    private Button avatarChoose,avatarSave,avatarClear;
+    private static final class AvatarTile {
+        final SocialData.Profile profile;final FrameLayout host;
+        android.graphics.Bitmap bitmap;boolean failed;
+        AvatarTile(SocialData.Profile profile,FrameLayout host){this.profile=profile;this.host=host;}
+    }
+    private final java.util.List<AvatarTile> avatarTiles=new java.util.ArrayList<>();
+    private boolean avatarTileLoading;
+    private final Runnable visibleAvatars=this::loadVisibleAvatars;
+    private TextView avatarInfo,socialDisplay;
+    private LinearLayout contactRows,conversationRows,lookupRows,dmRows;
+    private Button dmOlder,dmSend;
+    private long dmPeer;
+    private String dmUsername;
+    private SocialData.Window dmWindow;
+    private final Runnable dmPoll=()->dmHistory(0);
+
     private int px(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
     private GradientDrawable shape(int color) {return rounded(color,12);}
     private GradientDrawable rounded(int color,int radius) {
@@ -215,6 +242,7 @@ public final class MainActivity extends Activity {
     }
     private void screen(String title,String action,Runnable run) {screen(title,action,run,0,"");}
     private void screen(String title,String action,Runnable run,long shownVoice,String voiceName) {
+        resetSocial();
         if(callNav.navigate(group,shownVoice,voiceName)) exitVoice();
         navigateVisual(group,shownVoice);
         dismissDialog();
@@ -227,8 +255,8 @@ public final class MainActivity extends Activity {
         boolean catalog=group!=0 && channel==0 && shownVoice==0;
         LinearLayout top=box(LinearLayout.HORIZONTAL);
         top.setBackgroundColor(HEADER);padded(top,12,8);
-        if(run!=null && group!=0){
-            Button back=button(catalog?"‹ Серверы":"☰ Каналы",false,run);
+        if(run!=null){
+            Button back=button(action==null?"‹":action,false,run);
             back.setTextSize(13);padded(back,8,5);add(top,back,0,false);
         }else top.addView(mark(32));
         LinearLayout names=box(LinearLayout.VERTICAL);
@@ -242,7 +270,7 @@ public final class MainActivity extends Activity {
         if(group!=0){
             Button people=button("Люди",false,this::showMembers);people.setTextSize(13);padded(people,7,4);
             people.setContentDescription("Участники сообщества");add(top,people,5,false);
-        }else if(api!=null && userId!=0){
+        }else if(api!=null && userId!=0 && run==null){
             Button settings=button("Профиль",false,this::showProfile);settings.setTextSize(13);add(top,settings,5,false);
         }
         add(root,top,0,false);
@@ -271,6 +299,9 @@ public final class MainActivity extends Activity {
         LinearLayout rail=box(LinearLayout.VERTICAL);rail.setGravity(Gravity.TOP|Gravity.CENTER_HORIZONTAL);padded(rail,5,8);
         Button servers=button("☰",false,this::home);servers.setContentDescription("Все сообщества");
         buttonSurface(servers,CARD,13);rail.addView(servers,new LinearLayout.LayoutParams(px(48),px(48)));
+        Button friends=button("ЛС",false,this::showFriends);
+        friends.setContentDescription("Друзья и личные сообщения");friends.setTextSize(13);padded(friends,1,1);
+        rail.addView(friends,new LinearLayout.LayoutParams(px(48),px(48)));
         boolean current=false;
         for(int i=0;i<communities.length();i++){
             JSONObject item=communities.optJSONObject(i);if(item==null)continue;
@@ -377,17 +408,478 @@ public final class MainActivity extends Activity {
                 .setNegativeButton("Отмена",null)
                 .setNeutralButton("Забыть локально",(d,i)->login("Сеанс на сервере остаётся действительным.")));
     }
-    private void showProfile(){
-        if(api==null || userId==0)return;
-        LinearLayout content=box(LinearLayout.VERTICAL);padded(content,22,8);
-        LinearLayout info=box(LinearLayout.HORIZONTAL);info.addView(avatar(username,userId,48));
-        add(info,label("@"+username,19,WHITE,true),12,true);add(content,info,0,false);
-        add(content,label(api.origin,13,MUTED,false),14,false);
-        add(content,button("Звуковые устройства",false,this::showAudioSettings),10,false);
-        add(content,label("Текст и голос передаются через TLS-сервер. Тексты хранятся на сервере; сквозного шифрования нет. Микрофон включается только вручную.",14,MUTED,false),14,false);
-        showDialog(new AlertDialog.Builder(this).setTitle("Ваш профиль").setView(content)
-                .setNeutralButton("Выйти",(d,i)->logout()).setPositiveButton("Закрыть",null));
+    // Social screens are separate from community membership. Leaving an active
+    // call/share is explicit: never hide recording or remote-control state.
+    private void socialEnter(Runnable next){
+        if(api==null||userId==0)return;
+        Runnable enter=()->{
+            if(callNav.active()!=null||visual!=null||visualJoining||camera!=null){
+                showDialog(new AlertDialog.Builder(this).setTitle("Выйти из звонка?")
+                        .setMessage("Чтобы открыть друзей или профиль, завершится текущий звонок, показ экрана и управление. Вы сможете подключиться снова вручную.")
+                        .setPositiveButton("Завершить и открыть",(d,i)->{exitVoice();exitVisual();next.run();})
+                        .setNegativeButton("Остаться",null));
+            }else next.run();
+        };
+        if(social==SocialPane.DM)leaveDm(enter);
+        else if(channel!=0)leaveText(enter);
+        else enter.run();
     }
+    private void resetSocial(){
+        main.removeCallbacks(dmPoll);main.removeCallbacks(visibleAvatars);
+        for(AvatarTile tile:avatarTiles)releaseTile(tile);
+        avatarTiles.clear();avatarTileLoading=false;
+        social=SocialPane.NONE;socialBack=null;pickerEpoch=-1;
+        avatarPreparing=false;dmCanSend=false;dmConflict=false;dmUnconfirmed=false;dmFailures=0;
+        pendingAvatar=null;currentProfile=null;
+        if(socialAvatar!=null)socialAvatar.removeAllViews();
+        if(socialBitmap!=null)socialBitmap.recycle();
+        socialBitmap=null;socialAvatar=null;avatarChoose=avatarClear=avatarSave=null;avatarInfo=null;socialDisplay=null;
+        contactRows=conversationRows=lookupRows=dmRows=null;
+        dmOlder=dmSend=null;dmPeer=0;dmUsername=null;dmWindow=null;
+    }
+    private void socialScreen(SocialPane pane,String title,Runnable back){
+        group=channel=0;
+        screen(title,"‹",back);
+        social=pane;socialBack=back;
+    }
+    private interface SocialFailure {void accept(Exception error);}
+    private void socialCall(String path,JSONObject data,boolean quiet,Result ok,SocialFailure failed){
+        if(busy||api==null||userId==0||social==SocialPane.NONE)return;
+        busy=true;int ticket=generation;Api conn=api;
+        if(!quiet)note("Загрузка…");
+        worker.execute(()->{
+            try {
+                JSONObject reply=conn.call(path,data);
+                main.post(()->{
+                    if(conn!=api||ticket!=generation)return;
+                    busy=false;
+                    if(!quiet)note("");
+                    try{ok.accept(reply);}
+                    catch(Exception error){if(ticket==generation){if(failed!=null)failed.accept(error);else note(socialProblem(error));}}
+                    if(ticket==generation&&social==SocialPane.FRIENDS)main.post(visibleAvatars);
+                });
+            }catch(Exception error){
+                main.post(()->{
+                    if(sessionLost(conn,error)||conn!=api||ticket!=generation)return;
+                    busy=false;
+                    if(failed!=null)failed.accept(error);else note(socialProblem(error));
+                });
+            }
+        });
+    }
+    private String socialProblem(Exception error){
+        Api.Failure f=error instanceof Api.Failure?(Api.Failure)error:null;
+        if(f==null)return "Не удалось получить ответ. Повторите попытку.";
+        if(f.status==429)return "Слишком много запросов. Попробуйте позже.";
+        if("dm_full".equals(f.code))return "Достигнут лимит личных сообщений. Старая переписка сохранена.";
+        if(f.status==409)return "Состояние изменилось или достигнут лимит. Обновите список.";
+        if(f.status==404)return "Объект недоступен или сервер ещё не поддерживает эту функцию.";
+        if(f.status==403)return "Это действие сейчас недоступно.";
+        if(f.status==400||f.status==413)return "Проверьте введённые данные и размер изображения.";
+        return "Сервер недоступен. Повторите попытку.";
+    }
+    private void showProfile(){socialEnter(()->ownProfile(this::home));}
+    private FrameLayout avatarFrame(String name,long id){return avatarFrame(name,id,84);}
+    private FrameLayout avatarFrame(String name,long id,int size){
+        FrameLayout frame=new FrameLayout(this);
+        frame.setLayoutParams(new LinearLayout.LayoutParams(px(size),px(size)));
+        frame.setBackground(rounded(CARD,size/2));frame.setClipToOutline(true);
+        View initial=avatar(name,id,size);frame.addView(initial,new FrameLayout.LayoutParams(-1,-1));
+        frame.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        return frame;
+    }
+    private void paintAvatar(byte[] bytes){
+        if(socialAvatar==null||currentProfile==null)return;
+        socialAvatar.removeAllViews();
+        if(socialBitmap!=null){socialBitmap.recycle();socialBitmap=null;}
+        if(bytes!=null){
+            try{socialBitmap=AvatarPicker.bitmap(bytes);}catch(RuntimeException ignored){}
+        }
+        if(socialBitmap==null){
+            socialAvatar.addView(avatar(currentProfile.displayName,currentProfile.id,84),new FrameLayout.LayoutParams(-1,-1));
+        }else{
+            ImageView image=new ImageView(this);image.setScaleType(ImageView.ScaleType.CENTER_CROP);image.setImageBitmap(socialBitmap);
+            socialAvatar.addView(image,new FrameLayout.LayoutParams(-1,-1));
+        }
+    }
+    private void loadAvatar(SocialData.Profile profile){
+        if(!profile.avatar)return;
+        int epoch=generation;Api conn=api;
+        worker.execute(()->{
+            try{
+                byte[] bytes=conn.avatar(profile.id);
+                main.post(()->{
+                    if(conn==api&&epoch==generation&&currentProfile!=null&&currentProfile.id==profile.id&&
+                            currentProfile.version==profile.version&&pendingAvatar==null&&!avatarPreparing)paintAvatar(bytes);
+                });
+            }catch(Exception e){main.post(()->sessionLost(conn,e));}
+        });
+    }
+    private void releaseTile(AvatarTile tile){
+        if(tile.bitmap==null)return;
+        tile.host.removeAllViews();
+        tile.bitmap.recycle();tile.bitmap=null;
+        tile.host.addView(avatar(tile.profile.displayName,tile.profile.id,42),new FrameLayout.LayoutParams(-1,-1));
+    }
+    private boolean tileVisible(AvatarTile tile){
+        return tile.host.isAttachedToWindow()&&tile.host.getGlobalVisibleRect(new android.graphics.Rect());
+    }
+    private void loadVisibleAvatars(){
+        if(social!=SocialPane.FRIENDS||!visible||busy||avatarTileLoading)return;
+        AvatarTile choose=null;int loaded=0;
+        for(AvatarTile tile:avatarTiles){
+            if(!tileVisible(tile)){releaseTile(tile);continue;}
+            if(tile.bitmap!=null)loaded++;
+            else if(choose==null&&!tile.failed)choose=tile;
+        }
+        if(choose==null||loaded>=12)return;
+        final AvatarTile tile=choose;final int epoch=generation;final Api conn=api;
+        avatarTileLoading=true;
+        worker.execute(()->{
+            try{
+                byte[] bytes=conn.avatar(tile.profile.id);
+                main.post(()->{
+                    if(epoch!=generation||conn!=api)return;
+                    avatarTileLoading=false;
+                    if(tileVisible(tile)){
+                        try{tile.bitmap=AvatarPicker.bitmap(bytes);}catch(RuntimeException ignored){}
+                        if(tile.bitmap!=null){
+                            tile.host.removeAllViews();ImageView image=new ImageView(this);
+                            image.setScaleType(ImageView.ScaleType.CENTER_CROP);image.setImageBitmap(tile.bitmap);
+                            tile.host.addView(image,new FrameLayout.LayoutParams(-1,-1));
+                        }else tile.failed=true;
+                    }
+                    main.post(visibleAvatars);
+                });
+            }catch(Exception e){main.post(()->{
+                if(sessionLost(conn,e)||epoch!=generation||conn!=api)return;
+                avatarTileLoading=false;tile.failed=true;main.post(visibleAvatars);
+            });}
+        });
+    }
+    private LinearLayout socialIdentity(String name,long id,String handle){
+        LinearLayout row=box(LinearLayout.HORIZONTAL);
+        socialAvatar=avatarFrame(name,id);row.addView(socialAvatar);
+        LinearLayout labels=box(LinearLayout.VERTICAL);
+        socialDisplay=label(name,22,WHITE,true);add(labels,socialDisplay,0,false);add(labels,label("@"+handle,14,LAVENDER,false),5,false);
+        add(row,labels,12,true);return row;
+    }
+    private void ownProfile(Runnable back){
+        socialScreen(SocialPane.OWN,"Мой профиль",back);
+        LinearLayout profileCard=card(CARD);add(profileCard,socialIdentity(username,userId,username),0,false);
+        EditText display=field("Отображаемое имя",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        EditText about=field("О себе",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        add(profileCard,label("Имя до 64 символов. Пустое поле — имя аккаунта.",13,MUTED,false),12,false);
+        add(profileCard,display,5,false);add(profileCard,label("О себе · до 160 символов",13,MUTED,false),10,false);add(profileCard,about,5,false);
+        Button save=button("Сохранить профиль",true,()->{
+            if(busy||currentProfile==null)return;
+            String name=display.getText().toString(),bio=about.getText().toString();
+            if(!SocialData.validProfileText(name,64)||!SocialData.validProfileText(bio,160)){
+                note("Имя до 64, описание до 160 символов, без переноса строки.");return;
+            }
+            socialCall("action",object("action","profile.update","displayName",name,"about",bio),false,r->{
+                SocialData.Profile fresh=SocialData.profile(r,userId);
+                // Identity is stable and only own display fields change.
+                if(!fresh.username.equals(username))throw new java.io.IOException("profile");
+                currentProfile=fresh;socialDisplay.setText(fresh.displayName);display.setText(fresh.displayName);about.setText(fresh.about);
+                note("Профиль сохранён.");
+            },null);
+        });
+        add(profileCard,save,12,false);add(page,profileCard,0,false);
+        LinearLayout images=card(CARD);section(images,"Аватар");avatarInfo=label("Квадратное фото 128 × 128. Отправляется только после сохранения.",13,MUTED,false);
+        add(images,avatarInfo,4,false);
+        avatarChoose=button("Выбрать изображение",false,this::pickAvatar);avatarSave=button("Сохранить аватар",true,()->uploadAvatar(false));
+        avatarClear=button("Удалить аватар",false,()->showDialog(new AlertDialog.Builder(this).setTitle("Удалить аватар?")
+                .setPositiveButton("Удалить",(d,i)->uploadAvatar(true)).setNegativeButton("Отмена",null)));
+        add(images,avatarChoose,8,false);add(images,avatarSave,5,false);add(images,avatarClear,5,false);add(page,images,12,false);
+        display.setEnabled(false);about.setEnabled(false);save.setEnabled(false);refreshAvatarButtons();
+        add(page,button("Настройки звука",false,this::showAudioSettings),16,false);
+        add(page,label("Сервис аккаунтов: "+api.origin,13,MUTED,false),8,false);
+        add(page,button("Выйти из аккаунта",false,this::logout),10,false);
+        socialCall("profile",null,false,r->{
+            SocialData.Profile fresh=SocialData.profile(r,userId);
+            if(!fresh.username.equals(username))throw new java.io.IOException("profile");
+            currentProfile=fresh;socialDisplay.setText(fresh.displayName);display.setText(fresh.displayName);about.setText(fresh.about);
+            display.setEnabled(true);about.setEnabled(true);save.setEnabled(true);
+            paintAvatar(null);refreshAvatarButtons();loadAvatar(fresh);
+        },e->note(socialProblem(e)));
+    }
+    private void refreshAvatarButtons(){
+        if(avatarChoose==null)return;
+        boolean allowed=currentProfile!=null&&!avatarPreparing&&!busy;
+        avatarChoose.setEnabled(allowed);avatarSave.setEnabled(allowed&&pendingAvatar!=null);
+        avatarClear.setEnabled(allowed&&currentProfile.avatar);
+        avatarInfo.setText(avatarPreparing?"Подготовка безопасной копии…":pendingAvatar!=null?
+                "Предпросмотр. Нажмите «Сохранить аватар», чтобы отправить.":"Фото 128 × 128, без исходных метаданных.");
+    }
+    private void pickAvatar(){
+        if(social!=SocialPane.OWN||busy||avatarPreparing||currentProfile==null)return;
+        pickerEpoch=generation;
+        android.content.Intent choose=new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT);
+        choose.addCategory(android.content.Intent.CATEGORY_OPENABLE);choose.setType("image/*");
+        choose.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try{startActivityForResult(choose,AVATAR_RESULT);}catch(android.content.ActivityNotFoundException e){pickerEpoch=-1;note("Системный выбор изображения недоступен.");}
+    }
+    private void avatarResult(int result,android.content.Intent data){
+        int epoch=pickerEpoch;pickerEpoch=-1;
+        if(epoch!=generation||social!=SocialPane.OWN||currentProfile==null||result!=RESULT_OK||data==null)return;
+        android.net.Uri uri=data.getData();
+        if(uri==null||!"content".equals(uri.getScheme())){note("Выберите локальное изображение.");return;}
+        avatarPreparing=true;refreshAvatarButtons();
+        worker.execute(()->{
+            try{
+                byte[] jpeg=AvatarPicker.prepare(getContentResolver(),uri);
+                main.post(()->{
+                    if(epoch!=generation||social!=SocialPane.OWN)return;
+                    avatarPreparing=false;pendingAvatar=jpeg;paintAvatar(jpeg);refreshAvatarButtons();note("");
+                });
+            }catch(Exception e){main.post(()->{
+                if(epoch!=generation||social!=SocialPane.OWN)return;
+                avatarPreparing=false;refreshAvatarButtons();note("Не удалось открыть изображение. Выберите фото до 8 МБ.");
+            });}
+        });
+    }
+    private void uploadAvatar(boolean clear){
+        if(currentProfile==null||busy||avatarPreparing||!clear&&pendingAvatar==null)return;
+        byte[] image=clear?null:pendingAvatar;
+        socialCall("profile/avatar",object("jpeg",clear?JSONObject.NULL:AvatarImage.base64(image)),false,r->{
+            SocialData.Profile fresh=SocialData.profile(r,userId);
+            if(!fresh.username.equals(username)||fresh.avatar==clear)throw new java.io.IOException("avatar");
+            currentProfile=fresh;pendingAvatar=null;paintAvatar(image);refreshAvatarButtons();note(clear?"Аватар удалён.":"Аватар сохранён.");
+        },e->{refreshAvatarButtons();note(socialProblem(e));});
+        refreshAvatarButtons();
+    }
+    private void showFriends(){socialEnter(this::friendsPane);}
+    private void friendsPane(){
+        socialScreen(SocialPane.FRIENDS,"Друзья и сообщения",this::home);
+        scroll.setOnScrollChangeListener((v,x,y,oldX,oldY)->{main.removeCallbacks(visibleAvatars);main.postDelayed(visibleAvatars,160);});
+        LinearLayout intro=card(CARD);
+        add(intro,label("Связь с близкими",20,WHITE,true),0,false);
+        add(intro,label("Добавьте друга по точному @имени. Личные сообщения доступны после принятия запроса.",14,MUTED,false),6,false);
+        EditText exact=field("@username",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        exact.setMaxLines(1);add(intro,exact,12,false);
+        add(intro,button("Найти",true,()->{
+            if(busy)return;
+            String name=exact.getText().toString().trim();if(name.startsWith("@"))name=name.substring(1);
+            if(!SocialData.username(name)){note("Введите точное имя: 3–32 латинских буквы, цифры или _.");return;}
+            final String query=name;lookupRows.removeAllViews();
+            hideCatalogKeyboard(exact);
+            socialCall("contacts/lookup",object("username",query),false,r->{
+                lookupRows.removeAllViews();add(lookupRows,contactCard(SocialData.lookup(r,query,userId)),0,false);
+            },e->{lookupRows.removeAllViews();note(socialProblem(e));});
+        }),8,false);
+        lookupRows=box(LinearLayout.VERTICAL);add(intro,lookupRows,10,false);
+        add(page,intro,0,false);
+        LinearLayout options=box(LinearLayout.HORIZONTAL);
+        add(options,button("Мой профиль",false,()->ownProfile(this::friendsPane)),0,true);
+        add(options,button("Обновить",false,()->{if(!busy)friendsPane();}),6,true);add(page,options,10,false);
+        section(page,"ДРУЗЬЯ И ЗАПРОСЫ");
+        contactRows=box(LinearLayout.VERTICAL);add(page,contactRows,0,false);
+        add(contactRows,label("Загрузка…",14,MUTED,false),10,false);
+        section(page,"ЛИЧНЫЕ СООБЩЕНИЯ");
+        conversationRows=box(LinearLayout.VERTICAL);add(page,conversationRows,0,false);
+        add(conversationRows,label("Загрузка…",14,MUTED,false),10,false);
+        add(page,label("Личные сообщения: TLS, история доступна серверу. Нет сквозного шифрования или отметок о прочтении.",12,MUTED,false),16,false);
+        socialCall("contacts",null,false,r->{
+            renderContacts(SocialData.contacts(r,userId));loadConversations();
+        },e->{
+            contactRows.removeAllViews();add(contactRows,label("Список недоступен. Нажмите «Обновить».",14,MUTED,false),8,false);
+            loadConversations();
+        });
+    }
+    private void renderContacts(java.util.List<SocialData.Contact> contacts){
+        contactRows.removeAllViews();
+        if(contacts.isEmpty()){add(contactRows,label("Пока нет друзей или запросов.",14,MUTED,false),10,false);return;}
+        String[] states={"friend","incoming","outgoing","blocked"};
+        String[] titles={"Друзья","Входящие запросы","Отправленные запросы","Заблокированные"};
+        for(int i=0;i<states.length;i++){
+            boolean header=false;for(SocialData.Contact c:contacts){
+                if(!c.relation.equals(states[i]))continue;
+                if(!header){section(contactRows,titles[i]);header=true;}
+                add(contactRows,contactCard(c),8,false);
+            }
+        }
+    }
+    private void loadConversations(){
+        socialCall("dms",null,false,r->{
+            java.util.List<SocialData.Conversation> rows=SocialData.conversations(r,userId);
+            conversationRows.removeAllViews();
+            if(rows.isEmpty())add(conversationRows,label("Нет переписок. Начните с добавления друга.",14,MUTED,false),8,false);
+            for(SocialData.Conversation c:rows){
+                if(!c.canSend&&!c.hasMessages)continue;
+                LinearLayout item=card(CARD);
+                add(item,memberRow(c.username,c.id,c.canSend?"Личные сообщения":"История · только чтение",false),0,false);
+                add(item,button("Открыть переписку",c.canSend,()->openDm(c.id,c.username)),6,false);
+                add(conversationRows,item,8,false);
+            }
+            scroll.post(visibleAvatars);
+        },e->{
+            conversationRows.removeAllViews();add(conversationRows,label("Переписки недоступны.",14,MUTED,false),8,false);note(socialProblem(e));
+        });
+    }
+    private LinearLayout contactCard(SocialData.Contact c){
+        LinearLayout card=card(CARD);
+        LinearLayout identity=box(LinearLayout.HORIZONTAL);
+        if(c.profile!=null&&c.profile.avatar&&c.relation.equals("friend")){
+            FrameLayout frame=avatarFrame(c.name(),c.id,42);identity.addView(frame);
+            avatarTiles.add(new AvatarTile(c.profile,frame));
+        }else identity.addView(avatar(c.name(),c.id,42));
+        LinearLayout names=box(LinearLayout.VERTICAL);
+        add(names,label(c.name(),16,WHITE,true),0,false);
+        add(names,label("@"+c.username,13,LAVENDER,false),4,false);add(identity,names,10,true);add(card,identity,0,false);
+        switch(c.relation){
+            case "friend":
+                add(card,button("Написать",true,()->openDm(c.id,c.username)),10,false);
+                add(card,button("Профиль",false,()->personPane(c)),5,false);
+                add(card,button("Удалить из друзей",false,()->confirmContact(c,"remove")),5,false);break;
+            case "incoming":
+                add(card,button("Принять запрос",true,()->contactAction(c,"accept")),8,false);
+                add(card,button("Отклонить",false,()->contactAction(c,"decline")),5,false);break;
+            case "outgoing":
+                add(card,label("Запрос отправлен, ждём подтверждения.",13,MUTED,false),6,false);
+                add(card,button("Отменить запрос",false,()->contactAction(c,"cancel")),6,false);break;
+            case "blocked":
+                add(card,button("Разблокировать",false,()->contactAction(c,"unblock")),8,false);break;
+            default:
+                add(card,button("Отправить запрос в друзья",true,()->contactAction(c,"request")),8,false);
+        }
+        if(!c.relation.equals("blocked"))add(card,button("Заблокировать",false,()->confirmContact(c,"block")),5,false);
+        return card;
+    }
+    private void confirmContact(SocialData.Contact c,String action){
+        if(busy)return;
+        showDialog(new AlertDialog.Builder(this)
+                .setTitle((action.equals("block")?"Заблокировать @":"Удалить из друзей @")+c.username+"?")
+                .setMessage("Новые личные сообщения будут недоступны. Существующая переписка останется только для чтения.")
+                .setPositiveButton(action.equals("block")?"Заблокировать":"Удалить",(d,i)->contactAction(c,action))
+                .setNegativeButton("Отмена",null));
+    }
+    private void contactAction(SocialData.Contact c,String action){
+        if(busy)return;
+        JSONObject body=(action.equals("request")||action.equals("block"))?
+                object("action","contact."+action,"username",c.username):object("action","contact."+action,"userId",c.id);
+        socialCall("action",body,false,r->{
+            if(!SocialData.bool(r,"ok"))throw new java.io.IOException("contact");
+            friendsPane();
+        },e->note(socialProblem(e)));
+    }
+    private void personPane(SocialData.Contact c){
+        if(!c.relation.equals("friend"))return;
+        socialScreen(SocialPane.PERSON,"Профиль",this::friendsPane);
+        socialCall("profiles/"+c.id,null,false,r->{
+            SocialData.Profile p=SocialData.profile(r,c.id);
+            if(!p.username.equals(c.username))throw new java.io.IOException("profile");
+            currentProfile=p;
+            LinearLayout card=card(CARD);add(card,socialIdentity(p.displayName,p.id,p.username),0,false);
+            if(!p.about.isEmpty())add(card,label(p.about,15,WHITE,false),14,false);
+            add(card,button("Личное сообщение",true,()->openDm(p.id,p.username)),16,false);add(page,card,0,false);loadAvatar(p);
+        },e->note(socialProblem(e)));
+    }
+    private void openDm(long peer,String handle){
+        if(peer==userId||peer<=0||peer>VoiceWire.MAX_ID||!SocialData.username(handle))return;
+        socialScreen(SocialPane.DM,"@"+handle,()->leaveDm(this::friendsPane));
+        dmPeer=peer;dmUsername=handle;dmWindow=new SocialData.Window();
+        LinearLayout header=card(CARD);add(header,memberRow(handle,peer,"Личная переписка",false),0,false);
+        add(header,label("TLS · история хранится на сервере",12,MUTED,false),6,false);add(page,header,0,false);
+        dmOlder=button("Загрузить предыдущие сообщения",false,()->{
+            if(dmWindow!=null&&dmWindow.more&&dmWindow.first()>0)dmHistory(dmWindow.first());
+        });dmOlder.setVisibility(View.GONE);add(page,dmOlder,8,false);
+        dmRows=box(LinearLayout.VERTICAL);add(page,dmRows,8,false);
+        LinearLayout row=box(LinearLayout.HORIZONTAL);row.setBackground(shape(SELECT));padded(row,7,5);
+        compose=field("Личное сообщение",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        compose.setSingleLine(false);compose.setMaxLines(4);compose.setEnabled(false);
+        dmSend=button("Отправить",true,this::dmPost);dmSend.setEnabled(false);
+        compose.addTextChangedListener(new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+            public void onTextChanged(CharSequence s,int start,int before,int count){}
+            public void afterTextChanged(android.text.Editable s){
+                if(!sending&&!draft.matches(s.toString())){dmConflict=false;dmUnconfirmed=false;}
+                paintDmControls();
+            }
+        });
+        add(row,compose,0,true);add(row,dmSend,6,false);panel(root,row,9,3,false);
+        dmHistory(0);
+    }
+    private void paintDmControls(){
+        if(social!=SocialPane.DM||dmSend==null||dmOlder==null||dmWindow==null||compose==null)return;
+        compose.setEnabled(dmCanSend&&!sending);
+        compose.setHint(dmCanSend?"Личное сообщение":"Только чтение");
+        dmSend.setText(sending?"Отправка…":"Отправить");
+        dmSend.setEnabled(dmCanSend&&!sending&&!busy&&!dmConflict&&Protocol.validText(compose.getText().toString().replace("\r\n","\n")));
+        dmOlder.setVisibility(dmWindow.more?View.VISIBLE:View.GONE);dmOlder.setEnabled(!busy&&!sending);
+    }
+    private void dmSchedule(){
+        main.removeCallbacks(dmPoll);
+        if(social==SocialPane.DM&&visible&&!busy&&!sending)main.postDelayed(dmPoll,Math.min(60000,5000L<<Math.min(4,dmFailures)));
+    }
+    private void dmHistory(long before){
+        if(social!=SocialPane.DM||!visible||busy||sending||dmWindow==null)return;
+        main.removeCallbacks(dmPoll);
+        long peer=dmPeer;int position=scroll.getScrollY(),height=page.getHeight();
+        boolean bottom=height<=position+scroll.getHeight()+px(80);
+        socialCall(SocialData.path(peer,before),null,before==0&&dmWindow.initialized,r->{
+            SocialData.History h=new SocialData.History(r,userId,peer,before);
+            boolean first=!dmWindow.initialized;
+            boolean changed=dmWindow.add(h,before>0);
+            dmCanSend=dmWindow.canSend;dmFailures=0;
+            if(changed){
+                renderDm();
+                ScrollView current=scroll;LinearLayout currentPage=page;
+                current.post(()->{
+                    if(current!=scroll||social!=SocialPane.DM)return;
+                    if(before>0)current.scrollTo(0,position+Math.max(0,currentPage.getHeight()-height));
+                    else if(first||bottom)current.fullScroll(View.FOCUS_DOWN);
+                });
+            }
+            if(!dmCanSend)note("История доступна только для чтения. Отправлять сообщения могут только друзья.");
+            else if(!dmConflict&&!dmUnconfirmed)note("");
+            paintDmControls();dmSchedule();
+        },e->{
+            if(e instanceof Api.Failure&&(((Api.Failure)e).status==403||((Api.Failure)e).status==404)){
+                friendsPane();note("Эта переписка больше недоступна.");return;
+            }
+            dmCanSend=false;dmFailures=Math.min(4,dmFailures+1);
+            note(socialProblem(e));paintDmControls();dmSchedule();
+        });
+        paintDmControls();
+    }
+    private void renderDm(){
+        dmRows.removeAllViews();
+        if(dmWindow.rows.isEmpty()){
+            add(dmRows,label("Пока нет сообщений",17,MUTED,true),16,false);return;
+        }
+        for(SocialData.Message m:dmWindow.rows.values()){
+            LinearLayout bubble=card(m.sender==userId?SELECT:CARD);
+            String when=DateFormat.getDateTimeInstance(DateFormat.SHORT,DateFormat.SHORT).format(new Date(m.created*1000L));
+            TextView by=label("@"+m.username+"  ·  "+when,12,LAVENDER,true);add(bubble,by,0,false);
+            TextView text=label(m.text,16,WHITE,false);text.setTextIsSelectable(true);add(bubble,text,6,false);
+            add(dmRows,bubble,8,false);
+        }
+    }
+    private void dmPost(){
+        if(social!=SocialPane.DM||busy||sending||!dmCanSend||dmConflict)return;
+        String text=compose.getText().toString().replace("\r\n","\n");
+        if(!Protocol.validText(text)){note("Введите сообщение от 1 до 500 символов.");return;}
+        main.removeCallbacks(dmPoll);sending=true;paintDmControls();long peer=dmPeer;
+        socialCall("action",object("action","dm.send","userId",peer,"text",text,"clientNonce",draft.nonceFor(text)),false,r->{
+            SocialData.sent(r,userId,peer,text);
+            sending=false;draft.clear();compose.setText("");dmConflict=false;dmUnconfirmed=false;paintDmControls();dmHistory(0);
+        },e->{
+            sending=false;Api.Failure f=e instanceof Api.Failure?(Api.Failure)e:null;
+            dmConflict=f!=null&&f.status==409;dmUnconfirmed=!dmConflict;
+            if(f!=null&&(f.status==403||f.status==404)){dmCanSend=false;paintDmControls();dmHistory(0);return;}
+            note(dmConflict?socialProblem(e):"Отправка не подтверждена. Повторите с тем же текстом, чтобы не создать дубликат.");
+            paintDmControls();dmSchedule();
+        });
+    }
+    private void leaveDm(Runnable next){
+        if(sending){note("Дождитесь подтверждения отправки.");return;}
+        if(compose!=null&&compose.length()>0){
+            int epoch=generation;showDialog(new AlertDialog.Builder(this).setMessage("Выйти из переписки и убрать черновик?")
+                    .setPositiveButton("Выйти",(d,i)->{if(epoch==generation)next.run();}).setNegativeButton("Остаться",null));
+        }else next.run();
+    }
+
     private static final class CatalogPane {
         final EditText input;final Button clear;final TextView counts;final LinearLayout rows;
         CatalogPane(EditText input,Button clear,TextView counts,LinearLayout rows){
@@ -494,7 +986,8 @@ public final class MainActivity extends Activity {
         LinearLayout tools=box(LinearLayout.HORIZONTAL);
         add(tools,button("+ Создать",true,()->groupDialog(false)),0,true);
         add(tools,button("Вступить",false,()->groupDialog(true)),8,true);
-        add(intro,tools,14,false);add(page,intro,0,false);
+        add(intro,tools,14,false);
+        add(intro,button("Друзья и личные сообщения",true,this::showFriends),10,false);add(page,intro,0,false);
         section(page,"СООБЩЕСТВА");
         CatalogPane catalog=catalogPane("Поиск сообщества по названию");
         add(page,button("Обновить список",false,this::home),14,false);
@@ -989,6 +1482,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int code,int result,android.content.Intent data){
         super.onActivityResult(code,result,data);
+        if(code==AVATAR_RESULT){avatarResult(result,data);return;}
         if(code!=SCREEN_RESULT)return;
         MediaSession requested=screenConsent;screenConsent=null;
         if(result!=RESULT_OK||data==null||requested==null||visual!=requested||!requested.ready()){
@@ -1534,6 +2028,8 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         visible=true;paintVisual();
+        if(social==SocialPane.DM&&!busy)dmHistory(0);
+        if(social==SocialPane.FRIENDS)main.post(visibleAvatars);
         if (channel!=0 && !busy) {
             if (failures>0) schedule(); else history();
         }
@@ -1546,7 +2042,7 @@ public final class MainActivity extends Activity {
         }
     }
     @Override protected void onPause() {
-        visible=false;
+        visible=false;main.removeCallbacks(dmPoll);main.removeCallbacks(visibleAvatars);
         if(visual!=null){visual.watch(0);stopCamera();}
         clearImage();main.removeCallbacks(visualTick);
         if(screenConsent==null&&!visualPermission&&!ProjectionService.sharing(visual))exitVisual();
@@ -1566,13 +2062,14 @@ public final class MainActivity extends Activity {
         } else next.run();
     }
     @Override public void onBackPressed() {
+        if(social!=SocialPane.NONE&&socialBack!=null){socialBack.run();return;}
         if(channel!=0)leaveText(()->channels(group,groupName));
         else if(callNav.showingVoice())channels(group,groupName);
         else if(group!=0)home();
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {
-        saveSoundNow();exitVisual();exitVoice();dismissDialog();
+        saveSoundNow();exitVisual();exitVoice();dismissDialog();resetSocial();
         generation++;
         main.removeCallbacksAndMessages(null);
         worker.shutdownNow();

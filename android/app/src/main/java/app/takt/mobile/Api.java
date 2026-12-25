@@ -66,6 +66,24 @@ final class Api {
         if(!(ticket instanceof String)||!((String)ticket).matches("[A-Za-z0-9_-]{43}"))throw new IOException("ticket protocol");
         return new MediaTicket((String)ticket,version);
     }
+    byte[] avatar(long userId) throws Exception {
+        if(userId<1||userId>VoiceWire.MAX_ID)throw new IllegalArgumentException();
+        if(cookie==null)throw new Failure(401,"session");
+        HttpsURLConnection c=(HttpsURLConnection)new URL(origin+"/api/profiles/"+userId+"/avatar").openConnection();
+        try{
+            c.setConnectTimeout(6000);c.setReadTimeout(10000);
+            c.setInstanceFollowRedirects(false);c.setUseCaches(false);
+            c.setRequestProperty("Accept","image/jpeg");
+            c.setRequestProperty("Cookie",cookie);
+            int code=c.getResponseCode();
+            if(code==401)cookie=null;
+            if(code!=200)throw new Failure(code,"avatar");
+            String type=c.getContentType();
+            if(type==null||!"image/jpeg".equalsIgnoreCase(type.split(";")[0].trim()))throw new IOException("avatar protocol");
+            if(c.getContentLengthLong()>AvatarImage.MAX_JPEG)throw new IOException("avatar size");
+            try(InputStream in=c.getInputStream()){return AvatarImage.checked(AvatarImage.read(in,AvatarImage.MAX_JPEG));}
+        }finally{c.disconnect();}
+    }
     JSONObject call(String path, JSONObject body) throws Exception {
         boolean auth = path.equals("login") || path.equals("register");
         if (!auth && cookie == null) throw new Failure(401, "session");
@@ -84,7 +102,7 @@ final class Api {
                 c.setRequestProperty("X-Takt", "1");
                 c.setRequestProperty("Content-Type", "application/json");
                 byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
-                if (bytes.length > 4096) throw new Failure(413, "large");
+                if (bytes.length > ("profile/avatar".equals(path) ? 45*1024 : 4096)) throw new Failure(413, "large");
                 c.setFixedLengthStreamingMode(bytes.length);
                 try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
                 finally { java.util.Arrays.fill(bytes, (byte)0); }
