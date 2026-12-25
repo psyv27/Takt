@@ -8,8 +8,9 @@ android {
         applicationId 'app.takt.mobile'
         minSdk 29
         targetSdk 35
-        versionCode 1
-        versionName '0.1.0-alpha.1'
+        def buildNumber = providers.environmentVariable('GITHUB_RUN_NUMBER').orElse('0').get().toInteger()
+        versionCode 1 + buildNumber
+        versionName "0.1.0-alpha.1+${buildNumber}"
     }
     buildTypes {
         debug { applicationIdSuffix '.debug' }

@@ -1,0 +1,144 @@
+name: Takt releases
+on:
+  push:
+    branches: [main, feature/accounts-v1]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test and build Windows x64
+        shell: pwsh
+        run: |
+          rustup default stable
+          if ($LASTEXITCODE) { throw 'Rust setup failed' }
+          cargo test --locked --release -- --test-threads=1
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+          cargo build --release --locked --bin takt
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          Copy-Item target/release/takt.exe Takt-Windows-x64.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: Takt-Windows-x64.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  accounts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: node --check accounts/public/app.js && node --check accounts/public/sw.js
+      - run: node --test accounts/*.test.mjs integration/*.test.mjs
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Prepare SDK
+        run: sdkmanager "platforms;android-35" "build-tools;34.0.0" "build-tools;35.0.0"
+      - name: Test and build APK
+        working-directory: android
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleRelease :app:lintRelease
+      - name: Sign and verify APK
+        env:
+          KEYSTORE: ${{ secrets.TAKT_ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.TAKT_ANDROID_STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.TAKT_ANDROID_KEY_PASSWORD }}
+          ALIAS: ${{ secrets.TAKT_ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ks="$RUNNER_TEMP/takt-signing.jks"
+          trap 'rm -f "$ks"' EXIT
+          if [[ -z "$KEYSTORE$STORE_PASS$KEY_PASS$ALIAS" ]]; then
+            ALIAS=preview
+            export STORE_PASS="$(openssl rand -hex 24)"
+            export KEY_PASS="$STORE_PASS"
+            keytool -genkeypair -storetype PKCS12 -keystore "$ks" -alias "$ALIAS" -keyalg RSA -keysize 3072 -validity 3650 -dname "CN=Takt Preview" -storepass:env STORE_PASS -keypass:env KEY_PASS
+            echo 'Preview signing key. Updating an earlier APK may require uninstalling it first, which clears local app data.' > signing.txt
+          else
+            : "${KEYSTORE:?}" "${ALIAS:?}" "${STORE_PASS:?}" "${KEY_PASS:?}"
+            printf '%s' "$KEYSTORE" | base64 --decode > "$ks"
+            echo 'Signed with the configured Takt Android key.' > signing.txt
+          fi
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$signer" sign --ks "$ks" --ks-key-alias "$ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out Takt-Android.apk android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$signer" verify --print-certs Takt-Android.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: |
+            Takt-Android.apk
+            signing.txt
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [accounts, android, windows]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/accounts-v1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows
+      - uses: actions/download-artifact@v8
+        with:
+          name: android
+      - name: Publish both clients together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="build-$GITHUB_RUN_NUMBER-${GITHUB_SHA:0:8}"
+          test -s Takt-Android.apk && test -s Takt-Windows-x64.exe
+          sha256sum Takt-Android.apk Takt-Windows-x64.exe > SHA256SUMS.txt
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag"
+          {
+            echo "**[Download for Windows x64]($base/Takt-Windows-x64.exe) · [Download for Android]($base/Takt-Android.apk)**"
+            echo
+            echo "Windows 10/11 x64: run the portable EXE. It is unsigned."
+            echo
+            echo "Android 10+: open the APK to install. $(cat signing.txt)"
+            echo
+            echo "Alpha build from $GITHUB_REF_NAME at $GITHUB_SHA. Community chat requires an Accounts server with a trusted HTTPS certificate. The server can read community messages."
+          } > notes.md
+          if gh release view "$tag" --json isDraft --jq .isDraft > draft; then
+            if grep -qx false draft; then exit 0; fi
+            gh release upload "$tag" Takt-Windows-x64.exe Takt-Android.apk SHA256SUMS.txt --clobber
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Takt · Build $GITHUB_RUN_NUMBER" --notes-file notes.md Takt-Windows-x64.exe Takt-Android.apk SHA256SUMS.txt
+          fi
+          latest=true
+          current=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$current" != "$GITHUB_SHA" ]]; then latest=false; fi
+          gh release edit "$tag" --notes-file notes.md --draft=false --latest="$latest"
