@@ -57,14 +57,32 @@ try {
     # never disable TLS/hostname checks. Remove it in finally even on failure.
     $store=[System.Security.Cryptography.X509Certificates.X509Store]::new(
         [System.Security.Cryptography.X509Certificates.StoreName]::Root,
-        [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser)
+        [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine)
     $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
     if(@($store.Certificates | Where-Object Thumbprint -eq $trustCert.Thumbprint).Count){throw 'Temporary CA already existed'}
     # Mark our add attempt before calling Add; cleanup can remove a partially
     # added copy even if Add itself fails.
     $installed=$true
-    $store.Add($trustCert)
+    # The hosted runner is disposable and administrative. A machine store
+    # import via its built-in certutil avoids the CurrentUser trust prompt;
+    # bound it so an unexpected dialog cannot block CI indefinitely.
+    Write-Host 'CI fixture: created temporary loopback certificate.'
+    $cer=Join-Path $dir 'root.cer'
+    [IO.File]::WriteAllBytes($cer,$trustCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+    $certutil=(Get-Command certutil.exe -ErrorAction Stop).Source
+    $ci=[Diagnostics.ProcessStartInfo]::new($certutil)
+    $ci.UseShellExecute=$false;$ci.CreateNoWindow=$true
+    foreach($arg in @('-f','-addstore','Root',$cer)){$ci.ArgumentList.Add($arg)}
+    $install=[Diagnostics.Process]::Start($ci)
+    try{
+        if(!$install.WaitForExit(20000)){$install.Kill($true);$install.WaitForExit();throw 'Temporary hosted-runner CA import timed out'}
+        if($install.ExitCode){throw 'Temporary hosted-runner CA import failed'}
+    }finally{$install.Dispose()}
+    # Reopen to observe the separate certutil process's exact store change.
+    $store.Close()
+    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
     if(@($store.Certificates | Where-Object Thumbprint -eq $trustCert.Thumbprint).Count -ne 1){throw 'Temporary CA installation failed'}
+    Write-Host 'CI fixture: trusted temporary public CA on disposable runner only.'
 
     $node=(Get-Command node.exe -ErrorAction Stop).Source
     $info=[Diagnostics.ProcessStartInfo]::new($node)
@@ -90,8 +108,19 @@ try {
     $env:TAKT_VOICE_TEST_USER_B=$state.b.username
     $env:TAKT_VOICE_TEST_PASSWORD_B=$state.b.password
     # Actual production WinHTTP client, trusted TLS, synthetic PCMU only.
-    cargo test --release --locked --bin takt isolated_winhttp_voice_ticket_and_synthetic_wire_roundtrip -- --ignored --test-threads=1
-    if($LASTEXITCODE){throw 'Native WinHTTP voice fixture test failed'}
+    # Bound the child test so a native driver/socket cannot hold trust open.
+    Write-Host 'CI fixture: local Accounts fixture ready; starting native WinHTTP test.'
+    $cargo=(Get-Command cargo.exe -ErrorAction Stop).Source
+    $testInfo=[Diagnostics.ProcessStartInfo]::new($cargo)
+    $testInfo.UseShellExecute=$false;$testInfo.CreateNoWindow=$true
+    $testInfo.WorkingDirectory=$repo
+    foreach($arg in @('test','--release','--locked','--bin','takt','isolated_winhttp_voice_ticket_and_synthetic_wire_roundtrip','--','--ignored','--test-threads=1')){$testInfo.ArgumentList.Add($arg)}
+    $testProcess=[Diagnostics.Process]::Start($testInfo)
+    try {
+        if(!$testProcess.WaitForExit(90000)){$testProcess.Kill($true);$testProcess.WaitForExit();throw 'Native WinHTTP fixture timed out'}
+        if($testProcess.ExitCode){throw 'Native WinHTTP voice fixture test failed'}
+    } finally {$testProcess.Dispose()}
+    Write-Host 'CI fixture: native WinHTTP test passed.'
 } finally {
     try {
         foreach($name in $names){Remove-Item -LiteralPath ('Env:TAKT_VOICE_TEST_'+$name) -ErrorAction SilentlyContinue}
@@ -104,8 +133,15 @@ try {
         # Always remove trust even if the child process failed to stop.
         try {
             if($installed){
-                $store.Remove($trustCert)
+                # Reopen in case the bounded import subprocess failed after
+                # touching the machine store; remove only our exact root.
+                $store.Close()
+                $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                if(@($store.Certificates | Where-Object Thumbprint -eq $trustCert.Thumbprint).Count){
+                    $store.Remove($trustCert)
+                }
                 if(@($store.Certificates | Where-Object Thumbprint -eq $trustCert.Thumbprint).Count){throw 'Temporary CI CA cleanup failed'}
+                Write-Host 'CI fixture: temporary CA removed.'
             }
         } finally {
             if($null -ne $store){$store.Close()}

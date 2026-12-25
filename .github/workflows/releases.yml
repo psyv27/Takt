@@ -31,6 +31,7 @@ jobs:
           node-version: '24'
       - name: Native WinHTTP trusted loopback WSS smoke (development CI only)
         if: github.ref == 'refs/heads/feature/group-voice-ci'
+        timeout-minutes: 4
         shell: pwsh
         run: |
           npm ci --prefix accounts --ignore-scripts --omit=optional
