@@ -8,6 +8,20 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'Native WinHTTP trust fixture may run only on disposable group-voice GitHub-hosted Windows CI.'
 }
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '..')).ProviderPath
+# Assert explicit coverage before installing temporary trust or starting any
+# server. A green exit with zero selected tests must not count as a wire smoke.
+$cargo=(Get-Command cargo.exe -ErrorAction Stop).Source
+$listed=@(& $cargo test --release --locked --bin takt isolated_winhttp_ -- --ignored --list)
+if($LASTEXITCODE){throw 'Native wire test enumeration failed'}
+$expected=@(
+    'group_media::external_wire_test::isolated_winhttp_media_ticket_and_synthetic_jpeg_pointer_roundtrip: test',
+    'group_media::external_wire_test::isolated_winhttp_media_v2_moving_hd_and_legacy_visibility_roundtrip: test',
+    'group_voice::external_wire_test::isolated_winhttp_voice_ticket_and_synthetic_wire_roundtrip: test',
+    'group_voice::external_wire_test::isolated_winhttp_voice_v2_mixed_wideband_roundtrip: test'
+)
+if(@($listed | Where-Object { $_ -like '*isolated_winhttp_*: test' }).Count -ne $expected.Count){throw 'Unexpected native wire test count'}
+foreach($name in $expected){if($name -cnotin $listed){throw 'Missing required native v1/v2 voice or media wire test'}}
+Write-Host 'CI fixture: all four native v1/v2 voice and media tests selected.'
 $tempRoot=(Resolve-Path -LiteralPath $env:RUNNER_TEMP).ProviderPath.TrimEnd('\')
 $dir=Join-Path $tempRoot ('takt-winhttp-voice-'+[Guid]::NewGuid().ToString('N'))
 if(Test-Path -LiteralPath $dir){throw 'Fixture directory must be new'}
@@ -109,8 +123,7 @@ try {
     $env:TAKT_VOICE_TEST_PASSWORD_B=$state.b.password
     # Actual production WinHTTP client, trusted TLS, synthetic PCMU and JPEG only.
     # Bound the child test so a native driver/socket cannot hold trust open.
-    Write-Host 'CI fixture: local Accounts fixture ready; starting native WinHTTP voice and media tests.'
-    $cargo=(Get-Command cargo.exe -ErrorAction Stop).Source
+    Write-Host 'CI fixture: local Accounts fixture ready; starting all four native WinHTTP v1/v2 voice and media tests.'
     $testInfo=[Diagnostics.ProcessStartInfo]::new($cargo)
     $testInfo.UseShellExecute=$false;$testInfo.CreateNoWindow=$true
     $testInfo.WorkingDirectory=$repo
@@ -120,7 +133,7 @@ try {
         if(!$testProcess.WaitForExit(90000)){$testProcess.Kill($true);$testProcess.WaitForExit();throw 'Native WinHTTP fixture timed out'}
         if($testProcess.ExitCode){throw 'Native WinHTTP voice/media fixture tests failed'}
     } finally {$testProcess.Dispose()}
-    Write-Host 'CI fixture: native WinHTTP voice and media tests passed.'
+    Write-Host 'CI fixture: all four native WinHTTP v1/v2 voice and media tests passed.'
 } finally {
     try {
         foreach($name in $names){Remove-Item -LiteralPath ('Env:TAKT_VOICE_TEST_'+$name) -ErrorAction SilentlyContinue}

@@ -29,7 +29,7 @@ jobs:
         if: github.ref == 'refs/heads/feature/group-voice-ci'
         with:
           node-version: '24'
-      - name: Native WinHTTP trusted loopback voice and media WSS smoke (development CI only)
+      - name: Native WinHTTP trusted loopback v1/v2 voice and media WSS smoke (development CI only)
         if: github.ref == 'refs/heads/feature/group-voice-ci'
         timeout-minutes: 4
         shell: pwsh
@@ -150,7 +150,7 @@ jobs:
             echo
             echo "Android 10+: open the APK to install. $(cat signing.txt)"
             echo
-            echo "Alpha build from $GITHUB_REF_NAME at $GITHUB_SHA. Community chat requires an Accounts server with a trusted HTTPS certificate. The server can access community text, live group voice and visual frames; HTTPS/WSS is not end-to-end encryption. Camera and screen sharing are limited visual-media alpha features; consensual pointer guidance does not operate the host OS."
+            echo "Alpha build from $GITHUB_REF_NAME at $GITHUB_SHA. Community chat requires an Accounts server with a trusted HTTPS certificate. The server can access community text, live group voice and visual frames; HTTPS/WSS is not end-to-end encryption. New compatible servers negotiate 16 kHz wideband mu-law voice and bounded enhanced JPEG motion/screen profiles; legacy modes also remain available. Actual quality and frame rates depend on the source, device and bandwidth. Camera and screen sharing are limited alpha features; consensual pointer guidance does not operate the host OS."
           } > notes.md
           if gh release view "$tag" --json isDraft --jq .isDraft > draft; then
             if grep -qx false draft; then exit 0; fi
