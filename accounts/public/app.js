@@ -128,11 +128,13 @@ const voice = new TaktVoice.VoiceClient({
   onChange:voiceChanged,
   onNotice:notify,
   onSessionExpired:()=>signOut('Сеанс завершён. Войдите снова.'),
+  peerPermissionPending:()=>media.permissionPending(),
 });
 
 const media = new TaktMedia.MediaClient({
   api,onChange:mediaChanged,onNotice:notify,
   onSessionExpired:()=>signOut('Сеанс завершён. Войдите снова.'),
+  peerPermissionPending:()=>voice.permissionPending(),
 });
 
 function showPassword(visible) {
@@ -671,6 +673,11 @@ function renderCommunity(c) {
 // Voice is independent of text navigation within one authorized community.
 function voiceChanged(kind) {
   if(!user||panel.hidden)return;
+  if(kind==='stats'){
+    const call=voice.snapshot(),flow=byId('voice-flow');
+    if(call&&flow)flow.textContent=voiceFlow(call);
+    return;
+  }
   if(kind==='devices') {
     renderPersistentVoice();
     if(audioUI?.input)void refreshAudioDevices(audioUI);
@@ -679,6 +686,13 @@ function voiceChanged(kind) {
   navigation();
   if(voiceView && !content.querySelector('input[type=range]:focus'))renderVoiceRoom();
   if(audioUI?.peers && !audioUI.peers.querySelector('input[type=range]:focus'))renderAudioPeers(audioUI.peers);
+}
+function voiceFlow(call) {
+  let text='В сеть: '+call.txFrames+' аудиокадров · принято для звука: '+call.rxFrames;
+  if(call.txDropped)text+=' · пропущено: '+call.txDropped;
+  if(call.txStalled)text+=' · кадры микрофона не поступают: проверьте устройство и включите микрофон снова.';
+  else if(!call.micOn)text+=' · для передачи голоса включите микрофон.';
+  return text;
 }
 function micLabel(call) {
   if(call.micPending==='permission'||call.micPending==='enable')return 'Отменить включение микрофона';
@@ -689,7 +703,7 @@ function micButton(call,css='') {
   const b=button(micLabel(call),()=>{void voice.toggleMic();},'icon-button voice-control '+css,
     call.micOn?'mic':'mic-off');
   b.classList.toggle('mic-muted',!call.micOn);
-  b.disabled=call.phase!=='ready'||call.micPending==='disable';
+  b.disabled=call.phase!=='ready'||call.micPending==='disable'||!voice.capabilities().microphone;
   return b;
 }
 function endVoiceButton(css='') {
@@ -746,6 +760,10 @@ function revealMediaRoom() {
   media.setViewVisible(true);renderVoiceRoom();
 }
 const mediaName=k=>k==='screen'?'Экран':'Камера';
+function callDiagnostic(message) {
+  const p=el('p','call-diagnostic',message);
+  p.setAttribute('role','status');return p;
+}
 function mediaStats(src) {
   return src.phase==='active'?src.width+'×'+src.height+' · до '+src.fps+' кадр/с · JPEG '+src.quality+'% · отправлено '+src.sent+', пропущено '+src.dropped:
     src.phase==='permission'?'Ожидание разрешения выбора источника…':src.phase==='preview'?'Локальный предпросмотр…':'Сервер подтверждает трансляцию…';
@@ -802,16 +820,23 @@ function renderMediaSection() {
   }
   if(state.phase==='ready')toolbar.append(button('Выйти из видео',()=>media.disconnect(),'media-leave','close'));
   section.append(top,toolbar);
+  if(src?.phase==='active')section.append(el('p','hint','Кадры отправляются в сеть. Другие участники должны нажать «Смотреть» в этом же канале.'));
+  if(state.issue)section.append(callDiagnostic(state.issue));
+  if(state.phase==='ready'&&!caps.viewer)section.append(callDiagnostic('Этот браузер не умеет показывать JPEG-трансляции.'));
   const grid=el('div','media-grid');
   if(src) {
     const title=el('div','media-card-heading',el('strong','',mediaName(src.kind)+' · Вы'),el('small','',src.phase==='active'?'В эфире':'Подготовка'));
     const preview=media.localElements();
     const surface=el('div','media-surface');
     if(preview?.video) {
-      const frame=preview.frame||preview.video;
-      frame.className='media-frame';
-      frame.setAttribute('aria-label','Локальный предпросмотр '+mediaName(src.kind).toLowerCase());
-      surface.append(frame);
+      // Keep the real, explicitly authorized video in the visible preview.
+      // The encoder canvas acts only as an aspect-ratio spacer so the video
+      // and pointer overlay share exactly the transmitted frame dimensions.
+      const live=preview.video;
+      live.className=preview.frame?'media-preview-video':'media-frame';
+      live.setAttribute('aria-label','Локальный предпросмотр '+mediaName(src.kind).toLowerCase());
+      if(preview.frame){preview.frame.className='media-preview-size';preview.frame.setAttribute('aria-hidden','true');surface.append(preview.frame);}
+      surface.append(live);
       if(preview.overlay){preview.overlay.className='media-pointer-overlay';surface.append(preview.overlay);}
     } else surface.append(el('p','empty','Выберите источник в окне браузера.'));
     const info=el('small','media-info',mediaStats(src));info.id='media-stats';
@@ -908,6 +933,14 @@ function renderVoiceRoom() {
   if(call?.phase==='ready')intro.append(el('p','hint voice-mic-state',call.micPending==='permission'?'Ожидание разрешения микрофона…':
     call.micPending==='enable'?'Сервер подтверждает включение…':call.micPending==='disable'?'Микрофон выключается…':
     call.micOn?'Ваш микрофон включён':'Ваш микрофон выключен'));
+  if(call?.phase==='ready'){
+    const flow=el('p','hint voice-flow',voiceFlow(call));flow.id='voice-flow';intro.append(flow);
+  }
+  const voiceIssue=voice.issueFor(view);
+  if(voiceIssue)intro.append(callDiagnostic(voiceIssue));
+  if(call?.micIssue)intro.append(callDiagnostic(call.micIssue));
+  if(call?.outputIssue)intro.append(callDiagnostic(call.outputIssue));
+  if(call?.phase==='ready'&&!voice.capabilities().microphone)intro.append(callDiagnostic('Микрофон недоступен в этом браузере. Можно слушать участников.'));
   const cards=el('div','voice-cards');
   if(call?.phase==='ready') {
     for(const peer of call.participants) {
@@ -924,7 +957,7 @@ function renderVoiceRoom() {
   const back=button('К каналам',()=>load(c.id,'channels'),'chat-back');
   content.replaceChildren(el('div','line chat-heading',el('div','chat-title',icon('sound'),
     el('div','',el('small','eyebrow truncate',c.name),el('h1','truncate',view.name))),back),
-    el('div','voice-room-body',intro,renderMediaSection(),cards,controls,
+    el('div','voice-room-body',intro,...(!call?[controls]:[]),renderMediaSection(),cards,...(call?[controls]:[]),
       el('p','voice-room-privacy','Голос передаётся через сервер по TLS, без сквозного шифрования. Takt не сохраняет звук.')));
 }
 function renderAudioPeers(container) {

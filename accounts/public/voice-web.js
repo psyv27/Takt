@@ -67,26 +67,65 @@
   }
 
   class VoiceClient {
-    constructor({api,onChange,onNotice,onSessionExpired}) {
+    constructor({api,onChange,onNotice,onSessionExpired,peerPermissionPending=()=>false}) {
       this.api=api;
       this.onChange=onChange;
       this.onNotice=onNotice;
       this.onSessionExpired=onSessionExpired;
+      this.peerPermissionPending=peerPermissionPending;
       this.account=null;
+      this.lastIssue=null;
       this.prefs=defaultPrefs();
       this.session=null;
       this.generation=0;
       this.deviceCheck=0;
       navigator.mediaDevices?.addEventListener('devicechange',()=>{void this.checkDevices();});
-      document.addEventListener('visibilitychange',()=>{
-        if (document.hidden && this.session) this.leave('Голос отключён: вкладка скрыта.');
-      });
+      document.addEventListener('visibilitychange',()=>this.visibilityChanged());
       window.addEventListener('pagehide',()=>this.leave());
       window.addEventListener('beforeunload',()=>this.leave());
+    }
+    permissionPending() {
+      const s=this.session;
+      return Boolean(s?.phase==='ready'&&s.micPending==='permission'&&!s.media&&!s.captureActive);
+    }
+    canKeepPermissionSocket(s) {
+      return s.phase==='ready'&&!s.media&&!s.captureActive&&(this.permissionPending()||(!s.micPending&&!s.desiredMic&&this.peerPermissionPending()));
+    }
+    visibilityChanged() {
+      const s=this.session;if(!s)return;
+      if(!document.hidden) {
+        if(s.permissionHidden){
+          if(performance.now()>=s.permissionHiddenUntil){this.leave('Окно разрешений было открыто слишком долго. Подключитесь снова.');return;}
+          s.permissionHidden=false;clearTimeout(s.permissionHiddenTimer);
+          if(s.playbackGate)s.playbackGate.gain.value=1;
+          this.updateMixer(s);
+          // A peer camera chooser may also interrupt an otherwise idle call.
+          // Resume only its existing playback, never microphone capture.
+          if(!s.micPending&&s.ctx.state!=='running'){
+            s.permissionResuming=true;
+            void bounded(s.ctx.resume()).then(()=>{if(this.current(s)&&s.ctx.state!=='running')this.leave('Звук приостановлен. Подключитесь снова.');},()=>{if(this.current(s))this.leave('Звук приостановлен. Подключитесь снова.');}).finally(()=>{s.permissionResuming=false;});
+          }
+        }
+        return;
+      }
+      // A mobile OS permission sheet can briefly hide its requesting tab.
+      // Only a pending explicit request with NO live capture gets grace.
+      // Drop inbound audio, clear the mixer, and never enable a hidden track.
+      if(this.canKeepPermissionSocket(s)) {
+        if(!s.permissionHidden){
+          s.permissionHidden=true;s.permissionHiddenUntil=performance.now()+8000;
+          if(s.playbackGate)s.playbackGate.gain.value=0;
+          safely(()=>s.playback?.port.postMessage({type:'clear'}));
+          s.permissionHiddenTimer=setTimeout(()=>{
+            if(this.current(s)&&document.hidden)this.leave('Разрешение микрофона ожидалось в скрытой вкладке. Откройте Takt и подключитесь снова.');
+          },8000);
+        }
+      } else this.leave('Голос отключён: вкладка скрыта.');
     }
     accountChanged(id) {
       if (this.account===id) return;
       this.leave();
+      this.lastIssue=null;
       this.account=validId(id)?id:null;
       this.prefs=this.account?loadPrefs(this.account):defaultPrefs();
       this.deviceCheck++;
@@ -112,17 +151,31 @@
       this.save();
       if(this.session) this.updateMixer(this.session);
     }
+    capabilities() {
+      return {secure:Boolean(globalThis.isSecureContext),audio:Boolean(AC&&globalThis.AudioWorkletNode),
+        microphone:typeof navigator.mediaDevices?.getUserMedia==='function'};
+    }
+    issueFor(target) {
+      const i=this.lastIssue;
+      return i&&i.communityId===target?.communityId&&i.channelId===target?.channelId?i.message:'';
+    }
+    rememberIssue(target,message) {
+      this.lastIssue=message?{communityId:target.communityId,channelId:target.channelId,message}:null;
+    }
     snapshot() {
       const s=this.session;
       return s?{communityId:s.communityId,channelId:s.channelId,name:s.name,phase:s.phase,
         selfId:s.selfId,selfStreamId:s.selfStreamId,micOn:s.captureActive,desiredMic:s.desiredMic,
-        micPending:s.micPending,participants:s.participants.map(p=>({...p}))}:null;
+        micPending:s.micPending,micIssue:s.micIssue||'',outputIssue:s.outputIssue||'',
+        txFrames:s.txFrames||0,rxFrames:s.rxFrames||0,txDropped:s.txDropped||0,
+        txStalled:Boolean(s.captureActive&&performance.now()-(s.lastTxAt||s.captureStartedAt||performance.now())>2000),participants:s.participants.map(p=>({...p}))}:null;
     }
     changed(kind='state') { this.onChange?.(kind); }
     current(s) { return this.session===s && this.account===s.selfId; }
     async enumerate() {
       const result={input:[],output:[],inputSelected:this.prefs.input,outputSelected:this.prefs.output,
-        outputSupported:canContextSink()||canMediaSink(),chooseOutput:canChooseOutput(),available:false};
+        outputSupported:canContextSink()||(canMediaSink()&&!this.session?.mediaSinkFailed),
+        chooseOutput:canChooseOutput()&&!this.session?.mediaSinkFailed,available:false};
       if (!navigator.mediaDevices?.enumerateDevices) return result;
       try {
         const devices=await navigator.mediaDevices.enumerateDevices();
@@ -154,7 +207,7 @@
     async setOutput(id) {
       if(!deviceId(id)) return;
       id=normalDevice(id);
-      if(!canContextSink()&&!canMediaSink()) {
+      if(!canContextSink()&&(!canMediaSink()||this.session?.mediaSinkFailed)) {
         this.prefs.output=''; this.save();
         this.onNotice?.('Этот браузер использует устройство вывода, выбранное в системе.');
         this.changed('devices'); return;
@@ -171,6 +224,20 @@
         const chosen=await navigator.mediaDevices.selectAudioOutput();
         if(chosen && deviceId(chosen.deviceId)) await this.setOutput(chosen.deviceId);
       } catch { this.onNotice?.('Устройство вывода не изменено.'); }
+    }
+    useSystemOutput(s,message) {
+      if(!this.current(s))return false;
+      const old=s.destination;
+      if(old&&old!==s.ctx.destination) {
+        if(s.playbackGate){safely(()=>s.playbackGate.disconnect(old));s.playbackGate.connect(s.ctx.destination);}
+        if(s.silent){safely(()=>s.silent.disconnect(old));s.silent.connect(s.ctx.destination);}
+        stopStream(old.stream);
+      }
+      if(s.element){safely(()=>s.element.pause());s.element.srcObject=null;s.element=null;}
+      s.destination=s.ctx.destination;s.mediaSink=false;s.mediaSinkFailed=true;s.appliedOutput='';
+      if(this.prefs.output){this.prefs.output='';this.save();}
+      s.outputIssue=message;
+      this.changed('devices');return true;
     }
     applyOutput(s,id) {
       if(!this.current(s))return Promise.resolve(false);
@@ -212,7 +279,10 @@
               this.changed('devices');
               return true;
             } catch {
-              if(this.current(s)&&request===s.sinkRequest)this.fail(s,'Не удалось восстановить вывод звука.');
+              if(this.current(s)&&request===s.sinkRequest) {
+                if(s.mediaSink&&s.ctx.state==='running')return this.useSystemOutput(s,'Выбор динамика недоступен. Звук через системный выход.');
+                this.fail(s,'Не удалось переключить вывод звука.');
+              }
               return this.current(s);
             }
           }
@@ -252,16 +322,20 @@
       // New AudioContext and resume occur synchronously in the channel click,
       // before any permission or network await. Never auto-reconnect a call.
       const previous=this.leave();
-      if (!AC || !globalThis.AudioWorkletNode || !navigator.mediaDevices?.getUserMedia ||
-          !globalThis.isSecureContext || document.hidden) {
-        this.onNotice?.('Голос требует защищённой активной вкладки и поддерживаемого браузера.');
-        return;
+      this.lastIssue=null;
+      const target={communityId,channelId};
+      const caps=this.capabilities();
+      const unsupported=!caps.secure?'Голос требует защищённую страницу HTTPS.':
+        !caps.audio?'Этот браузер не поддерживает необходимый аудиодвижок (AudioWorklet). Откройте Takt в современном браузере или приложении.':
+        document.hidden?'Откройте вкладку Takt и нажмите «Подключиться».':'';
+      if(unsupported){
+        this.rememberIssue(target,unsupported);this.changed();this.onNotice?.(unsupported);return;
       }
       const s={communityId,channelId,name,selfId,phase:'connecting',participants:[],selfStreamId:null,
-        desiredMic:false,micPending:null,captureActive:false,seq:0,generation:++this.generation,
+        desiredMic:false,micPending:null,micIssue:'',outputIssue:'',captureActive:false,seq:0,generation:++this.generation,
         captureGeneration:0,media:null,ctx:null,ws:null,timer:null,micTimer:null,
         lastSeq:new Map(),posted:0,mixerDirty:false,mixerPending:false,sinkRequest:0,
-        abort:new AbortController()};
+        abort:new AbortController(),setupStage:'audio',txFrames:0,rxFrames:0,txDropped:0,lastTxAt:0};
       this.session=s;
       s.timer=setTimeout(()=>this.fail(s,'Не удалось подготовить голосовое соединение.'),20000);
       this.changed();
@@ -270,18 +344,25 @@
         s.ctx=ctx;
         if(!ctx.audioWorklet) throw new Error('AudioWorklet недоступен.');
         ctx.onstatechange=()=>{
-          if(this.current(s)&&s.phase==='ready'&&ctx.state!=='running'&&!s.sinkChanging)
-            this.fail(s,'Звук приостановлен браузером. Подключитесь снова.');
+          if(this.current(s)&&s.phase==='ready'&&ctx.state!=='running'&&!s.sinkChanging&&!s.permissionHidden&&!s.permissionResuming&&s.micPending!=='permission')
+            this.fail(s,'Звук приостановлен браузером или системой. Нажмите «Подключиться» для восстановления.');
         };
         s.ctxSink=typeof ctx.setSinkId==='function';
         s.mediaSink=!s.ctxSink && canMediaSink();
-        let mediaPlay=Promise.resolve();
+        let mediaPlay=Promise.resolve(true);
         if(s.mediaSink) {
-          s.destination=ctx.createMediaStreamDestination();
-          s.element=new Audio();
-          s.element.srcObject=s.destination.stream;
-          s.element.autoplay=true;
-          mediaPlay=s.element.play().then(()=>true,()=>false);
+          try {
+            s.destination=ctx.createMediaStreamDestination();
+            s.element=new Audio();
+            s.element.srcObject=s.destination.stream;
+            s.element.autoplay=true;
+            // Some WebKit ports expose setSinkId but reject or indefinitely
+            // delay MediaStream-backed element playback. Default output is
+            // still functional through the AudioContext destination.
+            mediaPlay=bounded(s.element.play(),3000).then(()=>true,()=>false);
+          } catch {
+            this.useSystemOutput(s,'Выбор динамика недоступен. Звук через системный выход.');
+          }
         } else s.destination=ctx.destination;
         const setup=Promise.all([ctx.resume(),ctx.audioWorklet.addModule('/voice-worklet.js'),previous]);
         await setup;
@@ -294,17 +375,23 @@
           if(m?.type==='roster-ack') {s.mixerPending=false;if(s.mixerDirty)this.updateMixer(s);}
         };
         s.playback.onprocessorerror=()=>this.fail(s,'Ошибка воспроизведения голоса.');
-        s.playback.connect(s.destination);
-        if(s.mediaSink && !(await mediaPlay))throw new Error('Playback blocked');
+        s.playbackGate=ctx.createGain();s.playbackGate.gain.value=1;
+        s.playback.connect(s.playbackGate);s.playbackGate.connect(s.destination);
+        if(s.mediaSink && !(await mediaPlay)) {
+          if(!this.current(s))return;
+          this.useSystemOutput(s,'Браузер не разрешил отдельный аудиовыход. Звук через системный выход.');
+        }
         if(!(await this.applyOutput(s,this.prefs.output))||!this.current(s))return;
         // A settings change during setup may have queued a newer sink.
         while(this.current(s)) { const latest=s.sinkChain; if(!(await latest)||!this.current(s))return; if(latest===s.sinkChain)break; }
+        s.setupStage='ticket';
         const data=await this.api('communities/'+communityId+'/channels/'+channelId+'/voice-web-ticket',{},s.abort.signal);
         if(!this.current(s))return;
         if(!data || typeof data.ticket!=='string'||!TICKET.test(data.ticket)||data.expiresIn!==15)
           throw new Error('Голосовой сервер вернул неверный билет.');
         // The one-use ticket is sent solely in the secondary subprotocol;
         // ambient secure HttpOnly cookie and Origin are sent by the browser.
+        s.setupStage='socket';
         const ws=new WebSocket('wss://'+location.host+'/api/communities/'+communityId+'/channels/'+channelId+'/voice-web',
           [PROTOCOL,PREFIX+data.ticket]);
         data.ticket='';
@@ -314,7 +401,7 @@
         s.timer=setTimeout(()=>this.fail(s,'Голосовой сервер не ответил.'),HANDSHAKE_MS);
         ws.onopen=()=>{if(this.current(s)&&ws.protocol!==PROTOCOL)this.fail(s,'Неверный голосовой протокол.');};
         ws.onmessage=e=>this.receive(s,e);
-        ws.onerror=()=>this.fail(s,'Голосовое соединение не удалось. Повторите подключение.');
+        ws.onerror=()=>this.fail(s,'Не удалось открыть защищённое голосовое соединение (WSS). Проверьте сеть и подключитесь снова.');
         ws.onclose=e=>{
           if(!this.current(s))return;
           const expired=e.reason==='session';
@@ -326,10 +413,14 @@
           const expired=e?.status===401;
           // Only controlled user-facing errors; never include WebSocket
           // protocols, URLs, browser stack traces or device IDs.
-          let message='Не удалось подключить голос. Проверьте браузер и повторите.';
+          let message=s.setupStage==='audio'?'Не удалось запустить аудиодвижок. Проверьте звук браузера и нажмите «Подключиться».':
+            s.setupStage==='ticket'?'Не удалось получить разрешение на голосовое соединение. Проверьте сеть и повторите попытку.':
+            'Не удалось открыть защищённое голосовое соединение (WSS).';
           if(expired)message='Сеанс завершён.';
-          else if(e?.status===409)message='Аккаунт уже в голосе или канал заполнен.';
+          else if(e?.status===409)message=e.code==='voice_busy'?'Этот аккаунт уже подключён к голосу в другой вкладке или приложении. Отключите прежний звонок.':e.code==='voice_full'?'Голосовой канал заполнен.':'Аккаунт уже в голосе или канал заполнен.';
           else if(e?.status===403||e?.status===404)message='Доступ к голосовому каналу закрыт.';
+          else if(e?.status===429)message='Слишком много попыток подключения. Подождите и попробуйте снова.';
+          else if(e?.status===503)message='Голосовой сервис временно недоступен.';
           this.fail(s,message);
           if(expired)this.onSessionExpired?.();
         }
@@ -344,7 +435,14 @@
     }
     receive(s,event) {
       if(!this.current(s))return;
-      if(document.hidden) { this.leave('Голос отключён: вкладка скрыта.');return; }
+      if(document.hidden) {
+        if(!s.permissionHidden||performance.now()>=s.permissionHiddenUntil||!this.canKeepPermissionSocket(s)){
+          this.leave('Голос отключён: вкладка скрыта.');return;
+        }
+        // Only bounded control in a pending permission sheet. No audio
+        // packets are posted for playback while the document is hidden.
+        if(typeof event.data!=='string')return;
+      }
       if(typeof event.data==='string') {
         if(event.data.length>4096)return this.fail(s,'Неверный ответ голосового сервера.');
         let m;
@@ -359,6 +457,7 @@
           clearTimeout(s.timer);
           s.selfStreamId=m.selfStreamId;
           s.phase='ready';
+          s.statsTimer=setInterval(()=>{if(this.current(s)&&!document.hidden)this.changed('stats');},1000);
           this.onNotice?.('');
           this.applyRoster(s,peers);
           return;
@@ -391,7 +490,7 @@
       // messages to the audio thread. Never buffer voice for replay.
       const data=new Uint8Array(event.data.slice(17));
       s.posted++;
-      try {s.playback.port.postMessage({type:'frame',userId,streamId,seq,at:s.ctx.currentTime,data},[data.buffer]);}
+      try {s.playback.port.postMessage({type:'frame',userId,streamId,seq,at:s.ctx.currentTime,data},[data.buffer]);s.rxFrames++;}
       catch {this.fail(s,'Ошибка воспроизведения голоса.');}
     }
     updateMixer(s) {
@@ -432,11 +531,12 @@
       if(!s||s.phase!=='ready')return;
       if(s.desiredMic||s.captureActive||s.micPending==='permission'||s.micPending==='enable') {this.mute(s);return;}
       if(s.micPending)return;
-      s.desiredMic=true;s.micPending='permission';
+      if(!this.capabilities().microphone){s.micIssue='Микрофон недоступен в этом браузере.';this.changed();return;}
+      s.micIssue='';s.desiredMic=true;s.micPending='permission';
       const generation=++s.captureGeneration;
       this.changed();
       const selected=this.prefs.input;
-      let stream;
+      let stream,reactivating=false;
       try {
         stream=await navigator.mediaDevices.getUserMedia({video:false,audio:{
           channelCount:{ideal:1},echoCancellation:true,noiseSuppression:true,autoGainControl:true,
@@ -444,9 +544,21 @@
         }});
         const tracks=stream.getAudioTracks();
         for(const t of stream.getTracks()) t.enabled=false;
-        if(!this.current(s)||!s.desiredMic||s.captureGeneration!==generation||document.hidden) {stopStream(stream);return;}
+        if(!this.current(s)||!s.desiredMic||s.captureGeneration!==generation){stopStream(stream);return;}
+        if(document.hidden){stopStream(stream);this.leave('Разрешение получено в скрытой вкладке. Откройте Takt и включите микрофон снова.');return;}
+        clearTimeout(s.permissionHiddenTimer);s.permissionHidden=false;
         if(tracks.length!==1||tracks[0].readyState!=='live')throw new Error('No audio track');
-        s.media=stream;
+        s.media=stream; // disabled track is now owned by teardown even during resume
+        // iOS may transiently interrupt WebAudio while a foreground mic
+        // permission prompt changes the audio route. Tracks remain disabled;
+        // restore playback first, and never request a mic ACK while suspended.
+        if(s.ctx.state!=='running'){
+          reactivating=true;
+          await bounded(s.ctx.resume());
+          if(!this.current(s)||!s.desiredMic||s.captureGeneration!==generation||document.hidden){stopStream(stream);return;}
+          if(s.ctx.state!=='running')throw new Error('Audio interrupted');
+          reactivating=false;
+        }
         s.micPending='enable';
         tracks[0].addEventListener('ended',()=>{
           if(this.current(s)&&s.media===stream) {
@@ -458,13 +570,19 @@
       } catch(e) {
         stopStream(stream);
         if(!this.current(s)||s.captureGeneration!==generation)return;
+        if(document.hidden){this.leave('Микрофон не включён в скрытой вкладке. Откройте Takt и попробуйте снова.');return;}
+        clearTimeout(s.permissionHiddenTimer);s.permissionHidden=false;
         this.stopCapture(s);
         s.desiredMic=false;s.micPending=null;
         if(selected&&(e?.name==='NotFoundError'||e?.name==='OverconstrainedError')) {
           this.prefs.input='';this.save();
-          this.onNotice?.('Выбранный микрофон недоступен. Выбран системный; включите микрофон снова.');
-        } else this.onNotice?.('Доступ к микрофону не получен. Вы остались с выключенным микрофоном.');
-        this.changed();
+          s.micIssue='Выбранный микрофон недоступен. Выбран системный; включите микрофон снова.';
+        } else if(reactivating)s.micIssue='Звук приостановлен системой. Разрешите воспроизведение и включите микрофон снова.';
+        else if(e?.name==='NotAllowedError'||e?.name==='SecurityError')s.micIssue='Доступ к микрофону запрещён. Разрешите микрофон для Takt в настройках браузера.';
+        else if(e?.name==='NotFoundError')s.micIssue='Микрофон не найден. Подключите устройство и попробуйте снова.';
+        else if(e?.name==='NotReadableError'||e?.name==='AbortError')s.micIssue='Микрофон недоступен или занят другой программой. Попробуйте снова.';
+        else s.micIssue='Микрофон не включён. Проверьте устройство и разрешения браузера.';
+        this.onNotice?.(s.micIssue);this.changed();
       }
     }
     awaitMic(s) {
@@ -489,13 +607,13 @@
           packet[0]=1;
           new DataView(packet.buffer).setUint32(1,s.seq++,false);
           packet.set(m.data,5);
-          try{s.ws.send(packet);}catch{return this.fail(s,'Голосовое соединение завершено.');}
-        }
+          try{s.ws.send(packet);s.txFrames++;s.lastTxAt=performance.now();}catch{return this.fail(s,'Голосовое соединение завершено.');}
+        } else s.txDropped++;
         if(this.current(s)&&s.captureActive)s.capture.port.postMessage({type:'credit',generation});
       };
       s.capture.onprocessorerror=()=>this.fail(s,'Ошибка захвата микрофона.');
       s.source.connect(s.capture);s.capture.connect(s.silent);s.silent.connect(s.destination);
-      s.captureActive=true;
+      s.captureActive=true;s.micIssue='';s.captureStartedAt=performance.now();s.lastTxAt=0;
       // Explicit permission was granted and the authoritative roster ack is
       // now true. Only at this point do we enable and process the track.
       s.capture.port.postMessage({type:'start',generation});
@@ -534,14 +652,16 @@
     leave(message='') {
       const s=this.session;
       if(!s)return Promise.resolve();
+      this.rememberIssue(s,message);
       this.session=null;this.generation++;
-      clearTimeout(s.timer);clearTimeout(s.micTimer);s.abort.abort();
+      clearTimeout(s.timer);clearTimeout(s.micTimer);clearTimeout(s.permissionHiddenTimer);clearInterval(s.statsTimer);s.abort.abort();
       this.stopCapture(s);
       if(s.playback) {
         safely(()=>s.playback.port.postMessage({type:'clear'}));
         s.playback.port.onmessage=null;
         safely(()=>s.playback.port.close());safely(()=>s.playback.disconnect());
       }
+      if(s.playbackGate){safely(()=>s.playbackGate.disconnect());s.playbackGate=null;}
       s.lastSeq.clear();s.participants=[];
       if(s.element) {safely(()=>s.element.pause());s.element.srcObject=null;}
       if(s.mediaSink)stopStream(s.destination?.stream);

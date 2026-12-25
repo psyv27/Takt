@@ -17,6 +17,39 @@
   const keys=(o,...k)=>o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).length===k.length&&k.every(x=>Object.hasOwn(o,x));
   const stopStream=s=>{for(const t of s?.getTracks()||[])try{t.enabled=false;t.stop();}catch{}};
   const safe=(fn)=>{try{fn();}catch{}};
+  async function playPreview(video) {
+    let timer;
+    try {
+      await Promise.race([video.play(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('preview timeout')),6000);})]);
+    } finally {clearTimeout(timer);}
+    if(video.videoWidth>0&&video.videoHeight>0)return;
+    await new Promise((resolve,reject)=>{
+      const clear=()=>{clearTimeout(timeout);video.removeEventListener('loadedmetadata',check);video.removeEventListener('resize',check);};
+      const check=()=>{if(video.videoWidth>0&&video.videoHeight>0){clear();resolve();}};
+      const timeout=setTimeout(()=>{clear();reject(new Error('preview dimensions timeout'));},3000);
+      video.addEventListener('loadedmetadata',check);video.addEventListener('resize',check);check();
+    });
+  }
+  // Older browser decoders may not expose createImageBitmap (or may reject
+  // this JPEG path). The bounded, previously inspected image stays entirely
+  // in memory, uses the existing CSP data: image allowance, and never fetches
+  // an external URL. One decoder per stream is still enforced by receiveFrame.
+  async function decodeJpeg(bytes) {
+    if(typeof globalThis.createImageBitmap==='function') {
+      try {return await createImageBitmap(new Blob([bytes],{type:'image/jpeg'}));}catch{}
+    }
+    if(typeof globalThis.Image!=='function')throw new Error('JPEG decoder unavailable');
+    let binary='';
+    for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
+    return new Promise((resolve,reject)=>{
+      const img=new Image();
+      const clear=()=>{clearTimeout(timer);img.onload=img.onerror=null;};
+      const fail=()=>{clear();img.removeAttribute('src');reject(new Error('JPEG decode failed'));};
+      const timer=setTimeout(fail,1000);
+      img.onload=()=>{clear();resolve(img);};img.onerror=fail;
+      img.src='data:image/jpeg;base64,'+btoa(binary);
+    });
+  }
   const ERRORS={
     media_busy:'На этом аккаунте уже работает видео.',media_full:'Достигнут лимит видео: две трансляции, одна демонстрация.',
     media_unavailable:'Видео сейчас недоступно.',not_found:'Трансляция или канал недоступны.',
@@ -112,28 +145,55 @@
   function statusError(code){return ERRORS[code]||'Запрос видео не принят.';}
 
   class MediaClient {
-    constructor({api,onChange,onNotice,onSessionExpired}) {
-      this.api=api;this.onChange=onChange;this.onNotice=onNotice;this.onSessionExpired=onSessionExpired;
+    constructor({api,onChange,onNotice,onSessionExpired,peerPermissionPending=()=>false}) {
+      this.api=api;this.onChange=onChange;this.onNotice=onNotice;this.onSessionExpired=onSessionExpired;this.peerPermissionPending=peerPermissionPending;
       this.account=null;this.target=null;this.session=null;this.phase='idle';this.viewVisible=false;
-      this.settings=settingsDefault();this.generation=0;
-      document.addEventListener('visibilitychange',()=>{if(document.hidden&&this.session)this.disconnect('Видео отключено: вкладка скрыта.');});
+      this.settings=settingsDefault();this.generation=0;this.issue='';
+      document.addEventListener('visibilitychange',()=>this.visibilityChanged());
       window.addEventListener('pagehide',()=>this.disconnect());
       window.addEventListener('beforeunload',()=>this.disconnect());
     }
+    permissionPending() {
+      const s=this.session;
+      return Boolean(this.phase==='ready'&&s?.source?.phase==='permission'&&!s.source.stream);
+    }
+    canKeepPermissionSocket(s) {
+      return this.phase==='ready'&&(this.permissionPending()||(!s.source&&!s.stopPending&&!s.cancelledStart&&this.peerPermissionPending()));
+    }
+    visibilityChanged() {
+      const s=this.session;if(!s)return;
+      if(!document.hidden) {
+        if(s.permissionHidden&&performance.now()>=s.permissionHiddenUntil){this.disconnect('Окно разрешений было открыто слишком долго. Подключите видео снова.');return;}
+        s.permissionHidden=false;clearTimeout(s.permissionHiddenTimer);return;
+      }
+      // Permit only a short mobile chooser transition, before any stream
+      // exists. A true hidden capture is always stopped immediately.
+      if(this.canKeepPermissionSocket(s)) {
+        if(!s.permissionHidden){
+          s.permissionHidden=true;s.permissionHiddenUntil=performance.now()+8000;
+          for(const id of [...s.watchers.keys()])this.removeWatcher(s,id,true);
+          if(s.grant)this.revoke(s,true);
+          s.permissionHiddenTimer=setTimeout(()=>{
+            if(this.current(s)&&document.hidden)this.disconnect('Разрешение видео ожидалось в скрытой вкладке. Откройте Takt и подключите видео снова.');
+          },8000);
+          this.changed();
+        }
+      } else this.disconnect('Видео отключено: вкладка скрыта.');
+    }
     accountChanged(id) {
       if(this.account===id)return;
-      this.disconnect();this.account=validId(id)?id:null;this.settings=settingsDefault();
+      this.disconnect();this.account=validId(id)?id:null;this.settings=settingsDefault();this.issue='';
     }
     changed(type='state'){this.onChange?.(type);}
     current(s){return this.session===s&&this.account===s.selfId;}
     capabilities() {
       return {camera:typeof navigator.mediaDevices?.getUserMedia==='function'&&isSecureContext,
         screen:typeof navigator.mediaDevices?.getDisplayMedia==='function'&&isSecureContext,
-        viewer:typeof globalThis.createImageBitmap==='function'};
+        viewer:typeof globalThis.createImageBitmap==='function'||typeof globalThis.Image==='function'};
     }
     snapshot() {
       const s=this.session,src=s?.source;
-      return {target:this.target?{...this.target}:null,phase:this.phase,settings:{...this.settings},
+      return {target:this.target?{...this.target}:null,phase:this.phase,issue:this.issue,settings:{...this.settings},
         source:src?{kind:src.kind,phase:src.phase,streamId:src.streamId||null,width:src.width||0,height:src.height||0,
           fps:src.fps||0,sent:src.sent||0,dropped:src.dropped||0,quality:Math.round((src.quality||0)*100)}:null,
         transition:Boolean(s?.cancelledStart||s?.stopPending),
@@ -162,8 +222,9 @@
     retry(){if(this.target&&this.phase!=='ready'&&this.phase!=='connecting')void this.connect();}
     async connect() {
       const t=this.target;
-      if(!t||t.selfId!==this.account||document.hidden||!isSecureContext)return;
-      this.phase='connecting';
+      if(!t||t.selfId!==this.account)return;
+      if(document.hidden||!isSecureContext){this.phase='failed';this.issue=document.hidden?'Откройте вкладку и подключите видео снова.':'Видео требует защищённую страницу HTTPS.';this.changed();return;}
+      this.issue='';this.phase='connecting';
       const s={...t,participants:[],streams:[],watchers:new Map(),source:null,ws:null,abort:new AbortController(),
         generation:++this.generation,grant:null,incoming:null,outgoing:null,nextRequestTimer:null,
         budget:BURST,budgetAt:performance.now(),stopPending:null,cancelledStart:null};
@@ -179,7 +240,7 @@
         s.readyTimer=setTimeout(()=>this.fail(s,'Видео-сервер не ответил.'),12000);
         ws.onopen=()=>{if(this.current(s)&&ws.protocol!==PROTOCOL)this.fail(s,'Неверный видео-протокол.');};
         ws.onmessage=e=>this.receive(s,e);
-        ws.onerror=()=>this.fail(s,'Не удалось подключить видео.');
+        ws.onerror=()=>this.fail(s,'Не удалось открыть защищённое видео-соединение (WSS). Проверьте сеть и подключитесь снова.');
         ws.onclose=e=>{
           if(!this.current(s))return;
           const expired=e.reason==='session';
@@ -187,7 +248,13 @@
           if(expired)this.onSessionExpired?.();
         };
       }catch(e){
-        if(this.current(s)){const expired=e?.status===401;this.fail(s,expired?'Сеанс завершён.':'Видео недоступно. Повторите подключение.');
+        if(this.current(s)){const expired=e?.status===401;let message='Не удалось получить разрешение на видео. Проверьте сеть и подключитесь снова.';
+          if(expired)message='Сеанс завершён.';
+          else if(e?.status===403||e?.status===404)message='Доступ к этому видео-каналу закрыт.';
+          else if(e?.status===409)message=e.code==='media_busy'?'Этот аккаунт уже подключён к видео в другой вкладке или приложении. Выйдите из прежнего видео-сеанса.':e.code==='media_full'?'Видео-канал заполнен.':'Видео-сеанс уже занят или канал заполнен.';
+          else if(e?.status===429)message='Слишком много попыток подключения. Подождите и попробуйте снова.';
+          else if(e?.status===503)message='Видео-сервис временно недоступен.';
+          this.fail(s,message);
           if(expired)this.onSessionExpired?.();}
       }
     }
@@ -199,7 +266,10 @@
     }
     receive(s,event) {
       if(!this.current(s))return;
-      if(document.hidden){this.disconnect('Видео отключено: вкладка скрыта.');return;}
+      if(document.hidden){
+        if(!s.permissionHidden||performance.now()>=s.permissionHiddenUntil||!this.canKeepPermissionSocket(s)){this.disconnect('Видео отключено: вкладка скрыта.');return;}
+        if(typeof event.data!=='string')return;
+      }
       if(typeof event.data!=='string')return this.receiveFrame(s,event);
       if(event.data.length>8192)return this.fail(s,'Неверный ответ видео-сервера.');
       let m;try{m=JSON.parse(event.data);}catch{return this.fail(s,'Неверный ответ видео-сервера.');}
@@ -209,7 +279,7 @@
            m.selfId!==s.selfId||m.codec!=='jpeg1'||s.ws.protocol!==PROTOCOL)return this.fail(s,'Неверный видео-протокол.');
         const roster=validRoster(m.participants,m.streams,s.selfId);
         if(!roster)return this.fail(s,'Неверный список видео-участников.');
-        clearTimeout(s.readyTimer);this.phase='ready';this.applyRoster(s,roster);return;
+        clearTimeout(s.readyTimer);this.phase='ready';this.issue='';this.applyRoster(s,roster);return;
       }
       if(keys(m,'type','n')&&m.type==='ping'&&u32(m.n)){this.send(s,{type:'pong',n:m.n});return;}
       if(keys(m,'type','participants','streams')&&m.type==='roster') {
@@ -235,7 +305,7 @@
         for(const [id,w] of s.watchers)if(w.phase==='pending')this.removeWatcher(s,id,false);
         if(s.outgoing){s.outgoing=null;clearTimeout(s.outTimer);}
         if(s.incoming?.answered){s.incoming=null;clearTimeout(s.inTimer);}
-        this.onNotice?.(statusError(m.code));this.changed();return;
+        this.issue=statusError(m.code);this.onNotice?.(this.issue);this.changed();return;
       }
       if(this.assistance(s,m))return;
       this.fail(s,'Неверный ответ видео-сервера.');
@@ -255,25 +325,29 @@
       if(!s||this.phase!=='ready'||s.source||s.cancelledStart||s.stopPending||!kind(which)||!caps[which])return;
       const src={kind:which,phase:'permission',generation:++this.generation,stream:null,video:null,canvas:null,overlay:null,
         timer:null,streamId:null,sent:0,dropped:0,seq:0,quality:QUALITY[this.settings.quality]||.58};
-      s.source=src;this.changed();
-      let stream;
+      this.issue='';s.source=src;this.changed();
+      let stream,stage='permission';
       try {
         const size=PRESETS[this.settings.resolution];
         // Invoke the capture/chooser immediately in the user's click. No mic
         // or system audio is requested by the visual feature.
         if(which==='screen')stream=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:this.settings.fps}},audio:false});
         else stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:size[0]},height:{ideal:size[1]},frameRate:{ideal:this.settings.fps}},audio:false});
-        if(!this.current(s)||s.source!==src||document.hidden){stopStream(stream);return;}
+        if(!this.current(s)||s.source!==src){stopStream(stream);return;}
+        if(document.hidden){stopStream(stream);this.disconnect('Разрешение получено в скрытой вкладке. Откройте Takt и включите источник снова.');return;}
+        clearTimeout(s.permissionHiddenTimer);s.permissionHidden=false;
         for(const t of stream.getAudioTracks()){t.stop();stream.removeTrack(t);}
         const tracks=stream.getVideoTracks();
         if(tracks.length!==1||tracks[0].readyState!=='live')throw new Error('no video');
-        src.stream=stream;
-        tracks[0].addEventListener('ended',()=>{if(this.current(s)&&s.source===src){this.stopLocal(s,true);this.onNotice?.('Источник видео остановлен.');this.changed();}},{once:true});
+        src.stream=stream;stage='preview';
+        tracks[0].addEventListener('ended',()=>{if(this.current(s)&&s.source===src){this.stopLocal(s,true);this.issue='Источник видео остановлен.';this.onNotice?.(this.issue);this.changed();}},{once:true});
         const video=document.createElement('video');
-        video.muted=true;video.playsInline=true;video.autoplay=true;video.srcObject=stream;src.video=video;
+        video.defaultMuted=true;video.muted=true;video.playsInline=true;video.setAttribute('muted','');video.setAttribute('playsinline','');
+        // Explicit play is intentional: WebKit can suspend detached autoplay
+        // video. Keep the live preview attached while this room is visible.
+        video.srcObject=stream;src.video=video;
         src.phase='preview';this.changed();
-        let timer;
-        await Promise.race([video.play(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('preview timeout')),6000);})]).finally(()=>clearTimeout(timer));
+        await playPreview(video);
         if(!this.current(s)||s.source!==src)return;
         const fitted=fit(video.videoWidth,video.videoHeight,this.settings.resolution);
         if(!fitted)throw new Error('invalid preview');
@@ -284,9 +358,19 @@
         if(!this.send(s,{type:'start',kind:src.kind,width:src.width,height:src.height,fps:src.fps,controlCapable:src.kind==='screen'}))return;
         s.startTimer=setTimeout(()=>this.fail(s,'Видео-сервер не подтвердил трансляцию.'),6000);
         this.changed();
-      }catch{
+      }catch(e){
         stopStream(stream);
-        if(this.current(s)&&s.source===src){this.stopLocal(s,false);this.onNotice?.('Камера или экран не разрешены либо недоступны.');this.changed();}
+        if(this.current(s)&&s.source===src){
+          if(document.hidden){this.disconnect('Видео не включено в скрытой вкладке. Откройте Takt и попробуйте снова.');return;}
+          clearTimeout(s.permissionHiddenTimer);s.permissionHidden=false;
+          this.stopLocal(s,false);
+          this.issue=stage==='preview'?'Браузер не запустил предпросмотр. Проверьте разрешения и включите источник снова.':
+            e?.name==='NotAllowedError'||e?.name==='SecurityError'?(which==='camera'?'Доступ к камере запрещён. Разрешите камеру для Takt в настройках браузера.':'Выбор экрана отменён или запрещён браузером. Нажмите «Показать экран» и выберите источник.'):
+            e?.name==='NotFoundError'?(which==='camera'?'Камера не найдена. Подключите камеру и попробуйте снова.':'Источник экрана не найден.'):
+            e?.name==='NotReadableError'||e?.name==='AbortError'?'Источник видео недоступен или занят другой программой. Попробуйте снова.':
+            'Не удалось включить источник видео. Проверьте устройство и разрешения браузера.';
+          this.onNotice?.(this.issue);this.changed();
+        }
       }
     }
     started(s,m) {
@@ -310,6 +394,13 @@
       const began=performance.now(),period=1000/src.fps;
       try {
         if(s.ws?.readyState!==WebSocket.OPEN)return this.fail(s,'Видео-соединение завершено.');
+        if(src.video.paused) {
+          // Resume only the same, already-authorized stream; never reacquire
+          // a device or a ticket. Repeated interruption ends the source.
+          if(src.lastResumeAt&&began-src.lastResumeAt<5000)throw new Error('preview paused');
+          src.lastResumeAt=began;await playPreview(src.video);
+          if(!this.current(s)||s.source!==src||document.hidden)return;
+        }
         if(s.ws.bufferedAmount>MAX_BUFFER-MAX_JPEG||src.video.readyState<2) {src.dropped++;if(this.settings.quality==='auto')src.quality=Math.max(.25,src.quality-.04);}
         else {
           const ctx=src.canvas.getContext('2d',{alpha:false});
@@ -345,13 +436,13 @@
             }else src.dropped++;
           }else src.dropped++;
         }
-      }catch{if(this.current(s)&&s.source===src){this.stopLocal(s,true);this.onNotice?.('Видео остановлено из-за ошибки кодирования.');this.changed();}return;}
+      }catch{if(this.current(s)&&s.source===src){this.stopLocal(s,true);this.issue='Видео приостановлено браузером или устройством. Включите источник снова.';this.onNotice?.(this.issue);this.changed();}return;}
       if(!this.current(s)||s.source!==src)return;
       if(performance.now()-src.lastStats>1000){src.lastStats=performance.now();this.changed('stats');}
       // Never send a burst of overdue frames. A source runs one encoder only.
       src.timer=setTimeout(()=>{void this.encode(s,src);},Math.max(1,period-(performance.now()-began)));
     }
-    stop(){const s=this.session;if(s){this.stopLocal(s,true);this.changed();}}
+    stop(){const s=this.session;if(s){this.issue='';this.stopLocal(s,true);this.changed();}}
     requestStop(s,id) {
       s.stopPending=id;
       if(this.send(s,{type:'stop',streamId:id}))s.stopTimer=setTimeout(()=>this.fail(s,'Видео-сервер не подтвердил остановку.'),6000);
@@ -376,9 +467,9 @@
       const info=s.streams.find(x=>x.streamId===streamId&&x.ownerId!==s.selfId);
       if(!info)return;
       const canvas=document.createElement('canvas');canvas.width=info.width;canvas.height=info.height;
-      const watcher={phase:'pending',canvas,info,decoding:false,lastSeq:-1,frames:0};
+      const watcher={phase:'pending',canvas,info,decoding:false,lastSeq:-1,frames:0,decodeFailures:0};
       canvas.addEventListener('pointermove',e=>this.pointerMove(s,watcher,e));
-      s.watchers.set(streamId,watcher);if(!this.send(s,{type:'watch',streamId,enabled:true}))return;
+      this.issue='';s.watchers.set(streamId,watcher);if(!this.send(s,{type:'watch',streamId,enabled:true}))return;
       this.changed();
     }
     removeWatcher(s,id,send) {
@@ -405,11 +496,13 @@
       w.decoding=true;
       let bitmap;
       try {
-        bitmap=await createImageBitmap(new Blob([parsed.bytes],{type:'image/jpeg'}));
-        if(!this.current(s)||s.watchers.get(streamId)!==w||bitmap.width!==info.width||bitmap.height!==info.height)return;
+        bitmap=await decodeJpeg(parsed.bytes);
+        if(!this.current(s)||s.watchers.get(streamId)!==w||(bitmap.naturalWidth||bitmap.width)!==info.width||(bitmap.naturalHeight||bitmap.height)!==info.height)return;
         w.canvas.getContext('2d',{alpha:false}).drawImage(bitmap,0,0);
-        if(w.frames++===0)this.changed('first-frame');
-      }catch{}finally{bitmap?.close();w.decoding=false;}
+        const recovered=w.decodeFailures>=3;
+        if(w.frames++===0||recovered){if(recovered)this.issue='';this.changed('first-frame');}
+        w.decodeFailures=0;
+      }catch{if(this.current(s)&&s.watchers.get(streamId)===w&&++w.decodeFailures===3){this.issue='Кадры поступают, но браузер не смог декодировать видео. Остановите просмотр и попробуйте снова.';this.changed();}}finally{if(typeof bitmap?.close==='function')bitmap.close();else bitmap?.removeAttribute('src');w.decoding=false;}
     }
     setViewVisible(visible) {
       this.viewVisible=Boolean(visible);
@@ -514,13 +607,13 @@
     }
     fail(s,message) {
       if(!this.current(s))return;
-      const target=this.target;this.disconnect('',true);this.target=target;this.phase='failed';this.changed();this.onNotice?.(message);
+      const target=this.target;this.disconnect('',true);this.target=target;this.phase='failed';this.issue=message;this.changed();this.onNotice?.(message);
     }
     disconnect(message='',preserve=false) {
       const s=this.session;this.session=null;
-      this.phase='idle';if(!preserve)this.target=null;
+      this.phase='idle';this.issue=message;if(!preserve)this.target=null;
       if(s){
-        s.abort.abort();for(const t of [s.readyTimer,s.startTimer,s.stopTimer,s.grantTimer,s.pointerTimer,s.inTimer,s.outTimer])clearTimeout(t);
+        s.abort.abort();for(const t of [s.readyTimer,s.startTimer,s.stopTimer,s.grantTimer,s.pointerTimer,s.inTimer,s.outTimer,s.permissionHiddenTimer])clearTimeout(t);
         this.stopLocal(s,false);for(const id of [...s.watchers.keys()])this.removeWatcher(s,id,false);
         if(s.ws){s.ws.onmessage=s.ws.onopen=s.ws.onerror=s.ws.onclose=null;safe(()=>s.ws.close(1000));}
       }

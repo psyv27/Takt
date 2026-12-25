@@ -164,9 +164,23 @@ for(const mobileEntry of [false,true]) test(
     // generated canvas MediaStream in place of the platform chooser; no
     // physical display or private desktop can be captured by this fixture.
     await evaluate(`(()=>{const md=navigator.mediaDevices,orig=md.getUserMedia.bind(md);
-      window.__cameraCalls=0;window.__audioCalls=0;window.__displayCalls=0;window.__streams=[];window.__timers=[];
+      window.__cameraCalls=0;window.__audioCalls=0;window.__displayCalls=0;window.__streams=[];window.__timers=[];window.__promptGrace=false;
       md.getUserMedia=async c=>{if(c.audio)window.__audioCalls++;if(c.video){window.__cameraCalls++;if(window.__cameraCalls===1)throw new DOMException('fixture','NotAllowedError');}
-        const stream=await orig(c);window.__streams.push(stream);return stream;};
+        if(window.__promptGrace){
+          window.__promptGrace=false;
+          Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+          document.dispatchEvent(new Event('visibilitychange'));
+          window.__cameraGrace=media.permissionPending()&&media.session?.permissionHidden&&voice.session?.permissionHidden&&voice.session.playbackGate.gain.value===0&&!media.session.source.stream&&!voice.snapshot()?.micOn;
+          await new Promise(r=>setTimeout(r,150));
+          delete document.hidden;document.dispatchEvent(new Event('visibilitychange'));
+        }
+        const stream=await orig(c);window.__streams.push(stream);
+        if(window.__grantWhileHidden){
+          window.__grantWhileHidden=false;
+          Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+          document.dispatchEvent(new Event('visibilitychange'));
+        }
+        return stream;};
       Object.defineProperty(md,'getDisplayMedia',{configurable:true,value:async c=>{
         window.__displayCalls++;if(c.audio)throw new Error('visual audio must be false');
         if(window.__displayCalls===1)throw new DOMException('fixture','NotAllowedError');
@@ -200,8 +214,12 @@ for(const mobileEntry of [false,true]) test(
     await gesture('button.camera-start');
     await when('window.__cameraCalls===1&&media.snapshot().source===null','camera permission denied');
     assert.equal(p1.streams.length,0);
+    await has('#media-workspace .call-diagnostic','Доступ к камере запрещён');
+    await evaluate('window.__promptGrace=true');
     await gesture('button.camera-start');
     await when('media.snapshot().source?.phase==="active"','actual fake-camera stream started');
+    assert.ok(await evaluate('window.__cameraGrace&&voice.snapshot()?.phase==="ready"&&voice.session.playbackGate.gain.value===1&&!document.hidden'),'temporary permission prompt preserves inactive voice and media sockets');
+    assert.ok(await evaluate('media.session.source.video.isConnected&&media.session.source.video.muted&&media.session.source.video.playsInline&&!media.session.source.video.paused'));
     const cam=await evaluate('media.snapshot().source.streamId');
     await until(()=>p1.streams.some(x=>x.streamId===cam),'native sees camera');
     p1.send({type:'watch',streamId:cam,enabled:true});
@@ -232,6 +250,13 @@ for(const mobileEntry of [false,true]) test(
     await until(()=>!p1.streams.some(x=>x.streamId===cam),'camera stopped');
     await when('!media.snapshot().transition','camera stop acknowledged');
     assert.ok(await evaluate('window.__streams.every(s=>s.getTracks().every(t=>t.readyState==="ended"))'));
+    await evaluate('window.__grantWhileHidden=true');
+    await gesture('button.camera-start');
+    await when('document.hidden&&media.snapshot().phase==="idle"','hidden permission grant closes media');
+    assert.ok(await evaluate('window.__streams.every(s=>s.getTracks().every(t=>t.readyState==="ended"))'));
+    await evaluate('delete document.hidden;document.dispatchEvent(new Event("visibilitychange"));');
+    await gesture('#media-workspace button.primary');
+    await when('media.snapshot().phase==="ready"','explicit media reconnect after hidden grant');
     await gesture('button.screen-start');
     await when('window.__displayCalls===1&&media.snapshot().source===null','display permission denied');
     await gesture('button.screen-start');
@@ -274,6 +299,9 @@ for(const mobileEntry of [false,true]) test(
     p1.send({type:'start',kind:'screen',width:320,height:180,fps:3,controlCapable:true});
     const nativeScreen=(await p1.event('started',x=>x.kind==='screen')).streamId;
     await when('media.snapshot().streams.some(x=>x.streamId==='+nativeScreen+')','browser sees native stream');
+    // Exercise the actual bounded image-element decoder used where older
+    // WebKit lacks createImageBitmap. The JPEG is still from a live peer.
+    await evaluate('window.__bitmap=globalThis.createImageBitmap;globalThis.createImageBitmap=undefined');
     await gesture('button[data-stream-id="'+nativeScreen+'"]');
     await when('media.snapshot().watchers.some(x=>x.streamId==='+nativeScreen+'&&x.phase==="watching")','browser watch acknowledged');
     const jpg=Buffer.from(jpeg,'base64'),packet=Buffer.alloc(9+jpg.length);
@@ -281,6 +309,7 @@ for(const mobileEntry of [false,true]) test(
     p1.socket.send(packet);
     await when('media.snapshot().watchers.some(x=>x.streamId==='+nativeScreen+'&&x.frames>0)','actual decoded browser JPEG');
     assert.ok(await evaluate('(()=>{const c=media.viewerElement('+nativeScreen+');const p=c.getContext("2d").getImageData(100,60,1,1).data;return p[0]>100&&p[3]===255;})()'));
+    await evaluate('globalThis.createImageBitmap=window.__bitmap;delete window.__bitmap');
     await gesture('button.pointer-request-button');
     const pointerReq=await p1.event('control.request',x=>x.requesterId===webId);
     p1.send({type:'control.answer',streamId:nativeScreen,requestId:pointerReq.requestId,allow:true});

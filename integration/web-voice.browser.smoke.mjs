@@ -157,25 +157,50 @@ test('real Chromium web voice: two native peers, permission/mute, gains, devices
     // Actual browser APIs, with one deliberate denied permission and Chromium's
     // generated (never physical) audio stream for subsequent user gestures.
     await evaluate(`(()=>{const md=navigator.mediaDevices,orig=md.getUserMedia.bind(md);
-      window.__gumCalls=0;window.__testStreams=[];window.__denyOnce=true;
-      md.getUserMedia=async c=>{window.__gumCalls++;window.__lastMediaConstraints=c;if(window.__denyOnce){window.__denyOnce=false;throw new DOMException('fixture','NotAllowedError');}const s=await orig(c);window.__testStreams.push(s);return s;};
+      window.__gumCalls=0;window.__testStreams=[];window.__denyOnce=true;window.__promptGrace=false;
+      md.getUserMedia=async c=>{
+        window.__gumCalls++;window.__lastMediaConstraints=c;
+        if(window.__denyOnce){window.__denyOnce=false;throw new DOMException('fixture','NotAllowedError');}
+        if(window.__promptGrace){
+          window.__promptGrace=false;
+          // Real mobile OS permission sheets may temporarily hide the page
+          // and suspend AudioContext before a granted stream is returned.
+          Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+          document.dispatchEvent(new Event('visibilitychange'));
+          window.__voiceGrace=voice.permissionPending()&&voice.session?.permissionHidden&&media.session?.permissionHidden&&voice.session.playbackGate.gain.value===0&&!voice.snapshot()?.micOn&&!media.snapshot().source;
+          await voice.session?.ctx.suspend();
+          await new Promise(r=>setTimeout(r,150));
+          delete document.hidden;document.dispatchEvent(new Event('visibilitychange'));
+        }
+        const s=await orig(c);window.__testStreams.push(s);
+        if(window.__grantWhileHidden){
+          window.__grantWhileHidden=false;
+          Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+          document.dispatchEvent(new Event('visibilitychange'));
+        }
+        return s;
+      };
     })()`);
     await gesture('button.voice-link');
-    await when('voice.snapshot()?.phase==="ready"&&voice.snapshot().participants.length===3','three-way real browser join');
+    await when('voice.snapshot()?.phase==="ready"&&voice.snapshot().participants.length===3&&media.snapshot().phase==="ready"','three-way real browser join');
     assert.equal(await evaluate('window.__gumCalls'),0,'join must not ask for microphone');
     assert.equal(await evaluate('voice.snapshot().micOn'),false);
     assert.ok(await evaluate('voice.session.ws.protocol==="takt.voice.pcmu.v1"&&!voice.session.ws.url.includes("?")'));
     await gesture(micSelector);
     await when('window.__gumCalls===1&&!voice.snapshot().desiredMic','permission denial keeps mic muted');
     assert.equal(await evaluate('voice.snapshot().micOn'),false);
+    await has('.voice-room-intro .call-diagnostic','Доступ к микрофону запрещён');
+    await evaluate('window.__promptGrace=true');
     await gesture(micSelector);
     await when('voice.snapshot()?.micOn===true&&window.__gumCalls===2','actual fake media permission + authoritative mic ack');
+    assert.ok(await evaluate('window.__voiceGrace&&media.snapshot().phase==="ready"&&voice.session.playbackGate.gain.value===1&&!document.hidden'),'temporary permission prompt preserves only inactive ready sessions');
     const nonzero=x=>x.length===337&&x.readBigUInt64BE(1)===BigInt(webId)&&x.subarray(17).some(b=>b!==0xff&&b!==0x7f);
     await until(()=>p1.frames.some(nonzero)&&p2.frames.some(nonzero),'both native peers receive nonzero synthetic browser PCMU');
     const sample=p1.frames.find(nonzero);
     assert.ok(sample);assert.equal(sample[0],2);
     assert.ok(p2.frames.some(x=>x.equals(sample)),'three-way forwarding matches native packets');
     assert.ok(sample.subarray(17).some(x=>x!==0xff&&x!==0x7f),'browser fake audio was actually encoded');
+    await when('voice.snapshot().txFrames>0&&document.querySelector("#voice-flow").textContent.includes("В сеть: ")','actual voice transmit counters');
     // Actual downlink playback graph receives two native-protocol contributors.
     for(const p of [p1,p2])p.socket.send(JSON.stringify({type:'mic',enabled:true}));
     await when('voice.snapshot().participants.filter(p=>p.mic).length===3','three authoritative mic states');
@@ -280,8 +305,29 @@ test('real Chromium web voice: two native peers, permission/mute, gains, devices
     await when('voice.snapshot()===null','hidden tab releases voice');
     assert.ok(await evaluate('window.__testStreams.every(s=>s.getTracks().every(t=>t.readyState==="ended"))'));
     await until(()=>!p1.roster.some(p=>p.userId===webId),'native peers see hidden-tab leave');
+    // Optional media-element output support can exist while WebKit rejects
+    // MediaStream-backed playback. The real audio graph must use the default
+    // AudioContext destination rather than failing the entire voice session.
+    await evaluate(`(()=>{
+      window.__sinkDescriptor=Object.getOwnPropertyDescriptor(AudioContext.prototype,'setSinkId');
+      window.__playDescriptor=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'play');
+      window.__mediaSinkDescriptor=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'setSinkId');
+      Object.defineProperty(AudioContext.prototype,'setSinkId',{configurable:true,value:undefined});
+      Object.defineProperty(HTMLMediaElement.prototype,'setSinkId',{configurable:true,value:async()=>{}});
+      Object.defineProperty(HTMLMediaElement.prototype,'play',{configurable:true,value:function(){
+        if(this.tagName==='AUDIO')return Promise.reject(new DOMException('fixture','NotAllowedError'));
+        return window.__playDescriptor.value.call(this);
+      }});
+    })()`);
     await gesture('.voice-room-controls button.primary');
     await when('voice.snapshot()?.phase==="ready"','explicit rejoin starts muted');
+    assert.ok(await evaluate('voice.session.mediaSinkFailed&&voice.session.destination===voice.session.ctx.destination'));
+    await has('.voice-room-intro .call-diagnostic','системный выход');
+    await evaluate(`(()=>{
+      for(const [proto,key,descriptor] of [[AudioContext.prototype,'setSinkId',window.__sinkDescriptor],[HTMLMediaElement.prototype,'play',window.__playDescriptor],[HTMLMediaElement.prototype,'setSinkId',window.__mediaSinkDescriptor]]){
+        if(descriptor)Object.defineProperty(proto,key,descriptor);else delete proto[key];
+      }
+    })()`);
     assert.equal(await evaluate('voice.snapshot().micOn'),false);
     await gesture('#open-menu');
     await when('document.querySelector("#drawer").open','drawer for community switch');
@@ -307,6 +353,16 @@ test('real Chromium web voice: two native peers, permission/mute, gains, devices
     await has('#content','Свои · голосовой тест');
     await gesture('#content .voice-join');
     await when('voice.snapshot()?.phase==="ready"','explicit rejoin after logout');
+    // If the OS grants permission while still hidden, do not keep a track,
+    // transmit, or automatically re-enable after returning to the foreground.
+    await evaluate('window.__grantWhileHidden=true');
+    await gesture(micSelector);
+    await when('document.hidden&&voice.snapshot()===null','hidden permission result closes voice');
+    assert.ok(await evaluate('window.__testStreams.every(s=>s.getTracks().every(t=>t.readyState==="ended"))'));
+    await evaluate('delete document.hidden;document.dispatchEvent(new Event("visibilitychange"));');
+    await until(()=>!p1.roster.some(p=>p.userId===webId),'hidden grant removed voice peer');
+    await gesture('.voice-room-controls button.primary');
+    await when('voice.snapshot()?.phase==="ready"','explicit rejoin after hidden grant');
     await gesture(micSelector);
     await when('voice.snapshot()?.micOn===true','explicit mic before revocation');
     await action(a,'member.remove',{communityId:cid,userId:webId});
