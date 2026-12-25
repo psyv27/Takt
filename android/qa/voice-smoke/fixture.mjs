@@ -1,0 +1,12 @@
+import {writeFileSync as write} from 'node:fs';
+import {randomBytes} from 'node:crypto';
+import {once} from 'node:events';
+import {openAccounts,accountServer} from '../../../accounts/service.mjs';
+import {testCertificate} from '../../../accounts/test-cert.mjs';
+const tls=testCertificate(), db=openAccounts(':memory:');
+await db.initialize({username:'fixture_owner',password:randomBytes(24).toString('base64url')});
+const server=accountServer(db,{...tls,origin:'https://127.0.0.1:0'});server.listen(0,'127.0.0.1');
+await once(server,'listening');
+write(process.argv[2]+'/cert.pem',tls.cert);
+write(process.argv[2]+'/origin','https://127.0.0.1:'+server.address().port);
+setTimeout(()=>{server.close(); db.close();process.exit(0);},120000).unref();

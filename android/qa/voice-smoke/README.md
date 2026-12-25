@@ -1,0 +1,13 @@
+# Optional three-client voice smoke test
+
+Run from a **combined Accounts group-voice + Android** checkout. This exercises the production Android Java `Api`, the same OkHttp TLS 1.3/WebSocket configuration used by `VoiceSession`, and a real Node Accounts server bound to a randomly selected IPv4 loopback port. Three generated test users exchange synthetic PCM samples. There is no connection to the default hosted Takt server, and no real audio device is opened.
+
+Prerequisites: Python 3.8+, JDK 17+ (including `keytool`), Node 24.15+ and the repo's existing Android build dependencies. The Accounts test-certificate helper uses OpenSSL on Linux/macOS and PowerShell 7 on Windows.
+
+1. Install the pinned server dependency in your **test checkout**: `npm ci --prefix accounts --ignore-scripts --omit=optional`.
+2. Build the existing Android unit tests with Gradle 8.9: from `android/` run `gradle --no-daemon :app:testDebugUnitTest`. Set `ANDROID_HOME` to your SDK containing platform 35. The smoke runner reads JARs from the Gradle cache and checks their exact SHA-256. Alternatively `TAKT_QA_JARS` can point to a flat directory of those same four unmodified JARs; `TAKT_QA_ANDROID_JAR` can point to an existing Android 15 framework JAR in a test environment.
+3. From the repo root run `python android/qa/voice-smoke/run.py` (or `python3`).
+
+The runner compiles into a temporary directory, starts the server with an in-memory database, and trusts one ephemeral loopback certificate **only in its test JVM**. It never changes the OS trust store or application TLS logic. No passwords, tickets, media, or private keys are written to the repository. The server and temporary files are discarded at the end.
+
+Expected: three account registrations, invitations, scoped voice tickets, three muted joins, one speaker heard by the other two, a second speaker heard by the first, both streams mixed at the third, no self-echo, then mute acknowledgement and participant departure. A failed assertion or a handshake error exits nonzero. This is not a handset, radio-network, permission-dialog, or microphone/speaker test, and does not replace APK/lint or physical checks. It is not invoked by the normal CI build.
