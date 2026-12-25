@@ -1,6 +1,6 @@
 # Takt
 
-Takt is a small community chat app for Windows, Android and supported browsers. Sign in to your communities, use their text channels, and join account-authenticated group voice. The compatible visual-media alpha adds bounded camera and screen sharing. Windows also retains an optional two-person private room. Each new client feature requires the corresponding tested Accounts service version.
+Takt is a small community chat app for Windows, Android and supported browsers. Sign in to your communities, use their text channels, and join account-authenticated group voice. The compatible visual-media alpha adds bounded camera and screen sharing. The current Windows home opens the account/community interface; the older two-person relay transport remains in the repository for compatibility. Each new client feature requires the corresponding tested Accounts service version.
 
 ## Download
 
@@ -15,12 +15,12 @@ Sign in to GitHub with access to this private repository before downloading. Use
 
 ## Choose how to connect
 
-- **Community text chat on Windows and Android:** the new clients select the Takt Accounts pilot at `https://92.5.16.202` by default. Sign in or register with your username and password; no server address is needed for the default. Ask your pilot organizer for a community invitation, join, then open a text channel. The app shows the latest 50 messages. TLS protects messages in transit. The server stores readable text.
+- **Community text chat on Windows, Android and Web:** the new clients select the Takt Accounts pilot at `https://92.5.16.202` by default. Sign in or register with your username and password; no server address is needed for the default. Ask your pilot organizer for a community invitation, join, then open a text channel. The app shows the latest 50 messages. TLS protects messages in transit. The server stores readable text.
 - **Community voice (development alpha):** open a voice channel in a community you belong to and join with the microphone off. Enable it explicitly to speak. You can keep the call while reading and writing in the same community; the visible call controls remain available. Android and browser calls stop when the app or page leaves the foreground. Web voice uses the same authenticated room as Windows and Android on the compatible server. See [group voice and staging tests](GROUP-VOICE.md) and [negotiated quality profiles](QUALITY-ALPHA.md). This feature requires the matching Accounts server version.
 - **Camera and screen sharing (development alpha):** select a voice channel in your community, then explicitly choose and start a camera or screen source. Other participants choose what to watch. A supported screen can receive consent-based pointer guidance in the owner's preview. This is bounded JPEG image streaming, not a smooth game broadcast. See [visual media and consent](MEDIA-ALPHA.md). A separate compatible [attended Windows desktop assistance](DESKTOP-ASSISTANCE.md) mode offers actual mouse and keyboard input after distinct named approval and local arm; it is not unattended access and changing the foreground app requires new local consent.
-- **Private rooms on Windows** work without an account. Open the optional private-room tool from the account screen. Both people need compatible builds. For Internet mode, the host enters the relay address and organizer key, creates a room, and shares only the invitation. The guest pastes the invitation and joins. For a local connection, select a shared LAN or VPN address instead.
+- **Community and room names:** search the community list or rooms already loaded in your selected authorized community by name. Text and voice rooms are labeled separately with their actual names. Opening a voice-room result displays the room; it does not join, enable a microphone, or start capture. This is local catalog search, not public discovery or message search.
 
-Use **Other server** (`Другой сервер`) on the sign-in screen for a separate trusted HTTPS Accounts server, or **Takt server** (`Сервер Takt`) to switch back. The default works when the pilot Accounts service is running. Both release clients verify the server certificate and identity; do not use plaintext HTTP or bypass certificate errors. For private tests, use separate test credentials.
+Use **Other server** (`Другой сервер`) on the sign-in screen for a separate trusted HTTPS Accounts server, or **Takt server** (`Сервер Takt`) to switch back. The default works when the pilot Accounts service is running. The native release clients and supported browsers verify the server certificate and identity; do not use plaintext HTTP or bypass certificate errors. For private tests, use separate test credentials.
 
 The Accounts address and the relay address serve different purposes. A relay alone cannot provide Android chat. Group voice requires a compatible staged Accounts server; the private relay alone does not provide it. The compatible visual-media alpha provides camera and screen image streaming and explicitly consented pointer guidance on supported platforms. The independent attended assistance mode is actual guarded input on an eligible Windows host, never on Android/Web hosts or without explicit local permission.
 
@@ -28,11 +28,11 @@ The Accounts address and the relay address serve different purposes. A relay alo
 
 The Windows, Android and browser community interfaces use the approved Takt dark slate-and-violet visual language. The desktop layout has a community rail, separate text and voice channel groups, a central message pane, and a roster. The compact Windows view and mobile browsers adapt the layout to smaller screens; Android uses a focused channel catalogue and dedicated chat while keeping the active call controls visible.
 
-The mockup is a visual direction, not a promise of every depicted feature. Avatars currently use deterministic initials; Windows displays the active voice roster or identifies recent message authors, while Android and Web can show the community member list. The app does not invent user presence or unread counts. Image attachments, emoji reactions, search, pins and general message notifications are not implemented by this theme change. The compatible server enables group voice in the native Windows and Android clients and supported browsers. The sound settings select available input/output devices; select a remote participant to adjust local volume (0–200%) or mute them without affecting other listeners. Actual device routing depends on the operating system and browser. Screenshots for design review use isolated synthetic accounts and messages; actual Android handset layout and hardware audio still require acceptance testing.
+The mockup is a visual direction, not a promise of every depicted feature. Avatars currently use deterministic initials; Windows displays the active voice roster or identifies recent message authors, while Android and Web can show the community member list. The app does not invent user presence or unread counts. Image attachments, emoji reactions, message-content search, pins and general message notifications are not implemented by this theme change. The compatible server enables group voice in the native Windows and Android clients and supported browsers. The sound settings select available input/output devices; select a remote participant to adjust local volume (0–200%) or mute them without affecting other listeners. Actual device routing depends on the operating system and browser. Screenshots for design review use isolated synthetic accounts and messages; actual Android handset layout and hardware audio still require acceptance testing.
 
-## Your first private Windows call
+## Legacy private-room compatibility (older builds)
 
-1. Send the single-use invitation privately. It contains a secret and expires after five minutes.
+The current Windows community interface no longer exposes the old personal-room route. The legacy relay protocol and service are retained for compatible older builds; the following instructions apply only to those builds.
 2. Join voice when you are ready. The microphone starts muted. Use **Ctrl + Alt + M** if the shortcut is available, or click the microphone button.
 3. Leave voice to keep chatting, or leave the room to end the session. You will need a new invitation next time.
 
@@ -50,7 +50,7 @@ cargo test --locked --release -- --test-threads=1
 cargo build --locked --release --bin takt
 ```
 
-The portable client is written to `target/release/takt.exe`. The Accounts panel uses WinHTTP and needs system support for TLS 1.3 and a trusted server certificate. Some Windows 10 systems can only use the private-room features.
+The portable client is written to `target/release/takt.exe`. The Accounts panel uses WinHTTP and needs system support for TLS 1.3 and a trusted server certificate. Windows systems without TLS 1.3 support cannot connect to the Accounts service; use a supported Windows version or trusted HTTPS browser instead.
 
 ### Android
 
