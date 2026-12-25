@@ -1,11 +1,11 @@
 # Group voice alpha
 
-This development build adds account-authenticated community voice channels. It is separate from the original two-person TKR2 private rooms. The initial integration baseline keeps the voice screen separate; simultaneous browsing of text channels while staying in voice is a follow-up acceptance requirement, not a completed feature of this baseline. It must be tested with a compatible Accounts server before it is used by pilot users.
+This development build adds account-authenticated community voice channels. It is separate from the original two-person TKR2 private rooms. The integrated candidate keeps the call active while browsing text channels in the same community, with a persistent visible call bar. Switching communities or joining a different voice channel terminates the old call. Physical device acceptance remains required. It must be tested with a compatible Accounts server before it is used by pilot users.
 
 ## Join a voice channel
 
 - On Windows the app opens the account sign-in first. Android also opens sign-in. Enter your login or register on the selected trusted Accounts server, choose a community you actually belong to, then select its voice channel.
-- Join the channel with your microphone **off**. The roster displays the people connected to that channel and their microphone state. Click the microphone button explicitly to speak; on Android approve the system microphone permission only if you want to use it. Denying permission keeps you muted.
+- Join the channel with your microphone **off**. The roster displays the people connected to that channel and their microphone state. Use the call bar to mute or leave while browsing text channels, or return to the voice roster without starting a new call. Click the microphone button explicitly to speak; on Android approve the system microphone permission only if you want to use it. Denying permission keeps you muted.
 - Leaving, changing channels, signing out, losing the session, closing the Windows call window or leaving the Android foreground must stop microphone capture and clear the audio buffers. The Android alpha is foreground-only; it does not run a background call service.
 - Windows can still use the optional legacy private-room tool without an account. It retains the original invitation and organizer-key protocol. Do not mix account voice credentials with private-room keys.
 
