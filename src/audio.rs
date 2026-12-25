@@ -156,6 +156,14 @@ struct WaveHeader {
 const HSIZE: u32 = size_of::<WaveHeader>() as u32;
 #[link(name = "winmm")]
 extern "system" {
+    fn waveInGetNumDevs()->u32;
+    fn waveOutGetNumDevs()->u32;
+    fn waveInGetDevCapsW(id:usize,caps:*mut WaveCaps,size:u32)->u32;
+    fn waveOutGetDevCapsW(id:usize,caps:*mut WaveCaps,size:u32)->u32;
+    fn waveInMessage(id:usize,message:u32,p1:usize,p2:usize)->u32;
+    fn waveOutMessage(id:usize,message:u32,p1:usize,p2:usize)->u32;
+    fn waveInGetID(handle:usize,id:*mut u32)->u32;
+    fn waveOutGetID(handle:usize,id:*mut u32)->u32;
     fn waveInOpen(
         h: *mut usize,
         id: u32,
@@ -183,6 +191,85 @@ extern "system" {
     fn waveOutWrite(h: usize, p: *mut WaveHeader, size: u32) -> u32;
     fn waveOutReset(h: usize) -> u32;
     fn waveOutClose(h: usize) -> u32;
+}
+// WinMM endpoint IDs are stable across reboot and ordinary USB unplug/replug
+// (Microsoft Core Audio "Endpoint ID Strings", mmddk.h). Enumerating and
+// querying driver metadata does not open a recording/playback device.
+#[repr(C)]
+struct WaveCaps { manufacturer:u16,product:u16,version:u32,name:[u16;32],formats:u32,channels:u16,pad:u16,support:u32 }
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct AudioDevice { pub key:String,pub name:String,pub id:u32 }
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct AudioRoute { pub input:Option<String>, pub output:Option<String> }
+const MAPPER:u32=u32::MAX;
+unsafe fn message(input:bool,id:u32,m:u32,p1:usize,p2:usize)->u32{
+    if input{waveInMessage(id as usize,m,p1,p2)}else{waveOutMessage(id as usize,m,p1,p2)}
+}
+unsafe fn endpoint(input:bool,id:u32)->Option<String>{
+    // Prefer MMDevice endpoint ID; fall back to device-interface identifier.
+    for (size_code,id_code) in [(0x812,0x811),(0x80d,0x80c)]{
+        let mut bytes=0u32;
+        if message(input,id,size_code,(&mut bytes as *mut u32) as usize,0)!=0 || !(2..=4096).contains(&bytes)||bytes%2!=0{continue}
+        let mut buf=vec![0u16;bytes as usize/2];
+        if message(input,id,id_code,buf.as_mut_ptr() as usize,bytes as usize)!=0{continue}
+        let end=buf.iter().position(|x|*x==0).unwrap_or(buf.len());
+        if let Ok(text)=String::from_utf16(&buf[..end]){
+            if !text.is_empty(){return Some(format!("{id_code:x}:{}",text.to_lowercase()))}
+        }
+    }
+    None
+}
+pub fn devices(input:bool)->Vec<AudioDevice>{
+    unsafe {
+        let count=if input{waveInGetNumDevs()}else{waveOutGetNumDevs()};
+        let mut list=Vec::new();
+        for id in 0..count.min(128){
+            let mut c:WaveCaps=zeroed();
+            let size=if input{size_of::<WaveCaps>()-4}else{size_of::<WaveCaps>()};
+            let rc=if input{waveInGetDevCapsW(id as usize,&mut c,size as u32)}else{waveOutGetDevCapsW(id as usize,&mut c,size as u32)};
+            if rc!=0{continue}
+            let name=String::from_utf16_lossy(&c.name[..c.name.iter().position(|x|*x==0).unwrap_or(c.name.len())]);
+            let name=if name.trim().is_empty(){format!("Устройство {}",id+1)}else{name};
+            let key=endpoint(input,id).unwrap_or_else(||format!("caps:{:04x}:{:04x}:{}",c.manufacturer,c.product,name.to_lowercase()));
+            list.push(AudioDevice{key,name,id});
+        }
+        // Ambiguous fallback identifiers must not silently select the wrong mic.
+        let mut counts=std::collections::BTreeMap::new();
+        for d in &list{*counts.entry(d.key.clone()).or_insert(0usize)+=1;}
+        list.retain(|d|counts.get(&d.key)==Some(&1));
+        list
+    }
+}
+fn choose(list:&[AudioDevice],key:Option<&str>,preferred:Option<u32>)->Option<AudioDevice>{
+    match key{
+        Some(k)=>list.iter().find(|d|d.key==k).cloned(),
+        None=>preferred.and_then(|id|list.iter().find(|d|d.id==id)).cloned(),
+    }
+}
+fn default_id(input:bool)->Option<u32>{
+    unsafe{let mut id=MAPPER;let mut flags=0u32;
+        if message(input,MAPPER,0x2015,(&mut id as *mut u32) as usize,(&mut flags as *mut u32) as usize)==0&&id!=MAPPER{Some(id)}else{None}}
+}
+#[derive(Clone)]
+struct Target { id:u32,key:Option<String>,default:bool }
+fn target(input:bool,choice:Option<&str>)->io::Result<Target>{
+    let list=devices(input);
+    if let Some(d)=choose(&list,choice,default_id(input)){
+        Ok(Target{id:d.id,key:Some(d.key),default:choice.is_none()})
+    }else if choice.is_none(){
+        // If the default has no stable identity, use the preferred numeric ID,
+        // never substitute a different explicit input selection.
+        let preferred=default_id(input);
+        if input&&preferred.is_none(){return Err(io::Error::other("Микрофон Windows по умолчанию недоступен"))}
+        Ok(Target{id:preferred.unwrap_or(MAPPER),key:None,default:true})
+    }else{Err(io::Error::other("Выбранное аудиоустройство недоступно"))}
+}
+fn still_present(input:bool,t:&Target)->bool{
+    if t.default{
+        let Some(now)=default_id(input)else{return t.id==MAPPER&&t.key.is_none()};
+        if now!=t.id{return false}
+    }
+    t.key.as_ref().is_none_or(|k|devices(input).iter().any(|d|d.id==t.id&&&d.key==k))
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -238,6 +325,10 @@ impl Drop for Device {
 }
 impl Device {
     fn new(input: bool, gsm: bool) -> io::Result<Self> {
+        Self::open_target(input,gsm,&Target{id:MAPPER,key:None,default:false},||true)
+    }
+    fn open_target(input:bool,gsm:bool,target:&Target,enabled:impl Fn()->bool)->io::Result<Self> {
+        if !enabled(){return Err(io::Error::other("Отменено"))}
         // The mixed account output queues at most three 40-ms blocks; keep
         // the legacy and microphone ring size unchanged.
         let slot_count=if gsm||input{5}else{3};
@@ -255,10 +346,18 @@ impl Device {
                 if dev.ev == 0 {
                     return Err(io::Error::last_os_error());
                 }
-                check(waveInOpen(&mut dev.h, u32::MAX, &PCM, dev.ev, 0, 0x50000))?;
+                check(waveInOpen(&mut dev.h, target.id, &PCM, dev.ev, 0, 0x50000))?;
             } else {
-                check(waveOutOpen(&mut dev.h, u32::MAX, &PCM, 0, 0, 0))?;
+                check(waveOutOpen(&mut dev.h, target.id, &PCM, 0, 0, 0))?;
             }
+            // Verify actual selected endpoint before recording starts or PCM
+            // reaches a speaker, including a device-index hotplug race.
+            if target.key.is_some(){
+                let mut id=MAPPER;
+                check(if input{waveInGetID(dev.h,&mut id)}else{waveOutGetID(dev.h,&mut id)})?;
+                if id!=target.id||!still_present(input,target){return Err(io::Error::other("Аудиоустройство изменилось"))}
+            }
+            if !enabled(){return Err(io::Error::other("Отменено"))}
             for _ in 0..slot_count {
                 let b: Box<Slot> = Box::new(zeroed());
                 let p = b.hdr.get();
@@ -275,6 +374,7 @@ impl Device {
                 }
             }
             if input {
+                if !enabled(){return Err(io::Error::other("Отменено"))}
                 check(waveInStart(dev.h))?;
             }
         }
@@ -310,20 +410,25 @@ pub fn capture(
     gate_on: impl Fn() -> bool,
     mut send: impl FnMut([u8; BLOCK]),
 ) -> io::Result<()> {
-    capture_frames(true, enabled, gate_on, |samples, codec| {
+    capture_frames(true, None, enabled, gate_on, |samples, codec| {
         send(codec.as_mut().ok_or_else(|| io::Error::other("Нет кодека GSM"))?.encode(samples)?);
         Ok(())
     })
 }
+#[cfg(test)]
 pub fn capture_pcm(
     enabled: impl Fn() -> bool,
     gate_on: impl Fn() -> bool,
-    mut send: impl FnMut(Pcm),
+    send: impl FnMut(Pcm),
 ) -> io::Result<()> {
-    capture_frames(false, enabled, gate_on, |samples, _| {send(*samples); Ok(())})
+    capture_pcm_on(None,enabled,gate_on,send)
+}
+pub fn capture_pcm_on(choice:Option<&str>,enabled:impl Fn()->bool,gate_on:impl Fn()->bool,mut send:impl FnMut(Pcm))->io::Result<()>{
+    capture_frames(false,Some(choice),enabled,gate_on,|samples,_|{send(*samples);Ok(())})
 }
 fn capture_frames(
     gsm: bool,
+    choice:Option<Option<&str>>,
     enabled: impl Fn() -> bool,
     gate_on: impl Fn() -> bool,
     mut send: impl FnMut(&Pcm, &mut Option<Codec>) -> io::Result<()>,
@@ -331,9 +436,21 @@ fn capture_frames(
     if !enabled() {
         return Ok(());
     }
-    let mut d = Device::new(true, gsm)?;
+    let selected=choice.map(|c|target(true,c)).transpose()?;
+    if !enabled(){return Ok(())}
+    let mut d = match &selected{
+        Some(t)=>Device::open_target(true,gsm,t,&enabled)?,
+        None=>Device::new(true,gsm)?,
+    };
+    let mut checked=std::time::Instant::now();
     let mut gate = Gate::default();
     while enabled() {
+        if checked.elapsed()>=std::time::Duration::from_millis(750){
+            checked=std::time::Instant::now();
+            if selected.as_ref().is_some_and(|t|!still_present(true,t)){
+                return Err(io::Error::other("Микрофон отключён. Выберите устройство и включите микрофон снова."));
+            }
+        }
         let s = &d.slots[d.index];
         let p = s.hdr.get();
         unsafe {
@@ -381,9 +498,13 @@ impl Speaker {
 }
 // One output device for the already mixed account voice PCM. Each slot
 // belongs to WinMM until returned, never overwrite an in-flight buffer.
-pub struct PcmSpeaker(Device);
+pub struct PcmSpeaker(Device,Target);
 impl PcmSpeaker {
-    pub fn open() -> io::Result<Self> { Device::new(false, false).map(Self) }
+    pub fn open_on(choice:Option<&str>)->io::Result<Self>{
+        let t=target(false,choice)?;
+        Device::open_target(false,false,&t,||true).map(|d|Self(d,t))
+    }
+    pub fn available(&self)->bool{still_present(false,&self.1)}
     pub fn play(&mut self, data: &Pcm) -> io::Result<()> {
         let d = &mut self.0;
         let s = &d.slots[d.index];
@@ -451,4 +572,17 @@ fn report_device_formats() {
         let output = waveOutOpen(std::ptr::null_mut(), u32::MAX, &PCM, 0, 0, 1);
         println!("WinMM query (0 = supported) mic: {input}, playback: {output}");
     }
+}
+
+#[test]
+fn device_selection_is_stable_and_missing_input_does_not_switch() {
+    let list=vec![AudioDevice{key:"headset".into(),name:"Headset".into(),id:7},AudioDevice{key:"desk".into(),name:"Desk".into(),id:2}];
+    assert_eq!(choose(&list,Some("headset"),Some(2)).unwrap().id,7);
+    assert_eq!(choose(&list,None,Some(2)).unwrap().id,2);
+    assert!(choose(&list,Some("unplugged"),Some(2)).is_none());
+    capture_pcm_on(Some("not-a-real-device"),||false,||panic!("gate"),|_|panic!("capture")).unwrap();
+    // Read only metadata, not device names or audio.
+    let (inputs,outputs)=(devices(true),devices(false));
+    println!("WinMM stable device metadata available: {} input, {} output (no device opened)",inputs.len(),outputs.len());
+    assert_eq!(size_of::<WaveCaps>(),84);
 }

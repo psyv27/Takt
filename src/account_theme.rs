@@ -7,6 +7,7 @@ pub const TITLE:u32=0x191b26;
 pub const RAIL:u32=0x12141e;
 pub const SIDE:u32=0x1b1d2b;
 pub const MAIN:u32=0x222433;
+pub const VOICE_MAIN:u32=0x131521;
 pub const HEADER:u32=0x282c37;
 pub const ROSTER:u32=0x1a1c2b;
 pub const SELECTED:u32=0x3f414e;
@@ -27,17 +28,17 @@ impl BoxR{
 #[derive(Clone,Copy)]
 pub struct Layout{
     pub w:i32,pub h:i32,pub rail:i32,pub side:i32,pub roster:i32,pub main_x:i32,pub main_w:i32,
-    pub text_count:usize,pub voice_count:usize,
+    pub text_count:usize,pub voice_count:usize,pub status_h:i32,
 }
 impl Layout {
     pub fn new(w:i32,h:i32)->Self{
         let rail=64;let side=if w>=1000{230}else{207};
         let roster=if w>=960{212}else{0};let main_x=rail+side;
-        Self{w,h,rail,side,roster,main_x,main_w:(w-main_x-roster).max(190),text_count:0,voice_count:0}
+        Self{w,h,rail,side,roster,main_x,main_w:(w-main_x-roster).max(190),text_count:0,voice_count:0,status_h:23}
     }
     pub fn roster_x(self)->i32{self.w-self.roster}
     pub fn client(self,id:i32,signed:bool,call:bool,roster_page:bool)->BoxR{
-        let Self{w,h,rail,side,roster,main_x,main_w,text_count,voice_count}=self;
+        let Self{w,h,rail,side,roster,main_x,main_w,text_count,voice_count,status_h}=self;
         let sx=rail+12;let sw=side-24;let mx=main_x;let mw=main_w;
         let right=self.roster_x();let footer=h-48;
         let form_w=(mw-48).clamp(236,500);let form_x=mx+(mw-form_w)/2;
@@ -45,7 +46,7 @@ impl Layout {
         let card_y=((h-485)/2).max(8);
         let fx=card_x+32;let fw=card_w-64;
         let panel_y=card_y+72;
-        let voice_bottom=footer-if call{106}else{18};
+        let voice_bottom=footer-if call{100}else{18};
         let banner_h=if h>=600{88}else{60};
         let text_top=48+banner_h+36;
         let nav_space=(voice_bottom-text_top-34-40).max(68);
@@ -84,30 +85,37 @@ impl Layout {
             OPEN_CHAT=>rect(sx,join_y,sw,32),
             ACTOR=>rect(sx+32,footer+7,sw-75,32),
             SETTINGS=>rect(rail+side-43,footer+7,31,32),
-            VOICE_BAR=>rect(sx,footer-104,sw,36),
-            VOICE_MIC=>rect(sx,footer-68,bw,30),
-            VOICE_DEAF=>rect(sx+bw+8,footer-68,bw,30),
+            VOICE_BAR=>rect(sx,footer-98,sw,31),
+            VOICE_MIC=>rect(sx,footer-65,bw,29),
+            VOICE_DEAF=>rect(sx+bw+8,footer-65,bw,29),
             VOICE_NAV=>rect(sx,footer-34,bw,29),
             VOICE_LEAVE=>rect(sx+bw+8,footer-34,bw,29),
             CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE=>rect(mx+18,7,mw-126,35),
             CHAT_REFRESH=>rect(mx+mw-100,9,84,31),
             CHAT_BACK=>rect(mx+mw-94,9,78,31),
-            STATUS=>rect(mx+18,54,mw-36,42),
-            CHAT_HISTORY=>rect(mx+10,100,mw-20,h-185),
+            STATUS=>rect(mx+18,54,mw-36,status_h),
+            CHAT_HISTORY=>rect(mx+10,58+status_h,mw-20,h-141-status_h),
             CHAT_PROMPT=>rect(mx+25,h-77,mw-132,20),
             CHAT_INPUT=>rect(mx+25,h-56,mw-132,29),
             CHAT_SEND=>rect(mx+mw-91,h-73,68,47),
             CHAT_NEW=>rect(mx+mw-132,54,114,28),
             CHAT_NOTE=>rect(mx+18,h-21,mw-35,18),
-            VOICE_NOTE=>rect(mx+24,h-48,mw-48,40),
+            VOICE_NOTE=>rect(mx+24,h-if roster>0{42}else{26},mw-48,if roster>0{34}else{22}),
             EMPTY_HINT=>rect(mx+26,(h/2-10).max(105),mw-52,56),
             ROSTER_TITLE=>if roster>0{rect(right+14,12,roster-28,35)}else{rect(mx+18,101,mw-36,27)},
-            VOICE_MEMBERS=>if roster>0{rect(right+8,60,roster-16,h-if call{171}else{79})}
-                else if roster_page {rect(mx+18,132,mw-36,h-248)}else{rect(0,0,1,1)},
-            VOICE_PEER_MUTE=>if roster>0{rect(right+12,h-99,roster-24,31)}else{rect(mx+18,h-107,mw-36,31)},
-            VOICE_VOLUME_DOWN=>if roster>0{rect(right+12,h-59,(roster-30)/2,34)}else{rect(mx+18,h-69,(mw-43)/2,31)},
-            VOICE_VOLUME_UP=>if roster>0{rect(right+18+(roster-30)/2,h-59,(roster-30)/2,34)}
-                else{rect(mx+24+(mw-43)/2,h-69,(mw-43)/2,31)},
+            VOICE_MEMBERS=>if roster>0{rect(right+8,60,roster-16,h-if call{188}else{79})}
+                else if roster_page {rect(mx+18,132,mw-36,h-270)}else{rect(0,0,1,1)},
+            VOICE_PEER_TITLE=>if roster>0{rect(right+14,h-117,roster-81,25)}else{rect(mx+20,h-126,mw-108,25)},
+            VOICE_GAIN_TEXT=>if roster>0{rect(right+roster-62,h-117,48,25)}else{rect(mx+mw-66,h-126,48,25)},
+            VOICE_SLIDER=>if roster>0{rect(right+14,h-87,roster-28,27)}else{rect(mx+20,h-96,mw-40,27)},
+            VOICE_PEER_MUTE=>if roster>0{rect(right+14,h-47,roster-28,32)}else{rect(mx+20,h-61,mw-40,29)},
+            AUDIO_TAB|AUDIO_ACCOUNT_TAB=>rect(mx+mw-104,9,88,31),
+            AUDIO_INPUT_LABEL=>rect(form_x,100,form_w,23),
+            AUDIO_INPUT_LIST=>rect(form_x,128,form_w,98),
+            AUDIO_OUTPUT_LABEL=>rect(form_x,246,form_w,23),
+            AUDIO_OUTPUT_LIST=>rect(form_x,274,form_w,98),
+            AUDIO_RESCAN=>rect(form_x,391,form_w,34),
+            AUDIO_NOTE=>rect(form_x,438,form_w,65),
             SETTINGS_NOTE=>rect(form_x,104,form_w,32),
             ROLE=>rect(form_x,137,form_w,25),
             REFRESH=>rect(form_x,166,form_w,32),
@@ -195,11 +203,31 @@ pub fn avatar_color(name:&str)->u32{
 pub unsafe fn avatar(d:H,rect:Rect,font:H,name:&str){
     raw_round(d,rect,avatar_color(name),100);label(d,font,&initials(name),rect,TEXT,1);
 }
-pub unsafe fn button(item:&Draw){
+// Full background coverage is mandatory: a real Win32 BUTTON may erase
+// itself to COLOR_BTNFACE before WM_DRAWITEM. Rounded corners must overwrite
+// every pixel with the surrounding panel (including actual maximized windows).
+pub fn control_background(id:i32,(signed,voice_page,wide):(bool,bool,bool))->u32{
+    if !signed{
+        return if matches!(id,USER|PASSWORD|SERVER){INPUT_BG}else{SIDE};
+    }
+    let center=if voice_page{VOICE_MAIN}else{MAIN};
+    match id {
+        GROUPS|RAIL_PLUS=>RAIL,
+        GROUP_LABEL|CHANNEL_LABEL|VOICE_CHANNEL_LABEL|CHANNELS|VOICE_CHANNELS|VOICE_BAR|
+        OPEN_CHAT|VOICE_MIC|VOICE_DEAF|VOICE_NAV|VOICE_LEAVE=>SIDE,
+        ACTOR|SETTINGS=>TITLE,
+        VOICE_MEMBERS|ROSTER_TITLE|VOICE_PEER_TITLE|VOICE_GAIN_TEXT|VOICE_SLIDER|VOICE_PEER_MUTE=>if wide{ROSTER}else{center},
+        CHAT_INPUT|VALUE|CHAT_PROMPT|CHAT_SEND|AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>INPUT_BG,
+        CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE|CHAT_REFRESH|CHAT_BACK|AUDIO_TAB|AUDIO_ACCOUNT_TAB=>HEADER,
+        _=>center,
+    }
+}
+pub unsafe fn button(item:&Draw,context:(bool,bool,bool)){
     let id=item.id as i32;let disabled=item.state&4!=0;let pressed=item.state&1!=0;
     let primary=matches!(id,LOGIN|OPEN_CHAT|CHAT_SEND);let danger=id==VOICE_LEAVE||id==LOGOUT_ALL;
     let bg=if disabled{0x303240}else if pressed{0x514a91}else if primary{ACCENT}else if danger{0x943c51}else if id==SETTINGS||id==RAIL_PLUS{0x353746}else{0x353743};
     let fg=if disabled{DIM}else{TEXT};
+    raw_fill(item.dc,item.rect,control_background(id,context));
     raw_round(item.dc,item.rect,bg,7);
     let mut buf=[0u16;256];let n=GetWindowTextW(item.hwnd,buf.as_mut_ptr(),buf.len() as i32).max(0) as usize;
     let text=String::from_utf16_lossy(&buf[..n]);
@@ -208,6 +236,23 @@ pub unsafe fn button(item:&Draw){
     if item.state&16!=0&&item.state&0x200==0{
         let mut r=item.rect;r.left+=px(3);r.top+=px(3);r.right-=px(3);r.bottom-=px(3);DrawFocusRect(item.dc,&r);
     }
+}
+#[repr(C)]
+pub struct Notify{pub hwnd:H,pub id:usize,pub code:i32}
+#[repr(C)]
+pub struct CustomDraw{pub header:Notify,pub stage:u32,pub dc:H,pub rect:Rect,pub item:usize,pub state:u32,pub param:isize}
+pub unsafe fn draw_slider(item:&CustomDraw,context:(bool,bool,bool)){
+    let mut r=Rect::default();GetClientRect(item.header.hwnd,&mut r);
+    let bg=control_background(VOICE_SLIDER,context);raw_fill(item.dc,r,bg);
+    let mut channel=Rect::default();let mut thumb=Rect::default();
+    SendMessageW(item.header.hwnd,0x41a,0,&mut channel as *mut Rect as isize); // TBM_GETCHANNELRECT
+    SendMessageW(item.header.hwnd,0x419,0,&mut thumb as *mut Rect as isize); // TBM_GETTHUMBRECT
+    let cy=(r.top+r.bottom)/2;let tx=(thumb.left+thumb.right)/2;
+    let track=Rect{left:channel.left,top:cy-px(3),right:channel.right,bottom:cy+px(3)};
+    raw_round(item.dc,track,SELECTED,3);
+    raw_round(item.dc,Rect{right:tx.clamp(track.left+1,track.right.max(track.left+1)),..track},ACCENT,3);
+    raw_round(item.dc,Rect{left:tx-px(7),top:cy-px(7),right:tx+px(7),bottom:cy+px(7)},TEXT,8);
+    if GetFocus()==item.header.hwnd{let mut focus=r;focus.left+=1;focus.right-=1;focus.top+=1;focus.bottom-=1;DrawFocusRect(item.dc,&focus);}
 }
 #[repr(C)]
 pub struct Measure{pub kind:u32,pub id:u32,pub item:u32,pub width:u32,pub height:u32,pub data:usize}
@@ -257,21 +302,22 @@ pub unsafe fn measure_row(w:H,row:&ChatRow)->u32{
     // Native list items have a platform height ceiling. Message text is
     // bounded separately; fallback calculation covers normal wrapping even
     // if an offscreen DC reports an incomplete measured rectangle.
-    let padding=if row.continuation{px(12)}else{px(49)};
-    (r.bottom.max(px((lines.min(50)*20) as i32))+padding).max(px(if row.continuation{32}else{70})).min(255) as u32
+    let padding=if row.continuation{px(6)}else{px(34)};
+    (r.bottom.max(px((lines.min(50)*19) as i32))+padding).max(px(if row.continuation{25}else{55})).min(255) as u32
 }
 pub unsafe fn measure(w:H,item:&mut Measure){
     item.height=match item.id as i32{
         GROUPS=>px(59) as u32,
         CHANNELS|VOICE_CHANNELS=>px(34) as u32,
-        VOICE_MEMBERS=>px(53) as u32,
+        VOICE_MEMBERS=>px(47) as u32,
+        AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>px(30) as u32,
         CHAT_HISTORY if item.data!=0=>measure_row(GetDlgItem(w,CHAT_HISTORY),&*(item.data as *const ChatRow)),
         _=>px(38) as u32
     };
 }
 pub unsafe fn list(item:&Draw,bold:H,small:H){
     let id=item.id as i32;
-    let background=if id==GROUPS{RAIL}else if id==CHAT_HISTORY{MAIN}else if id==VOICE_MEMBERS{ROSTER}else{SIDE};
+    let background=if id==CHAT_HISTORY{MAIN}else{control_background(id,RENDER_CONTEXT.with(|c|c.get()))};
     raw_fill(item.dc,item.rect,background);
     if item.item==u32::MAX{return}
     let use_font=SendMessageW(item.hwnd,0x31,0,0) as H;
@@ -282,20 +328,20 @@ pub unsafe fn list(item:&Draw,bold:H,small:H){
         if item.data==0{return}
         let row=&*(item.data as *const ChatRow);
         if row.continuation{
-            wrap(item.dc,use_font,&row.body,Rect{left:r.left+px(65),top:r.top+px(4),right:r.right-px(8),bottom:r.bottom-px(4)},TEXT,0);
+            wrap(item.dc,use_font,&row.body,Rect{left:r.left+px(65),top:r.top+px(1),right:r.right-px(8),bottom:r.bottom-px(1)},TEXT,0);
             return;
         }
-        let ar=Rect{left:r.left+px(10),top:r.top+px(10),right:r.left+px(52),bottom:r.top+px(52)};
+        let ar=Rect{left:r.left+px(13),top:r.top+px(5),right:r.left+px(49),bottom:r.top+px(41)};
         avatar(item.dc,ar,bold,&row.username);
-        let header=Rect{left:r.left+px(65),top:r.top+px(7),right:r.right-px(7),bottom:r.top+px(28)};
+        let header=Rect{left:r.left+px(65),top:r.top+px(3),right:r.right-px(7),bottom:r.top+px(23)};
         let mut name_size=header;
         let old=SelectObject(item.dc,bold);
         DrawTextW(item.dc,wide(&row.username).as_ptr(),-1,&mut name_size,0x800|0x20|0x400);
         SelectObject(item.dc,old);
-        let name_right=(name_size.right+px(8)).min(header.right-px(63));
+        let name_right=(name_size.right+px(8)).min(header.right-px(100));
         label(item.dc,bold,&row.username,Rect{right:name_right,..header},if row.own{LAVENDER}else{0xc9bbff},0);
         label(item.dc,small,&row.timestamp,Rect{left:name_right+px(3),..header},MUTED,0);
-        let body=Rect{left:r.left+px(65),top:r.top+px(30),right:r.right-px(8),bottom:r.bottom-px(10)};
+        let body=Rect{left:r.left+px(65),top:r.top+px(24),right:r.right-px(8),bottom:r.bottom-px(3)};
         wrap(item.dc,use_font,&row.body,body,TEXT,0);return;
     }
     let value=list_text(item);
@@ -308,10 +354,14 @@ pub unsafe fn list(item:&Draw,bold:H,small:H){
     }else if id==VOICE_MEMBERS{
         if selected{raw_round(item.dc,Rect{left:r.left+px(2),top:r.top+px(2),right:r.right-px(2),bottom:r.bottom-px(2)},SELECTED,7);}
         let (name,detail)=value.split_once("    ·    ").unwrap_or((&value,""));
-        let ar=Rect{left:r.left+px(4),top:r.top+px(8),right:r.left+px(39),bottom:r.top+px(43)};
+        let ar=Rect{left:r.left+px(4),top:r.top+px(6),right:r.left+px(36),bottom:r.top+px(38)};
         avatar(item.dc,ar,bold,name);
-        label(item.dc,bold,name,Rect{left:r.left+px(46),top:r.top+px(4),right:r.right-px(3),bottom:r.top+px(25)},TEXT,0);
-        label(item.dc,small,detail,Rect{left:r.left+px(46),top:r.top+px(26),right:r.right-px(3),bottom:r.bottom-px(4)},MUTED,0);
+        label(item.dc,bold,name,Rect{left:r.left+px(43),top:r.top+px(2),right:r.right-px(3),bottom:r.top+px(23)},TEXT,0);
+        label(item.dc,small,detail,Rect{left:r.left+px(43),top:r.top+px(23),right:r.right-px(3),bottom:r.bottom-px(3)},MUTED,0);
+    }else if matches!(id,AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST){
+        let row=Rect{left:r.left+px(3),top:r.top+px(2),right:r.right-px(3),bottom:r.bottom-px(2)};
+        if selected{raw_round(item.dc,row,0x5d568b,6);}
+        label(item.dc,if selected{bold}else{use_font},&value,Rect{left:r.left+px(10),right:r.right-px(8),..r},if selected{TEXT}else{MUTED},0);
     }else{
         let row=Rect{left:r.left+px(2),top:r.top+px(2),right:r.right-px(2),bottom:r.bottom-px(2)};
         if selected{raw_round(item.dc,row,SELECTED,6);}
@@ -321,7 +371,7 @@ pub unsafe fn list(item:&Draw,bold:H,small:H){
 }
 pub unsafe fn background(p:&Panel,d:H){
     let l=p.layout;let signed=p.user.is_some();let call=p.voice.is_some();let h=l.h;let w=l.w;let form=p.settings_open;
-    fill(d,BoxR::new(0,0,w,h),if signed&&p.voice_page&&!form{0x131521}else if signed{MAIN}else{RAIL});
+    fill(d,BoxR::new(0,0,w,h),if signed&&p.voice_page&&!form{VOICE_MAIN}else if signed{MAIN}else{RAIL});
     if !signed{
         let cw=(w-48).clamp(340,430);let x=(w-cw)/2;let y=((h-485)/2).max(8);
         rounded(d,BoxR::new(x-1,y-1,cw+2,(h-y-8).min(520)),LINE,17);
@@ -344,10 +394,21 @@ pub unsafe fn background(p:&Panel,d:H){
     fill(d,BoxR::new(l.rail,h-48,l.side,48),TITLE);
     fill(d,BoxR::new(l.rail,h-49,l.side,1),LINE);
     if let Some(user)=&p.user{avatar(d,BoxR::new(l.rail+10,h-41,32,32).raw(),p.bold,&user.username);}
-    if call{fill(d,BoxR::new(l.rail+7,h-155,l.side-14,1),LINE);}
+    if call{fill(d,BoxR::new(l.rail+7,h-149,l.side-14,1),LINE);}
+    if p.selected_peer().is_some(){
+        if l.roster>0{fill(d,BoxR::new(l.roster_x()+14,h-126,l.roster-28,1),LINE);}
+        else if p.voice_page&&!form{fill(d,BoxR::new(l.main_x+20,h-134,l.main_w-40,1),LINE);}
+    }
     if form{
-        let v=l.client(VALUE,true,call,p.voice_page);
-        rounded(d,BoxR::new(v.x-3,v.y-3,v.w+6,v.h+6),INPUT_BG,8);
+        if p.audio_settings{
+            for id in [AUDIO_INPUT_LIST,AUDIO_OUTPUT_LIST]{
+                let v=l.client(id,true,call,p.voice_page);
+                rounded(d,BoxR::new(v.x-2,v.y-2,v.w+4,v.h+4),INPUT_BG,8);
+            }
+        }else{
+            let v=l.client(VALUE,true,call,p.voice_page);
+            rounded(d,BoxR::new(v.x-3,v.y-3,v.w+6,v.h+6),INPUT_BG,8);
+        }
     } else if p.chat.is_some()&&!p.voice_page{
         rounded(d,BoxR::new(l.main_x+13,h-79,l.main_w-26,57),INPUT_BG,11);
     }else if p.voice_page{

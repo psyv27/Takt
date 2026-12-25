@@ -1,9 +1,11 @@
 //! Separate native account/catalog window. Network operations run on one
 //! worker, never on the room/voice UI thread. Guest rooms remain independent.
-use crate::{accounts::{self, Actor, Channel, ChannelKey, Community, Detail, Error, Message, Origin, Secret, Session, VoiceTicket, HISTORY_LIMIT}, group_voice::{Call,Snapshot}, wide, win::*};
+use crate::{accounts::{self, Actor, Channel, ChannelKey, Community, Detail, Error, Message, Origin, Secret, Session, VoiceTicket, HISTORY_LIMIT}, group_voice::{Call,Snapshot}, audio::{self,AudioDevice}, wide, win::*};
 use std::{cell::RefCell, mem::zeroed, ptr::null, sync::mpsc::{self, Receiver, Sender, TryRecvError}};
 #[path="account_theme.rs"] mod theme;
 use theme::{Layout,ChatRow};
+#[path="account_preferences.rs"] mod preferences;
+use preferences::Preferences;
 
 const WINDOW_WIDTH: i32 = 1120;
 const WINDOW_HEIGHT: i32 = 720;
@@ -51,8 +53,8 @@ const VOICE_MIC:i32=140;
 const VOICE_DEAF:i32=141;
 const VOICE_LEAVE:i32=142;
 const VOICE_PEER_MUTE:i32=143;
-const VOICE_VOLUME_DOWN:i32=144;
-const VOICE_VOLUME_UP:i32=145;
+const VOICE_SLIDER:i32=144;
+const VOICE_GAIN_TEXT:i32=145;
 const VOICE_NOTE:i32=146;
 const VOICE_BAR:i32=147;
 const VOICE_NAV:i32=148;
@@ -68,6 +70,16 @@ const EMPTY_TITLE:i32=157;
 const EMPTY_HINT:i32=158;
 const LOGIN_TITLE:i32=159;
 const CHAT_PROMPT:i32=160;
+const VOICE_PEER_TITLE:i32=161;
+const AUDIO_TAB:i32=162;
+const AUDIO_INPUT_LABEL:i32=163;
+const AUDIO_INPUT_LIST:i32=164;
+const AUDIO_OUTPUT_LABEL:i32=165;
+const AUDIO_OUTPUT_LIST:i32=166;
+const AUDIO_RESCAN:i32=167;
+const AUDIO_NOTE:i32=168;
+const AUDIO_ACCOUNT_TAB:i32=169;
+const LAST_CONTROL:i32=AUDIO_ACCOUNT_TAB;
 const VOICE_TIMER:usize=18;
 const TIMER: usize = 17;
 
@@ -181,7 +193,12 @@ pub unsafe fn dialog_message(msg: &mut Msg) -> bool {
     w.is_some_and(|w| IsDialogMessageW(w, msg) != 0)
 }
 
-thread_local! { static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) }; }
+thread_local! {
+    static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
+    // WM_DRAWITEM/WM_CTLCOLOR can be delivered synchronously inside MoveWindow
+    // while Panel is already mutably borrowed. Keep the visible palette here.
+    static RENDER_CONTEXT:std::cell::Cell<(bool,bool,bool)>=const{std::cell::Cell::new((false,false,false))};
+}
 
 fn px(n: i32) -> i32 { (n * system_dpi() + 48) / 96 }
 fn system_dpi() -> i32 {
@@ -212,7 +229,7 @@ unsafe fn button(w: H, font: H, id: i32, s: &str, x: i32, y: i32, width: i32) {
 }
 unsafe fn list(w: H, font: H, id: i32, x: i32, y: i32, width: i32, height: i32) {
     let hwnd=control(w,font,id,"LISTBOX","",0x00210151,x,y,width,height); // dark owner-drawn LBS_HASSTRINGS
-    let item=match id{GROUPS=>59,VOICE_MEMBERS=>53,_=>34};
+    let item=match id{GROUPS=>59,VOICE_MEMBERS=>47,AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>30,_=>34};
     SendMessageW(hwnd,0x1a0,0,px(item) as isize);
 }
 unsafe fn multiline(w:H,font:H,id:i32,read_only:bool,x:i32,y:i32,width:i32,height:i32) {
@@ -221,10 +238,57 @@ unsafe fn multiline(w:H,font:H,id:i32,read_only:bool,x:i32,y:i32,width:i32,heigh
         // Panel owns each stable allocation until LB_RESETCONTENT.
         control(w,font,id,"LISTBOX","",0x00210121,x,y,width,height);
     }else{
-        let hwnd=control(w,font,id,"EDIT","",0x00211044,x,y,width,height);
+        let hwnd=control(w,font,id,"EDIT","",0x00011044,x,y,width,height);
         SendMessageW(hwnd,0xc5,1024,0);
         SendMessageW(hwnd,0xd3,3,(px(5)|(px(5)<<16)) as isize);
     }
+}
+
+#[repr(C)]
+struct CommonControls{size:u32,classes:u32}
+#[link(name="comctl32")]
+extern "system"{fn InitCommonControlsEx(info:*const CommonControls)->i32;}
+unsafe fn slider(w:H,font:H,id:i32)->H{
+    InitCommonControlsEx(&CommonControls{size:8,classes:4});
+    let h=control(w,font,id,"msctls_trackbar32","Громкость участника",0x10010,0,0,100,28);
+    dark_control(h);
+    SendMessageW(h,0x406,1,(200usize<<16) as isize); // TBM_SETRANGE 0..200
+    SendMessageW(h,0x417,0,5); // TBM_SETLINESIZE
+    SendMessageW(h,0x415,0,25); // TBM_SETPAGESIZE
+    h
+}
+#[repr(C)]
+#[derive(Default,Clone,Copy)]
+struct SystemTime{year:u16,month:u16,day_of_week:u16,day:u16,hour:u16,minute:u16,second:u16,millis:u16}
+#[repr(C)]
+struct FileTime{lo:u32,hi:u32}
+#[link(name="kernel32")]
+extern "system"{
+    fn FileTimeToSystemTime(file:*const FileTime,time:*mut SystemTime)->i32;
+    fn SystemTimeToTzSpecificLocalTimeEx(zone:usize,utc:*const SystemTime,local:*mut SystemTime)->i32;
+    fn GetLocalTime(time:*mut SystemTime);
+}
+fn local_message_time(seconds:u64)->(String,(u16,u16,u16)){
+    let mut local=SystemTime::default();let mut utc=SystemTime::default();
+    let mut today=SystemTime::default();
+    let result=seconds.checked_add(11_644_473_600).and_then(|s|s.checked_mul(10_000_000)).is_some_and(|n|unsafe{
+        FileTimeToSystemTime(&FileTime{lo:n as u32,hi:(n>>32) as u32},&mut utc)!=0&&
+        SystemTimeToTzSpecificLocalTimeEx(0,&utc,&mut local)!=0
+    });
+    if result{
+        unsafe{GetLocalTime(&mut today);}
+        let date=(local.year,local.month,local.day);
+        let time=if date==(today.year,today.month,today.day){format!("{:02}:{:02}",local.hour,local.minute)}else{
+            format!("{:02}.{:02} {:02}:{:02}",local.day,local.month,local.hour,local.minute)
+        };
+        (time,date)
+    }else{
+        (format!("{:02}:{:02} UTC",seconds/3600%24,seconds/60%60),(0,0,0))
+    }
+}
+fn grouped_message(previous:Option<&Message>,current:&Message)->bool{
+    previous.is_some_and(|p|p.sender_id==current.sender_id&&p.created_at<=current.created_at&&
+        current.created_at-p.created_at<=300&&local_message_time(p.created_at).1==local_message_time(current.created_at).1)
 }
 
 struct Chat {
@@ -271,7 +335,9 @@ struct VoiceView {
 }
 struct Panel {
     w: H, font: H, bold:H,small:H,title_font:H,legacy: H, layout:Layout,
-    chat_rows:Vec<Box<ChatRow>>,settings_open:bool,selected_voice:Option<usize>,
+    chat_rows:Vec<Box<ChatRow>>,settings_open:bool,audio_settings:bool,selected_voice:Option<usize>,
+    prefs:Preferences,prefs_path:Option<std::path::PathBuf>,prefs_scope:Option<(String,u64)>,
+    input_devices:Vec<AudioDevice>,output_devices:Vec<AudioDevice>,
     commands: Sender<Operation>, replies: Receiver<Reply>,
     custom_server: bool, pending: bool, user: Option<Actor>, groups: Vec<Community>, selected: Option<u64>, can_manage: bool,
     channels: Vec<Channel>, selected_channel: Option<usize>, is_member: bool,
@@ -336,7 +402,7 @@ impl Panel {
         button(w,font,CHAT_BACK,"К каналам",18,474,151);
         button(w,small,CHAT_REFRESH,"↻ Чат",178,474,183);
         button(w,font,CHAT_NEW,"Очистить черновик",370,474,242);
-        text(w,small,CHAT_NOTE,"TLS, не E2EE · Сервер может читать сообщения · Последние 50",18,505,594,34);
+        text(w,small,CHAT_NOTE,"TLS · Не E2EE · Сервер читает чат · Последние 50",18,505,594,34);
         text(w,small,CHAT_PROMPT,"Написать сообщение",18,415,250,20);
         text(w,title_font,VOICE_TITLE,"",18,235,594,35);
         list(w,font,VOICE_MEMBERS,18,261,594,131);
@@ -348,11 +414,20 @@ impl Panel {
         button(w,small,VOICE_LEAVE,"Выйти",442,198,170);
         button(w,small,VOICE_DEAF,"Звук: вкл.",18,403,220);
         button(w,font,VOICE_PEER_MUTE,"Заглушить участника",18,445,220);
-        button(w,small,VOICE_VOLUME_DOWN,"−25%",246,445,179);
-        button(w,small,VOICE_VOLUME_UP,"+25%",433,445,179);
+        slider(w,font,VOICE_SLIDER);
+        text(w,small,VOICE_GAIN_TEXT,"100%",0,0,80,22);
+        text(w,bold,VOICE_PEER_TITLE,"Громкость участника",0,0,200,22);
+        button(w,small,AUDIO_TAB,"Звук",0,0,90);
+        button(w,small,AUDIO_ACCOUNT_TAB,"Аккаунт",0,0,90);
+        text(w,bold,AUDIO_INPUT_LABEL,"МИКРОФОН · устройство ввода",0,0,200,22);
+        list(w,font,AUDIO_INPUT_LIST,0,0,200,100);
+        text(w,bold,AUDIO_OUTPUT_LABEL,"НАУШНИКИ / ДИНАМИКИ · вывод",0,0,200,22);
+        list(w,font,AUDIO_OUTPUT_LIST,0,0,200,100);
+        button(w,font,AUDIO_RESCAN,"Обновить список устройств",0,0,200);
+        text(w,small,AUDIO_NOTE,"Смена микрофона выключает его. Включите вручную. При недоступном выводе используется устройство Windows по умолчанию.",0,0,200,40);
         text(w,small,VOICE_NOTE,"Голос: TLS, не E2EE. Сервер может слышать аудио. Показ экрана — следующий этап.",18,494,594,45);
         let mut state = Self { w, font,bold,small,title_font,legacy:0,layout:Layout::new(WINDOW_WIDTH,WINDOW_HEIGHT),
-            chat_rows:Vec::new(),settings_open:false,selected_voice:None,commands, replies, custom_server:false, pending:false, user:None, groups:Vec::new(), selected:None, can_manage:false,
+            chat_rows:Vec::new(),settings_open:false,audio_settings:false,selected_voice:None,prefs:Preferences::default(),prefs_path:None,prefs_scope:None,input_devices:Vec::new(),output_devices:Vec::new(),commands, replies, custom_server:false, pending:false, user:None, groups:Vec::new(), selected:None, can_manage:false,
             channels:Vec::new(),selected_channel:None,is_member:false,chat:None,retry:None,voice:None,
             voice_page:false,after_pending:None };
         state.relayout();state.enable_controls();
@@ -368,7 +443,7 @@ impl Panel {
         result
     }
     unsafe fn clear_edit(&self, id: i32) { self.set(id, ""); SendMessageW(self.child(id),0xcd,0,0); }
-    unsafe fn status(&self, s: &str) { self.set(STATUS,s); }
+    unsafe fn status(&self, s: &str) { self.set(STATUS,s);if self.user.is_some(){self.position_controls();} }
     unsafe fn show(&self,id:i32,on:bool) { ShowWindow(self.child(id), if on { 5 } else { 0 }); }
     unsafe fn enable(&self,id:i32,on:bool) { EnableWindow(self.child(id),on as i32); }
     unsafe fn relayout(&mut self) {
@@ -384,7 +459,11 @@ impl Panel {
         let mut layout=self.layout;
         layout.text_count=self.channels.iter().filter(|c|!c.voice).count();
         layout.voice_count=self.channels.iter().filter(|c|c.voice).count();
-        for id in SERVER..=CHAT_PROMPT{
+        // Keep normal connected/history status compact; wrap errors and
+        // other longer instructions rather than cropping them.
+        let chars=((layout.main_w-36)/8).max(20) as usize;
+        if self.read(STATUS).chars().count()>chars{layout.status_h=42;}
+        for id in SERVER..=LAST_CONTROL{
             let child=self.child(id);if child==0{continue}
             let rr=layout.client(id,self.user.is_some(),self.voice.is_some(),self.voice_page);
             MoveWindow(child,px(rr.x),px(rr.y),px(rr.w),px(rr.h),1);
@@ -436,6 +515,9 @@ impl Panel {
         let signed=self.user.is_some();
         let voicing=signed&&self.voice.is_some();
         let settings=signed&&self.settings_open;
+        let audio_page=settings&&self.audio_settings;
+        let manage_page=settings&&!audio_page;
+        RENDER_CONTEXT.with(|c|c.set((signed,voicing&&self.voice_page&&!settings,self.layout.roster>0)));
         let roster_page=voicing&&self.voice_page&&!settings;
         let chatting=signed&&self.chat.is_some()&&!roster_page&&!settings;
         let empty=signed&&!chatting&&!roster_page&&!settings;
@@ -446,7 +528,7 @@ impl Panel {
         self.show(SERVER,!signed&&self.custom_server);
         for id in [SERVER,SWITCH_SERVER,USER,PASSWORD,LOGIN,REGISTER]{self.enable(id,!signed&&!self.pending);}
         self.show(STATUS,true);
-        self.show(LEGACY,!signed||settings);
+        self.show(LEGACY,!signed||manage_page);
         self.enable(LEGACY,self.legacy!=0&&(!self.pending||voicing)&&self.after_pending.is_none());
         for id in [GROUPS,GROUP_LABEL,CHANNEL_LABEL,VOICE_CHANNEL_LABEL,CHANNELS,VOICE_CHANNELS,ACTOR,SETTINGS,RAIL_PLUS] {
             self.show(id,signed);
@@ -455,9 +537,14 @@ impl Panel {
         self.enable(SETTINGS,signed);
         self.set(GROUP_LABEL,self.selected.and_then(|id|self.groups.iter().find(|g|g.id==id)).map(|g|g.name.as_str()).unwrap_or("Сообщества"));
         if let Some(user)=self.user.as_ref(){self.set(ACTOR,&user.username);}
-        for id in [SETTINGS_TITLE,SETTINGS_NOTE,LOGOUT,LOGOUT_ALL,REFRESH,FORGET,ROLE,VALUE_LABEL,VALUE,CREATE_GROUP,JOIN_GROUP,CREATE_TEXT,CREATE_VOICE,CATALOG_NOTE] {
-            self.show(id,settings);
+        self.show(SETTINGS_TITLE,settings);
+        self.set(SETTINGS_TITLE,if audio_page{"Настройки звука"}else{"Аккаунт и сообщества"});
+        for id in [SETTINGS_NOTE,LOGOUT,LOGOUT_ALL,REFRESH,FORGET,ROLE,VALUE_LABEL,VALUE,CREATE_GROUP,JOIN_GROUP,CREATE_TEXT,CREATE_VOICE,CATALOG_NOTE]{
+            self.show(id,manage_page);
         }
+        for id in [AUDIO_INPUT_LABEL,AUDIO_INPUT_LIST,AUDIO_OUTPUT_LABEL,AUDIO_OUTPUT_LIST,AUDIO_RESCAN,AUDIO_NOTE]{self.show(id,audio_page);}
+        self.show(AUDIO_TAB,manage_page);self.show(AUDIO_ACCOUNT_TAB,audio_page);
+        for id in [AUDIO_INPUT_LIST,AUDIO_OUTPUT_LIST,AUDIO_RESCAN,AUDIO_TAB,AUDIO_ACCOUNT_TAB]{self.enable(id,settings);}
         for id in [LOGOUT,LOGOUT_ALL,FORGET] {self.enable(id,settings&&(!self.pending||voicing)&&self.after_pending.is_none());}
         for id in [REFRESH,VALUE,CREATE_GROUP,JOIN_GROUP]{self.enable(id,settings&&!self.pending);}
         for id in [CREATE_TEXT,CREATE_VOICE]{self.enable(id,settings&&!self.pending&&self.can_manage);}
@@ -471,7 +558,7 @@ impl Panel {
             }
         }else{"Открыть чат"};
         let already=voice_choice.is_some_and(|c|self.voice.as_ref().is_some_and(|v|v.key.channel==c.id&&Some(v.key.community)==self.selected));
-        self.set(OPEN_CHAT,action);self.show(OPEN_CHAT,signed&&selected.is_some()&&!already);
+        self.set(OPEN_CHAT,action);self.show(OPEN_CHAT,signed&&selected.is_some()&&!already&&!settings);
         self.enable(OPEN_CHAT,signed&&!self.pending&&self.is_member&&selected.is_some());
         for id in [CHAT_TITLE,CHAT_HISTORY,CHAT_INPUT,CHAT_SEND,CHAT_REFRESH,CHAT_NOTE,CHAT_PROMPT]{self.show(id,chatting);}
         self.show(CHAT_NEW,false);
@@ -480,10 +567,12 @@ impl Panel {
         self.enable(CHAT_HISTORY,chatting);
         for id in [EMPTY_TITLE,EMPTY_HINT]{self.show(id,empty);}
         for id in [VOICE_TITLE,VOICE_NOTE]{self.show(id,roster_page);}
+        self.set(VOICE_NOTE,if wide{"Голос: TLS, не E2EE · Сервер может слышать аудио. Показ экрана — следующий этап."}
+            else{"Голос: TLS, не E2EE · Сервер может слышать аудио."});
         let show_roster=signed&&(wide||roster_page);
         self.show(ROSTER_TITLE,show_roster);self.show(VOICE_MEMBERS,show_roster);
         self.set(ROSTER_TITLE,if voicing{"В ГОЛОСЕ"}else{"УЧАСТНИКИ"});
-        for id in [VOICE_PEER_MUTE,VOICE_VOLUME_DOWN,VOICE_VOLUME_UP]{self.show(id,voicing&&show_roster);}
+
         for id in [VOICE_BAR,VOICE_MIC,VOICE_DEAF,VOICE_NAV,VOICE_LEAVE]{self.show(id,voicing);}
         self.enable(VOICE_NAV,voicing);
         self.set(VOICE_NAV,if roster_page{if self.chat.is_some(){"К чату"}else{"К каналам"}}else{"Участники"});
@@ -506,11 +595,72 @@ impl Panel {
         }else{self.set(VOICE_MIC,"Микр.: выкл.");self.set(VOICE_DEAF,"Звук: вкл.");}
         let selected_id=self.voice.as_ref().and_then(|v|v.selected);
         let peer=snapshot.and_then(|s|s.participants.iter().find(|p|Some(p.member.user_id)==selected_id&&p.member.user_id!=s.self_id));
-        self.set(VOICE_PEER_MUTE,if peer.is_some_and(|p|p.local_muted){"Вернуть звук"}else{"Заглушить"});
-        self.enable(VOICE_PEER_MUTE,ready&&show_roster&&peer.is_some());
-        self.enable(VOICE_VOLUME_DOWN,ready&&show_roster&&peer.is_some_and(|p|p.volume>0));
-        self.enable(VOICE_VOLUME_UP,ready&&show_roster&&peer.is_some_and(|p|p.volume<200));
+        for id in [VOICE_PEER_TITLE,VOICE_PEER_MUTE,VOICE_SLIDER,VOICE_GAIN_TEXT]{
+            self.show(id,ready&&show_roster&&peer.is_some());
+            self.enable(id,ready&&show_roster&&peer.is_some());
+        }
+        if let Some(p)=peer{
+            self.set(VOICE_PEER_TITLE,&format!("Звук · {}",p.member.username));
+            self.set(VOICE_GAIN_TEXT,&format!("{}%",p.volume));
+            self.set(VOICE_PEER_MUTE,if p.local_muted{"Включить звук"}else{"Заглушить"});
+            SendMessageW(self.child(VOICE_SLIDER),0x405,1,p.volume as isize);
+        }
         self.position_controls();InvalidateRect(self.w,null(),0);
+    }
+    unsafe fn load_preferences(&mut self,origin:&str,actor:u64){
+        if self.prefs_scope.as_ref().is_some_and(|(old,id)|old==origin&&*id==actor){return}
+        self.prefs_scope=Some((origin.to_owned(),actor));
+        self.prefs_path=preferences::account_path(origin,actor);
+        self.prefs=preferences::load(self.prefs_path.as_deref());
+    }
+    unsafe fn save_preferences(&self){
+        if preferences::save(self.prefs_path.as_deref(),&self.prefs).is_err(){
+            self.status("Настройки применены, но не удалось сохранить их на этом ПК.");
+        }
+    }
+    unsafe fn refresh_audio_devices(&mut self){
+        self.input_devices=audio::devices(true);self.output_devices=audio::devices(false);
+        self.render_devices();
+    }
+    unsafe fn render_devices(&self){
+        for (id,list,choice) in [
+            (AUDIO_INPUT_LIST,&self.input_devices,self.prefs.route.input.as_deref()),
+            (AUDIO_OUTPUT_LIST,&self.output_devices,self.prefs.route.output.as_deref()),
+        ]{
+            let ctrl=self.child(id);SendMessageW(ctrl,0x184,0,0);
+            SendMessageW(ctrl,0x180,0,wide("По умолчанию · Windows").as_ptr() as isize);
+            for d in list{SendMessageW(ctrl,0x180,0,wide(&d.name).as_ptr() as isize);}
+            let selected=match choice{
+                None=>0,
+                Some(key)=>list.iter().position(|d|d.key==key).map(|i|i+1).unwrap_or_else(||{
+                    SendMessageW(ctrl,0x180,0,wide("Выбранное устройство недоступно").as_ptr() as isize);list.len()+1
+                })
+            };
+            SendMessageW(ctrl,0x186,selected,0);
+        }
+    }
+    unsafe fn choose_audio(&mut self,id:i32,selection:usize){
+        let input=id==AUDIO_INPUT_LIST;
+        let list=if input{&self.input_devices}else{&self.output_devices};
+        let choice=if selection==0{None}else if let Some(d)=list.get(selection-1){Some(d.key.clone())}else{return};
+        let current=if input{&mut self.prefs.route.input}else{&mut self.prefs.route.output};
+        if *current==choice{return}
+        *current=choice;
+        if let Some(call)=self.voice.as_ref().and_then(|v|v.call.as_ref()){call.set_route(self.prefs.route.clone());}
+        self.status(if input{"Микрофон выбран. Включите его вручную."}else{"Устройство вывода обновлено."});
+        self.save_preferences();self.voice_tick();self.enable_controls();
+    }
+    unsafe fn selected_peer(&self)->Option<u64>{
+        let v=self.voice.as_ref()?;let s=v.last.as_ref()?;let peer=v.selected?;
+        s.participants.iter().any(|p|p.member.user_id==peer&&peer!=s.self_id).then_some(peer)
+    }
+    unsafe fn peer_gain(&mut self,volume:u16,save:bool){
+        if let Some(peer)=self.selected_peer(){
+            if let Some(level)=self.voice.as_ref().and_then(|v|v.call.as_ref()).and_then(|c|c.user_volume(peer,volume)){
+                self.prefs.remember(peer,level);if save{self.save_preferences();}
+                self.voice_tick();
+            }
+        }
     }
     unsafe fn submit(&mut self, op: Operation, label: &str) {
         if self.pending { return; }
@@ -592,8 +742,7 @@ impl Panel {
                 let line=if p.member.user_id==snapshot.self_id {
                     format!("{} (вы)    ·    Микрофон: {}",p.member.username,if snapshot.desired&&snapshot.server_mic&&!snapshot.mic_pending{"вкл."}else{"выкл."})
                 }else{
-                    format!("{}    ·    {}    ·    {}{}%",p.member.username,if p.member.mic{"микр. вкл."}else{"микр. выкл."},
-                        if p.local_muted {"заглушён · "}else{""},p.volume)
+                    format!("{}    ·    {} · {}%",p.member.username,if p.local_muted{"локально выкл."}else if p.member.mic{"микр. вкл."}else{"микр. выкл."},p.volume)
                 };
                 SendMessageW(self.child(VOICE_MEMBERS),0x180,0,wide(&line).as_ptr() as isize);
             }
@@ -643,11 +792,14 @@ impl Panel {
         SendMessageW(list,0x184,0,0);
         self.chat_rows.clear();
         if let Some(chat)=&self.chat{
+            let mut previous=None;
             for m in &chat.messages{
-                let hour=m.created_at/3600%24;let minute=m.created_at/60%60;
+                let (timestamp,_)=local_message_time(m.created_at);
+                let grouped=grouped_message(previous,m);
+                previous=Some(m);
                 for (i,body) in theme::split_message(&m.text,self.layout.main_w).into_iter().enumerate(){
-                    self.chat_rows.push(Box::new(ChatRow{message_id:m.id,username:m.username.clone(),timestamp:format!("{hour:02}:{minute:02} UTC"),
-                        body,own:self.user.as_ref().is_some_and(|user|user.id==m.sender_id),continuation:i!=0}));
+                    self.chat_rows.push(Box::new(ChatRow{message_id:m.id,username:m.username.clone(),timestamp:timestamp.clone(),
+                        body,own:self.user.as_ref().is_some_and(|user|user.id==m.sender_id),continuation:i!=0||grouped}));
                 }
             }
             for (i,row) in self.chat_rows.iter().enumerate(){
@@ -722,7 +874,8 @@ impl Panel {
         if id==VOICE_MEMBERS && code==1 {
             let index=SendMessageW(self.child(VOICE_MEMBERS),0x188,0,0) as usize;
             if let Some(view)=self.voice.as_mut(){
-                view.selected=view.last.as_ref().and_then(|s|s.participants.get(index)).map(|p|p.member.user_id);
+                view.selected=view.last.as_ref().and_then(|s|s.participants.get(index).filter(|p|p.member.user_id!=s.self_id)).map(|p|p.member.user_id);
+                if view.selected.is_none(){SendMessageW(self.child(VOICE_MEMBERS),0x186,usize::MAX,0);}
             }
             self.enable_controls();return;
         }
@@ -742,10 +895,12 @@ impl Panel {
                     if let Some(call)=self.voice.as_ref().and_then(|v|v.call.as_ref()){call.toggle_deaf();}
                     self.voice_tick();return;
                 },
-                VOICE_PEER_MUTE|VOICE_VOLUME_DOWN|VOICE_VOLUME_UP=>{
-                    if let Some(view)=self.voice.as_ref(){if let (Some(peer),Some(call))=(view.selected,view.call.as_ref()){
-                        match id {VOICE_PEER_MUTE=>call.user_mute(peer),VOICE_VOLUME_DOWN=>call.user_volume(peer,-25),_=>call.user_volume(peer,25)}
-                    }}
+                VOICE_PEER_MUTE=>{
+                    if let Some(peer)=self.selected_peer(){
+                        if let Some(level)=self.voice.as_ref().and_then(|v|v.call.as_ref()).and_then(|c|c.user_mute(peer)){
+                            self.prefs.remember(peer,level);self.save_preferences();
+                        }
+                    }
                     self.voice_tick();return;
                 },
                 _=>{}
@@ -753,7 +908,17 @@ impl Panel {
         }
         if code==0&&self.user.is_some()&&matches!(id,SETTINGS|RAIL_PLUS){
             self.settings_open=if id==RAIL_PLUS{true}else{!self.settings_open};
+            self.audio_settings=id==SETTINGS&&self.settings_open;
+            if self.audio_settings{self.refresh_audio_devices();}
             self.enable_controls();return;
+        }
+        if self.settings_open&&self.user.is_some(){
+            if id==AUDIO_TAB&&code==0{self.audio_settings=true;self.refresh_audio_devices();self.enable_controls();return}
+            if id==AUDIO_ACCOUNT_TAB&&code==0{self.audio_settings=false;self.enable_controls();return}
+            if id==AUDIO_RESCAN&&code==0{self.refresh_audio_devices();self.status("Список устройств обновлён.");self.enable_controls();return}
+            if self.audio_settings&&matches!(id,AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST)&&code==1{
+                self.choose_audio(id,SendMessageW(self.child(id),0x188,0,0) as usize);return
+            }
         }
         if code==0 && self.after_pending.is_none() && (!self.pending||self.voice.is_some()) {
             match id{
@@ -866,6 +1031,8 @@ impl Panel {
     }
     unsafe fn clear_account(&mut self) {
         self.user=None;
+        self.prefs=Preferences::default();self.prefs_path=None;self.prefs_scope=None;
+        self.input_devices.clear();self.output_devices.clear();self.audio_settings=false;
         self.settings_open=false;self.retry=None;
         self.close_chat();self.close_voice();
         self.clear_groups();
@@ -914,7 +1081,7 @@ impl Panel {
         self.user = reply.user;
         if let Some(user) = self.user.as_ref() {
             self.set(ACTOR,&user.username);
-            if let Some(origin) = reply.origin { self.set(SERVER,&origin); }
+            if let Some(origin) = reply.origin { let actor=user.id;self.set(SERVER,&origin);self.load_preferences(&origin,actor); }
         } else {
             self.clear_account();
         }
@@ -1001,7 +1168,7 @@ impl Panel {
                     if SetTimer(self.w,VOICE_TIMER,100,0)==0 {
                         self.close_voice();self.status("Не удалось запустить голосовой режим.");
                     } else {
-                        match Call::start(ticket) {
+                        match Call::start(ticket,self.prefs.route.clone(),&self.prefs.levels) {
                             Ok(call)=>{self.voice.as_mut().unwrap().call=Some(call);self.voice_tick();}
                             Err(e)=>{self.close_voice();self.status(e.message());}
                         }
@@ -1042,13 +1209,15 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             let info=&mut *(lp as *mut MinMaxInfo);
             let mut r=Rect{left:0,top:0,right:px(760),bottom:px(560)};
             AdjustWindowRect(&mut r,WINDOW_STYLE,0);
-            info.min_track=Point{x:r.right-r.left,y:r.bottom-r.top};return 0;
+            info.min_track=Point{x:r.right-r.left,y:r.bottom-r.top};
+            #[cfg(test)] if TEST_DPI.with(|d|d.get())!=0 {info.max_track=Point{x:4096,y:3072};}
+            return 0;
         }
         5=>{PANEL.with(|p|if let Ok(mut slot)=p.try_borrow_mut(){if let Some(a)=slot.as_mut(){a.relayout();a.enable_controls();}});}
         0x2c if lp!=0=>{theme::measure(w,&mut *(lp as *mut theme::Measure));return 1;}
         0x2b if lp!=0=>{
             let item=&*(lp as *const Draw);
-            if item.kind==4{theme::button(item);} // ODT_BUTTON
+            if item.kind==4{theme::button(item,RENDER_CONTEXT.with(|c|c.get()));} // ODT_BUTTON
             else {
                 let fonts=PANEL.with(|p|p.try_borrow().ok().and_then(|slot|slot.as_ref().map(|a|(a.bold,a.small))));
                 let plain=SendMessageW(item.hwnd,0x31,0,0) as H;
@@ -1057,23 +1226,27 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             }
             return 1;
         }
-        0x133|0x134|0x138=>{
+        0x132|0x133|0x134|0x135|0x138=>{
             let id=GetDlgCtrlID(lp as H);
-            let signed=PANEL.with(|p|p.try_borrow().ok().is_some_and(|a|a.as_ref().is_some_and(|p|p.user.is_some())));
-            let c=match id {
-                GROUPS=>theme::RAIL,
-                GROUP_LABEL|CHANNEL_LABEL|VOICE_CHANNEL_LABEL|CHANNELS|VOICE_CHANNELS|VOICE_BAR=>theme::SIDE,
-                ACTOR=>theme::TITLE,
-                VOICE_MEMBERS|ROSTER_TITLE=>theme::ROSTER,
-                USER|PASSWORD|SERVER|CHAT_INPUT|VALUE|CHAT_PROMPT=>theme::INPUT_BG,
-                LOGIN_TITLE|LOGIN_HINT|USER_LABEL|PASSWORD_LABEL|DEFAULT_SERVER=>theme::SIDE,
-                STATUS if !signed=>theme::SIDE,
-                CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE=>theme::HEADER,
-                _=>theme::MAIN,
-            };
-            let fg=if matches!(id,STATUS|CHAT_NOTE|VOICE_NOTE|CHANNEL_LABEL|VOICE_CHANNEL_LABEL|ROSTER_TITLE|SETTINGS_NOTE|LOGIN_HINT|CHAT_PROMPT){theme::MUTED}else{theme::TEXT};
+            let context=RENDER_CONTEXT.with(|c|c.get());
+            let c=theme::control_background(id,context);
+            let fg=if matches!(id,STATUS|CHAT_NOTE|VOICE_NOTE|CHANNEL_LABEL|VOICE_CHANNEL_LABEL|ROSTER_TITLE|SETTINGS_NOTE|LOGIN_HINT|CHAT_PROMPT|AUDIO_NOTE|VOICE_GAIN_TEXT){theme::MUTED}else{theme::TEXT};
             SetBkColor(wp,theme::rgb(c));SetTextColor(wp,theme::rgb(fg));SetDCBrushColor(wp,theme::rgb(c));
             return GetStockObject(18) as isize;
+        }
+        0x4e if lp!=0=>{
+            let notify=&*(lp as *const theme::Notify);
+            if notify.id==VOICE_SLIDER as usize&&notify.code==-12{
+                let custom=&*(lp as *const theme::CustomDraw);
+                if custom.stage==1{
+                    theme::draw_slider(custom,RENDER_CONTEXT.with(|c|c.get()));return 4; // CDRF_SKIPDEFAULT
+                }
+            }
+        }
+        0x114 if lp!=0&&GetDlgCtrlID(lp as H)==VOICE_SLIDER=>{
+            let gain=SendMessageW(lp as H,0x400,0,0).clamp(0,200) as u16;
+            PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){a.peer_gain(gain,(wp&0xffff)!=5);}});
+            return 0;
         }
         0x10 => { // close primary: terminate, not a hidden process/session
             let legacy=PANEL.with(|p| p.borrow().as_ref().map(|a|a.legacy).unwrap_or(0));
@@ -1081,7 +1254,7 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             if legacy!=0 { DestroyWindow(legacy); }
             return 0;
         }
-        0x2 => { KillTimer(w,TIMER); KillTimer(w,VOICE_TIMER); PANEL.with(|p| { if let Ok(mut state)=p.try_borrow_mut() { state.take(); } }); return 0; }
+        0x2 => { RENDER_CONTEXT.with(|c|c.set((false,false,false))); KillTimer(w,TIMER); KillTimer(w,VOICE_TIMER); PANEL.with(|p| { if let Ok(mut state)=p.try_borrow_mut() { state.take(); } }); return 0; }
         0x111 | 0x113 => {
             PANEL.with(|p| {
                 if let Ok(mut state)=p.try_borrow_mut() { if let Some(a)=state.as_mut() {
@@ -1430,6 +1603,7 @@ mod approved_theme_render {
         fn SaveDC(d:H)->i32;
         fn RestoreDC(d:H,id:i32)->i32;
         fn GetDIBits(d:H,b:H,start:u32,n:u32,bytes:*mut u8,info:*mut u32,usage:u32)->i32;
+        fn GetPixel(d:H,x:i32,y:i32)->u32;
     }
     unsafe fn hidden(w:i32,h:i32,dpi:i32)->H{
         TEST_DPI.with(|d|d.set(dpi));
@@ -1473,9 +1647,10 @@ mod approved_theme_render {
                 (3,"murad","Открыл голосовой канал. Чат теперь можно читать, не выходя из звонка."),
                 (1,"alex","Очень удобно. Встретимся в голосе."),
                 (2,"mira","Готова!"),
+                (2,"mira","Запускаю игру 🎮"),
                 (3,"murad","Пойдём?"),
             ].iter().enumerate().map(|(i,(sender,user,body))|Message{id:i as u64+1,sender_id:*sender,
-                username:(*user).into(),text:(*body).into(),created_at:20*3600+41*60+i as u64*60}).collect()});
+                username:(*user).into(),text:(*body).into(),created_at:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()-900+i as u64*60}).collect()});
             p.set(CHAT_TITLE,"# общий");p.set(CHAT_PROMPT,"Написать в # общий");
             p.status("Сегодня · Сообщения сообщества");
             p.set(CHAT_INPUT,"");
@@ -1494,7 +1669,7 @@ mod approved_theme_render {
     }
     unsafe fn client_bounds(p:&Panel){
         let mut client=Rect::default();GetClientRect(p.w,&mut client);
-        for id in SERVER..=CHAT_PROMPT{
+        for id in SERVER..=LAST_CONTROL{
             let c=p.child(id);
             if c==0||GetWindowLongW(c,-16)&0x10000000==0{continue}
             let mut r=Rect::default();GetWindowRect(c,&mut r);MapWindowPoints(0,p.w,&mut r,2);
@@ -1502,7 +1677,7 @@ mod approved_theme_render {
                 "visible control {id} {r:?} outside {client:?}");
         }
     }
-    unsafe fn bitmap(path:&std::path::Path) {
+    unsafe fn bitmap(path:Option<&std::path::Path>) {
         PANEL.with(|slot|{
             let state=slot.borrow();let p=state.as_ref().unwrap();client_bounds(p);
             let mut rc=Rect::default();GetClientRect(p.w,&mut rc);
@@ -1512,42 +1687,125 @@ mod approved_theme_render {
             let bmp=CreateCompatibleBitmap(dc,x,y);assert_ne!(bmp,0);
             let old=SelectObject(mem,bmp);
             theme::background(p,mem);
-            for id in SERVER..=CHAT_PROMPT{
+            for id in SERVER..=LAST_CONTROL{
                 let c=p.child(id);
                 if c==0||GetWindowLongW(c,-16)&0x10000000==0{continue}
                 let mut r=Rect::default();GetWindowRect(c,&mut r);MapWindowPoints(0,p.w,&mut r,2);
+                let button=matches!(id,LOGIN|REGISTER|LOGOUT|LOGOUT_ALL|REFRESH|FORGET|CREATE_GROUP|JOIN_GROUP|
+                    CREATE_TEXT|CREATE_VOICE|OPEN_CHAT|CHAT_SEND|CHAT_BACK|CHAT_REFRESH|CHAT_NEW|SWITCH_SERVER|
+                    LEGACY|VOICE_MIC|VOICE_DEAF|VOICE_LEAVE|VOICE_PEER_MUTE|VOICE_NAV|SETTINGS|RAIL_PLUS|
+                    AUDIO_TAB|AUDIO_ACCOUNT_TAB|AUDIO_RESCAN);
+                // Simulate the WHITE COLOR_BTNFACE erasure of a real native
+                // button before its owner draw; every corner must be replaced.
+                if button{theme::raw_fill(mem,r,0xffffff);}
                 let saved=SaveDC(mem);SetViewportOrgEx(mem,r.left,r.top,0);
                 SendMessageW(c,0x318,mem,4|8);RestoreDC(mem,saved);
+                if button{
+                    let expected=theme::rgb(theme::control_background(id,RENDER_CONTEXT.with(|c|c.get())));
+                    for (cx,cy) in [(r.left,r.top),(r.right-1,r.top),(r.left,r.bottom-1),(r.right-1,r.bottom-1)]{
+                        assert_eq!(GetPixel(mem,cx,cy),expected,"button {id} corner ({cx},{cy})");
+                    }
+                }
             }
-            SelectObject(mem,old);let bytes=(x*y*4) as usize;
-            let mut header=[40,x as u32,y as u32,0x00200001,0,bytes as u32,0,0,0,0];
-            let mut pixels=vec![0u8;bytes];
-            assert_ne!(GetDIBits(mem,bmp,0,y as u32,pixels.as_mut_ptr(),header.as_mut_ptr(),0),0);
-            let mut f=std::fs::File::create(path).unwrap();f.write_all(b"BM").unwrap();
-            for word in [54+bytes as u32,0,54].into_iter().chain(header){f.write_all(&word.to_le_bytes()).unwrap();}
-            f.write_all(&pixels).unwrap();DeleteObject(bmp);DeleteDC(mem);ReleaseDC(p.w,dc);
+            SelectObject(mem,old);
+            if let Some(path)=path{
+                let bytes=(x*y*4) as usize;
+                let mut header=[40,x as u32,y as u32,0x00200001,0,bytes as u32,0,0,0,0];
+                let mut pixels=vec![0u8;bytes];
+                assert_ne!(GetDIBits(mem,bmp,0,y as u32,pixels.as_mut_ptr(),header.as_mut_ptr(),0),0);
+                let mut f=std::fs::File::create(path).unwrap();f.write_all(b"BM").unwrap();
+                for word in [54+bytes as u32,0,54].into_iter().chain(header){f.write_all(&word.to_le_bytes()).unwrap();}
+                f.write_all(&pixels).unwrap();
+            }
+            DeleteObject(bmp);DeleteDC(mem);ReleaseDC(p.w,dc);
         });
+    }
+    unsafe fn synthetic_devices(p:&mut Panel){
+        p.settings_open=true;p.audio_settings=true;
+        p.input_devices=vec![
+            AudioDevice{key:"headset-mic".into(),name:"Микрофон (USB-гарнитура)".into(),id:3},
+            AudioDevice{key:"laptop-mic".into(),name:"Микрофон (Встроенный массив)".into(),id:8},
+        ];
+        p.output_devices=vec![
+            AudioDevice{key:"headset-out".into(),name:"Наушники (USB-гарнитура)".into(),id:4},
+            AudioDevice{key:"speakers".into(),name:"Динамики (Встроенный звук)".into(),id:7},
+        ];
+        p.prefs.route.input=Some("headset-mic".into());p.prefs.route.output=Some("headset-out".into());
+        p.render_devices();p.enable_controls();
     }
     #[test]
     fn layout_and_native_theme_fixture_at_100_125_150_and_compact(){
         unsafe{
             let output=std::env::var_os("TAKT_ACCOUNT_RENDER_DIR").map(std::path::PathBuf::from);
-            for (name,w,h,dpi,signed,call,voice_page) in [
-                ("login-100",1120,720,96,false,false,false),
-                ("chat-100",1120,720,96,true,false,false),
-                ("chat-call-125",1120,720,120,true,true,false),
-                ("chat-call-150",1120,720,144,true,true,false),
-                ("voice-100",1120,720,96,true,true,true),
-                ("compact-100",780,560,96,true,true,false),
+            for (name,w,h,dpi,signed,call,voice_page,selected,audio_page) in [
+                ("login-100",1120,720,96,false,false,false,false,false),
+                ("chat-100",1120,720,96,true,false,false,false,false),
+                ("chat-call-125",1120,720,120,true,true,false,true,false),
+                ("chat-max-125",1536,800,120,true,true,false,true,false),
+                ("chat-call-150",1120,720,144,true,true,false,true,false),
+                ("voice-100",1120,720,96,true,true,true,true,false),
+                ("compact-100",780,560,96,true,true,false,false,false),
+                ("compact-roster-100",780,560,96,true,true,true,true,false),
+                ("audio-settings-125",1120,720,120,true,true,false,false,true),
+                ("compact-audio-100",780,560,96,true,true,false,false,true),
             ]{
                 let hwnd=hidden(w,h,dpi);
                 if signed{synthetic(call,voice_page);}
-                PANEL.with(|p|client_bounds(p.borrow().as_ref().unwrap()));
-                if let Some(dir)=output.as_ref(){bitmap(&dir.join(format!("{name}.bmp")));}
+                PANEL.with(|slot|{
+                    let mut a=slot.borrow_mut();let p=a.as_mut().unwrap();
+                    if selected{
+                        SendMessageW(p.child(VOICE_MEMBERS),0x186,1,0);p.command(VOICE_MEMBERS,1);
+                        p.peer_gain(145,true);
+                    }
+                    if audio_page{synthetic_devices(p);}
+                    client_bounds(p);
+                    if name=="chat-max-125"{
+                        let mut rc=Rect::default();GetClientRect(hwnd,&mut rc);
+                        assert!(rc.right>=1900&&rc.bottom>=990,"max fixture {rc:?}");
+                    }
+                });
+                let path=output.as_ref().map(|dir|dir.join(format!("{name}.bmp")));
+                bitmap(path.as_deref());
                 DestroyWindow(hwnd);
                 assert!(PANEL.with(|p|p.borrow().is_none()));
             }
             TEST_DPI.with(|d|d.set(0));
         }
     }
+    #[test]
+    fn native_slider_and_device_selection_are_local_and_mic_safe(){
+        unsafe{
+            let hwnd=hidden(1120,720,96);synthetic(true,false);
+            let track=PANEL.with(|p|{
+                let mut slot=p.borrow_mut();let p=slot.as_mut().unwrap();
+                assert_eq!(GetWindowLongW(p.child(CHAT_INPUT),-16)&0x00200000,0);
+                assert!(p.chat_rows.iter().any(|r|r.continuation)); // same-author grouping or wrapped row
+                assert!(p.chat_rows.iter().all(|r|!r.timestamp.ends_with(" UTC")));
+                SendMessageW(p.child(VOICE_MEMBERS),0x186,0,0);p.command(VOICE_MEMBERS,1);
+                assert_eq!(GetWindowLongW(p.child(VOICE_SLIDER),-16)&0x10000000,0);
+                SendMessageW(p.child(VOICE_MEMBERS),0x186,1,0);p.command(VOICE_MEMBERS,1);
+                let track=p.child(VOICE_SLIDER);
+                assert_ne!(track,0);assert_ne!(GetWindowLongW(track,-16)&0x10000000,0);
+                assert_eq!(SendMessageW(track,0x402,0,0),200); // TBM_GETRANGEMAX
+                SendMessageW(track,0x405,1,173);track
+            });
+            SendMessageW(hwnd,0x114,8,track as isize);
+            PANEL.with(|p|{
+                let mut slot=p.borrow_mut();let p=slot.as_mut().unwrap();
+                assert_eq!(p.prefs.levels.get(&2),Some(&(false,173)));
+                p.command(VOICE_PEER_MUTE,0);assert_eq!(p.prefs.levels.get(&2),Some(&(true,173)));
+                synthetic_devices(p);
+                let call=p.voice.as_ref().unwrap().call.as_ref().unwrap();assert!(call.toggle_mic());
+                assert!(call.snapshot().desired);
+                SendMessageW(p.child(AUDIO_INPUT_LIST),0x186,2,0);p.command(AUDIO_INPUT_LIST,1);
+                let state=p.voice.as_ref().unwrap().call.as_ref().unwrap().snapshot();
+                assert!(!state.desired&&!state.server_mic);
+                assert_eq!(p.prefs.route.input.as_deref(),Some("laptop-mic"));
+                SendMessageW(p.child(AUDIO_OUTPUT_LIST),0x186,0,0);p.command(AUDIO_OUTPUT_LIST,1);
+                assert!(p.prefs.route.output.is_none());
+            });
+            DestroyWindow(hwnd);TEST_DPI.with(|d|d.set(0));
+        }
+    }
+
 }

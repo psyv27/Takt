@@ -4,10 +4,10 @@
 //! by the authoritative roster. Legacy private rooms remain independent.
 use crate::{
     accounts::{self,ChannelKey,Error,VoiceIncoming,VoiceTicket,VoiceSender},
-    audio::{self,PcmSpeaker}, voice_protocol::{self,Control,Mixer,Participant,AUDIO_BYTES,MAX_AUDIO_AGE},
+    audio::{self,AudioRoute,PcmSpeaker}, voice_protocol::{self,Control,Mixer,Participant,AUDIO_BYTES,MAX_AUDIO_AGE},
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap,VecDeque},
     sync::{Arc,Condvar,Mutex,atomic::{AtomicBool,Ordering::SeqCst},mpsc::{self,Receiver,SyncSender}},
     thread,time::{Duration,Instant},
 };
@@ -29,13 +29,24 @@ pub struct Snapshot {
 struct State {
     self_id:u64,self_stream:Option<u32>,key:ChannelKey,roster:Vec<Participant>,
     desired:bool,server_mic:bool,inflight:Option<(bool,Instant)>,epoch:u64,
-    mixer:Mixer,last_ping:Instant,ready_started:Instant,pongs:VecDeque<u32>,status:&'static str,
+    route:AudioRoute,output_epoch:u64,mixer:Mixer,last_ping:Instant,ready_started:Instant,pongs:VecDeque<u32>,status:&'static str,
 }
 impl State {
     fn new(key:ChannelKey,self_id:u64)->Self{
         Self{self_id,self_stream:None,key,roster:Vec::new(),desired:false,server_mic:false,
-            inflight:None,epoch:0,mixer:Mixer::default(),last_ping:Instant::now(),ready_started:Instant::now(),
+            inflight:None,epoch:0,route:AudioRoute::default(),output_epoch:0,mixer:Mixer::default(),last_ping:Instant::now(),ready_started:Instant::now(),
             pongs:VecDeque::with_capacity(4),status:"Подключение к голосовому каналу…"}
+    }
+    fn set_route(&mut self,route:AudioRoute){
+        if self.route.input!=route.input{
+            self.mute_now();
+            self.status="Микрофон изменён. Включите его вручную.";
+        }
+        if self.route.output!=route.output{
+            self.output_epoch=self.output_epoch.wrapping_add(1);
+            self.mixer.clear();
+        }
+        self.route=route;
     }
     fn ready(&self)->bool{self.self_stream.is_some()}
     fn allowed(&self)->bool{self.ready()&&self.desired&&self.server_mic&&self.inflight.is_none()}
@@ -45,7 +56,7 @@ impl State {
         // If a previous enable is still in flight, mute locally now and wait
         // for its ack followed by the disabled ack before any new enable.
         if !self.ready()||self.server_mic||self.inflight.is_some(){return false}
-        self.desired=true; self.epoch=self.epoch.wrapping_add(1); true
+        self.desired=true; self.epoch=self.epoch.wrapping_add(1); self.status="Голос подключён."; true
     }
     fn mic_command(&mut self)->Option<bool>{
         if !self.ready()||self.inflight.is_some()||self.desired==self.server_mic{return None}
@@ -116,8 +127,9 @@ impl Shared {
 }
 pub struct Call {shared:Arc<Shared>}
 impl Call {
-    pub fn start(ticket:VoiceTicket)->Result<Self,Error>{
-        let shared=Arc::new(Shared{alive:AtomicBool::new(true),state:Mutex::new(State::new(ticket.key,ticket.self_id)),changed:Condvar::new()});
+    pub fn start(ticket:VoiceTicket,route:AudioRoute,levels:&BTreeMap<u64,(bool,u16)>)->Result<Self,Error>{
+        let mut state=State::new(ticket.key,ticket.self_id);state.route=route;state.mixer.apply_levels(levels);
+        let shared=Arc::new(Shared{alive:AtomicBool::new(true),state:Mutex::new(state),changed:Condvar::new()});
         let worker=shared.clone();
         thread::Builder::new().name("takt-group-voice".into()).spawn(move||run(ticket,worker)).map_err(|_|Error::Transport)?;
         Ok(Self{shared})
@@ -133,8 +145,11 @@ impl Call {
         let next=!state.mixer.deaf();state.mixer.set_deaf(next);
         self.shared.changed.notify_all();
     }
-    pub fn user_mute(&self,id:u64){self.shared.state.lock().unwrap().mixer.mute(id);}
-    pub fn user_volume(&self,id:u64,delta:i16){self.shared.state.lock().unwrap().mixer.volume(id,delta);}
+    pub fn user_mute(&self,id:u64)->Option<(bool,u16)>{self.shared.state.lock().unwrap().mixer.mute(id)}
+    pub fn user_volume(&self,id:u64,gain:u16)->Option<(bool,u16)>{self.shared.state.lock().unwrap().mixer.set_volume(id,gain)}
+    pub fn set_route(&self,route:AudioRoute){
+        self.shared.state.lock().unwrap().set_route(route);self.shared.changed.notify_all();
+    }
 }
 impl Drop for Call {
     fn drop(&mut self){self.shared.stop("Вы вышли из голосового канала.")}
@@ -167,41 +182,57 @@ fn capture_worker(shared:Arc<Shared>,out:SyncSender<Captured>){
         let mut state=shared.state.lock().unwrap();
         while shared.running()&&!state.allowed(){ state=shared.changed.wait(state).unwrap(); }
         if !shared.running(){break}
-        let epoch=state.epoch;drop(state);
-        let result=audio::capture_pcm(||shared.can_capture(epoch),||true,|pcm|{
+        let epoch=state.epoch;let choice=state.route.input.clone();drop(state);
+        let result=audio::capture_pcm_on(choice.as_deref(),||shared.can_capture(epoch),||true,|pcm|{
             if shared.can_capture(epoch){let _=out.try_send((epoch,Instant::now(),voice_protocol::encode_pcm(&pcm)));}
         });
         if result.is_err() {
             let mut s=shared.state.lock().unwrap();
             if s.epoch==epoch {
-                s.mute_now();s.status="Не удалось включить микрофон. Проверьте разрешение Windows и устройство.";
+                s.mute_now();s.status="Микрофон недоступен. Проверьте настройки звука и включите его вручную.";
             }
             shared.changed.notify_all();
         }
     }
 }
 fn playback_worker(shared:Arc<Shared>){
-    let mut speaker:Option<PcmSpeaker>=None;let mut failed=false;let mut last_sound=Instant::now();
+    let mut speaker:Option<PcmSpeaker>=None;
+    let mut last_sound=Instant::now();let mut checked=Instant::now();
+    let mut retry_at=Instant::now();let mut generation=0;
     while shared.running(){
         let start=Instant::now();
-        let (deaf,pcm)={
-            let mut s=shared.state.lock().unwrap();(s.mixer.deaf(),s.mixer.mix())
+        let (deaf,pcm,epoch,choice)={
+            let mut s=shared.state.lock().unwrap();
+            (s.mixer.deaf(),s.mixer.mix(),s.output_epoch,s.route.output.clone())
         };
+        if generation!=epoch{
+            speaker=None;generation=epoch;retry_at=start;checked=start;
+        }
         if deaf{speaker=None;}
+        if checked.elapsed()>=Duration::from_secs(1){
+            checked=start;
+            if speaker.as_ref().is_some_and(|s|!s.available()){speaker=None;retry_at=start;}
+        }
         if let Some(pcm)=pcm {
-            if !failed&&shared.running(){
+            if shared.running()&&start>=retry_at {
                 if speaker.is_none(){
-                    speaker=PcmSpeaker::open().ok();
-                    if speaker.is_none(){failed=true;}
+                    speaker=PcmSpeaker::open_on(choice.as_deref()).ok();
+                    if speaker.is_none()&&choice.is_some(){
+                        speaker=PcmSpeaker::open_on(None).ok();
+                        if speaker.is_some(){shared.state.lock().unwrap().status="Вывод недоступен. Используется устройство Windows по умолчанию.";}
+                    }
                 }
-                if let Some(s)=speaker.as_mut(){if s.play(&pcm).is_err(){failed=true;}}
-                if failed {
-                    speaker=None;
-                    shared.state.lock().unwrap().status="Не удалось воспроизвести звук. Проверьте устройство вывода Windows.";
+                // Never deliver an old frame to a replacement route.
+                let current={let s=shared.state.lock().unwrap();s.output_epoch==epoch&&!s.mixer.deaf()};
+                if !current{speaker=None;}
+                else if let Some(s)=speaker.as_mut(){if s.play(&pcm).is_err(){speaker=None;}}
+                if speaker.is_none()&&current{
+                    retry_at=start+Duration::from_secs(2);
+                    shared.state.lock().unwrap().status="Не удалось воспроизвести звук. Проверьте устройство вывода в настройках.";
                 }
             }
             last_sound=start;
-        } else if start.duration_since(last_sound)>=Duration::from_secs(1){speaker=None}
+        }else if start.duration_since(last_sound)>=Duration::from_secs(1){speaker=None;}
         let remaining=FRAME.saturating_sub(start.elapsed());
         if remaining>Duration::ZERO{thread::sleep(remaining)}
     }
@@ -287,6 +318,22 @@ mod tests {
     fn state()->State{State::new(ChannelKey{community:4,channel:5},1)}
     fn me(mic:bool)->Vec<Participant>{vec![Participant{user_id:1,stream_id:8,username:"alice".into(),mic}]}
     fn connect(s:&mut State){s.receive(Control::Ready{key:s.key,self_id:1,self_stream:8,participants:me(false)}).unwrap()}
+    #[test]
+    fn changing_input_revokes_pending_or_active_capture_epoch_and_requires_click(){
+        let mut s=State::new(ChannelKey{community:1,channel:2},1);
+        s.receive(Control::Ready{key:s.key,self_id:1,self_stream:9,participants:vec![Participant{user_id:1,stream_id:9,username:"alice".into(),mic:false}]}).unwrap();
+        assert!(s.want_mic());assert_eq!(s.mic_command(),Some(true));
+        let old=s.epoch;
+        s.set_route(AudioRoute{input:Some("headset".into()),output:None});
+        assert_ne!(s.epoch,old);assert!(!s.desired&&!s.allowed());
+        s.accept_roster(vec![Participant{user_id:1,stream_id:9,username:"alice".into(),mic:true}]).unwrap();
+        assert!(!s.allowed());assert_eq!(s.mic_command(),Some(false));
+        s.accept_roster(vec![Participant{user_id:1,stream_id:9,username:"alice".into(),mic:false}]).unwrap();
+        assert!(!s.allowed());assert!(s.want_mic());
+        let mic_epoch=s.epoch;
+        s.set_route(AudioRoute{input:Some("headset".into()),output:Some("speakers".into())});
+        assert_eq!(s.epoch,mic_epoch);assert!(s.desired);assert_eq!(s.output_epoch,1);
+    }
     #[test]fn explicit_unmute_requires_ack_and_cancel_is_immediate(){
         let mut s=state();assert!(!s.want_mic());connect(&mut s);
         assert!(!s.allowed());assert!(s.want_mic());assert!(!s.allowed());assert_eq!(s.mic_command(),Some(true));

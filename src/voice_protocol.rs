@@ -105,13 +105,21 @@ impl Track {
 #[derive(Default)]
 pub struct Mixer {
     tracks:BTreeMap<u64,Track>,
+    // Stable account user IDs, not temporary socket stream IDs. Bound
+    // retained settings to prevent arbitrary growth over long calls.
+    levels:BTreeMap<u64,(bool,u16)>,
     deaf:bool,
 }
 impl Mixer {
     pub fn roster(&mut self,members:&[Participant],self_id:u64){
         self.tracks.retain(|id,_|members.iter().any(|m|m.user_id==*id&&*id!=self_id));
         for member in members.iter().filter(|m|m.user_id!=self_id) {
-            let track=self.tracks.entry(member.user_id).or_insert_with(||Track::new(member));
+            let level=self.levels.get(&member.user_id).copied();
+            let track=self.tracks.entry(member.user_id).or_insert_with(||{
+                let mut t=Track::new(member);
+                if let Some((muted,gain))=level{t.muted=muted;t.gain=gain;}
+                t
+            });
             if track.stream!=member.stream_id {
                 track.stream=member.stream_id;track.last_seq=None;track.frames.clear();
             }
@@ -133,13 +141,33 @@ impl Mixer {
     pub fn local(&self,user_id:u64)->Option<(bool,u16)> {
         self.tracks.get(&user_id).map(|t|(t.muted,t.gain))
     }
-    pub fn mute(&mut self,user_id:u64){
-        if let Some(t)=self.tracks.get_mut(&user_id){t.muted=!t.muted;t.frames.clear();}
+    pub fn apply_levels(&mut self,levels:&BTreeMap<u64,(bool,u16)>){
+        self.levels=levels.iter().take(512).map(|(id,(m,g))|(*id,(*m,(*g).min(200)))).collect();
+        for (id,t) in &mut self.tracks{
+            let (m,g)=self.levels.get(id).copied().unwrap_or((false,100));
+            t.muted=m;t.gain=g;t.frames.clear();
+        }
     }
+    fn remember(&mut self,id:u64,level:(bool,u16)){
+        if self.levels.len()>=512&&!self.levels.contains_key(&id){
+            if let Some(old)=self.levels.keys().find(|k|!self.tracks.contains_key(k)).copied(){self.levels.remove(&old);}
+        }
+        if self.levels.len()<512||self.levels.contains_key(&id){self.levels.insert(id,level);}
+    }
+    pub fn mute(&mut self,user_id:u64)->Option<(bool,u16)>{
+        let t=self.tracks.get_mut(&user_id)?;
+        t.muted=!t.muted;t.frames.clear();let level=(t.muted,t.gain);
+        self.remember(user_id,level);Some(level)
+    }
+    pub fn set_volume(&mut self,user_id:u64,gain:u16)->Option<(bool,u16)>{
+        let t=self.tracks.get_mut(&user_id)?;
+        t.gain=gain.min(200);if t.gain==0{t.frames.clear();}
+        let level=(t.muted,t.gain);self.remember(user_id,level);Some(level)
+    }
+    #[cfg(test)]
     pub fn volume(&mut self,user_id:u64,delta:i16){
-        if let Some(t)=self.tracks.get_mut(&user_id){
-            t.gain=(i32::from(t.gain)+i32::from(delta)).clamp(0,200) as u16;
-            if t.gain==0{t.frames.clear();}
+        if let Some((_,gain))=self.local(user_id){
+            self.set_volume(user_id,(i32::from(gain)+i32::from(delta)).clamp(0,200) as u16);
         }
     }
     // At most one 40-ms block per sender per output block, bounded saturating
@@ -190,6 +218,22 @@ mod tests {
     }
     fn p(id:u64,stream:u32,mic:bool)->Participant{Participant{user_id:id,stream_id:stream,username:"alice".into(),mic}}
     fn f(id:u64,stream:u32,seq:u32,pcm:i16)->RemoteFrame{RemoteFrame{user_id:id,stream_id:stream,seq,audio:encode_pcm(&[pcm;SAMPLES])}}
+    #[test] fn local_levels_survive_roster_removal_and_stream_incarnation(){
+        let mut m=Mixer::default();m.roster(&[p(1,1,false),p(2,7,true)],1);
+        assert_eq!(m.set_volume(2,250),Some((false,200)));
+        assert_eq!(m.mute(2),Some((true,200)));
+        m.roster(&[p(1,1,false)],1);
+        m.roster(&[p(1,1,false),p(2,9,true)],1);
+        assert_eq!(m.local(2),Some((true,200)));
+        assert_eq!(m.mute(2),Some((false,200)));
+        m.push(f(2,9,0,32767));assert_eq!(m.mix().unwrap(),[32767;SAMPLES]);
+        assert_eq!(m.set_volume(2,0),Some((false,0)));
+        m.push(f(2,9,1,8000));assert!(m.mix().is_none());
+        assert_eq!(m.set_volume(1,50),None);
+        let prefs=BTreeMap::from([(2,(true,65))]);
+        let mut next=Mixer::default();next.apply_levels(&prefs);next.roster(&[p(2,10,true)],1);
+        assert_eq!(next.local(2),Some((true,65)));
+    }
     #[test] fn mix_clamps_and_drops_stale_muted_removed_or_self_streams(){
         let mut m=Mixer::default();m.roster(&[p(1,1,true),p(2,4,true),p(3,5,true)],1);
         for id in [2,3]{m.push(f(id,id as u32+2,0,32767));}
