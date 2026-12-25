@@ -170,7 +170,7 @@ test('browser: registration, channels, one-use invite, membership and administra
       await evaluate('document.querySelector("#modal select").value="voice"');
       await formWithText('Катка');
       await hasText('#navigation','Катка');
-      assert.equal(await evaluate('document.querySelector(".voice-link button")!==null'),false,'web voice must not masquerade as available');
+      assert.equal(await evaluate('document.querySelector("button.voice-link")!==null'),true,'web voice channel must be actionable');
       // Exercise a narrow Android-sized viewport before returning to desktop.
       await send('Emulation.setDeviceMetricsOverride',{width:360,height:780,deviceScaleFactor:2,mobile:true});
       await click('#content .open-chat');

@@ -15,7 +15,7 @@ function messageTime(seconds) {
     value.getDate() === now.getDate() ? times.format(value) : date(seconds);
 }
 let user, communities = [], selected, section, revision = 0, registration = false, toastTimer;
-let activeChat = null, currentCommunity = null;
+let activeChat = null, currentCommunity = null, voiceView = null, audioUI = null;
 const chatDrafts = new Map(); // Bounded, memory-only; never localStorage/sessionStorage.
 
 // Keep installation optional. The regular HTTPS interface stays usable if the
@@ -120,6 +120,13 @@ async function api(path, body, signal) {
   return data;
 }
 
+const voice = new TaktVoice.VoiceClient({
+  api,
+  onChange:voiceChanged,
+  onNotice:notify,
+  onSessionExpired:()=>signOut('Сеанс завершён. Войдите снова.'),
+});
+
 function showPassword(visible) {
   password.type = visible ? 'text' : 'password';
   const toggle = byId('reveal');
@@ -148,15 +155,17 @@ function signOut(reason = '') {
   closeChat();
   chatDrafts.clear();
   clearTimeout(toastTimer);
-  user = selected = section = currentCommunity = null;
+  user = selected = section = currentCommunity = voiceView = audioUI = null;
+  voice.accountChanged(null);
   communities = [];
   modal.close();
   modal.replaceChildren();
   drawer.close();
   byId('start').hidden = panel.hidden = true;
   auth.hidden = false;
-  for (const id of ['navigation','account','content','notice','members-panel']) byId(id).replaceChildren();
-  roster.hidden = true;
+  for (const id of ['navigation','account','content','notice','members-panel','voice-strip','mobile-voice']) byId(id).replaceChildren();
+  roster.hidden = byId('voice-strip').hidden = byId('mobile-voice').hidden = true;
+  content.classList.remove('voice-room');
   panel.classList.remove('has-roster');
   username.value = '';
   authMode(false);
@@ -165,6 +174,7 @@ function signOut(reason = '') {
 
 function signIn(account) {
   user = account;
+  voice.accountChanged(account.id);
   password.value = '';
   byId('start').hidden = auth.hidden = true;
   panel.hidden = false;
@@ -211,6 +221,7 @@ const compact = matchMedia('(max-width: 760px)');
 compact.onchange = () => drawer.close();
 
 function dialog(title, ...children) {
+  audioUI = null;
   drawer.close();
   const h = el('h2', '', title);
   h.id = 'modal-title';
@@ -218,7 +229,7 @@ function dialog(title, ...children) {
   if (!modal.open) modal.showModal();
 }
 
-modal.onclose = () => { if (!modal.open) modal.replaceChildren(); };
+modal.onclose = () => { if (!modal.open) { audioUI=null; modal.replaceChildren(); } };
 modal.oncancel = event => { if (modal.hasAttribute('aria-busy')) event.preventDefault(); };
 
 // All mutations run in a modal so the context cannot change while the request is pending.
@@ -356,6 +367,7 @@ function listFilter(list, label, placeholder) {
 function accountDialog() {
   dialog('Моя учётная запись',
     row(avatar(user.username),textBlock(user.username,user.isOwner ? 'Владелец Takt' : 'Пользователь Takt')),
+    button('Настройки звука',showAudioSettings,'wide','sound'),
     button('Выйти на этом устройстве',() => promptAction('Завершить сеанс?', 'Выйти','logout',{}),'wide','logout'),
     button('Выйти на всех устройствах',() => promptAction('Завершить все сеансы?', 'Выйти везде','logout-all',{},
       {description:'Вам потребуется снова войти в Takt на каждом устройстве.',danger:true}),'wide warning','logout'));
@@ -442,16 +454,31 @@ function navigation() {
     }
     if (!textChannels.length) menu.append(el('p','channel-empty','Нет текстовых каналов'));
     menu.append(el('div','channel-heading',el('h3','','Голосовые каналы')));
+    const call = voice.snapshot();
     for (const ch of voiceChannels) {
-      menu.append(el('div','voice-link',icon('sound'),el('span','truncate',ch.name),
-        el('span','native-tag','В приложении')));
+      const item=button(el('span','truncate',ch.name),()=>openVoice(c,ch),'nav-item channel-link voice-link','sound');
+      item.setAttribute('aria-label','Голосовой канал '+ch.name);
+      if (!member) {item.disabled=true;item.title='Только для участников сообщества';}
+      if (call?.communityId===c.id&&call.channelId===ch.id) {
+        item.setAttribute('aria-current','page');
+        item.classList.add('voice-active');
+        item.append(el('span','native-tag',call.phase==='ready'?'На связи':'Вход…'));
+        menu.append(item);
+        for(const peer of call.participants) {
+          const row=el('div','voice-peer',avatar(peer.username),el('span','truncate',peer.username));
+          if(peer.userId===call.selfId)row.append(icon(call.micOn?'mic':'mic-off'));
+          else row.append(button('Громкость '+peer.username,()=>showPersonAudio(peer),'icon-button compact-icon','settings'),
+            icon(peer.mic?'mic':'mic-off'));
+          menu.append(row);
+        }
+      } else menu.append(item);
     }
     if (!voiceChannels.length) menu.append(el('p','channel-empty','Нет голосовых каналов'));
-    menu.append(el('p','voice-note','Голос доступен в приложении Takt; в браузере — текстовый чат.'));
+    menu.append(el('p','voice-note','Вход в голос с выключенным микрофоном. Включение — только по вашему выбору.'));
     const options = el('div','community-options',el('h3','','Сообщество'));
     const option = (tab,label,symbol) => {
       const item = button(label,() => load(c.id,tab),'nav-item channel-link',symbol);
-      if (!activeChat && section === tab) item.setAttribute('aria-current','page');
+      if (!activeChat && !voiceView && section === tab) item.setAttribute('aria-current','page');
       options.append(item);
     };
     option('channels','Каналы','grid');
@@ -477,12 +504,17 @@ function navigation() {
   profile.prepend(avatar(user.username));
   profile.append(icon('settings'));
   account.append(profile);
+  renderPersistentVoice();
 }
 
 const administration = () => user.isOwner && ['users','audit'].includes(section);
 
 async function load(id = selected, tab = section) {
   const ticket = ++revision;
+  const call=voice.snapshot();
+  if(call && (id!==call.communityId||tab==='users'||tab==='audit'))voice.leave();
+  voiceView=null;
+  content.classList.remove('voice-room');
   closeChat();
   drawer.close();
   selected = id;
@@ -507,7 +539,12 @@ async function load(id = selected, tab = section) {
         section = 'channels';
       }
       const community = await api('communities/' + encodeURIComponent(selected));
-      if (ticket === revision) renderCommunity(community);
+      if (ticket === revision) {
+        const call=voice.snapshot();
+        if(call&&(call.communityId!==community.id||!community.members.some(m=>m.id===user.id)||
+            !community.channels.some(ch=>ch.id===call.channelId&&ch.kind==='voice')))voice.leave('Доступ к голосовому каналу закрыт.');
+        renderCommunity(community);
+      }
     } else {
       selected = section = null;
       content.replaceChildren(el('section','welcome',icon('wave'),el('h1','','Пока нет сообществ'),
@@ -536,6 +573,7 @@ function heading(title,subtitle,tabs,render) {
 
 function renderCommunity(c) {
   closeChat();
+  voiceView=null;content.classList.remove('voice-room');
   currentCommunity = c;
   const owner = user.isOwner || c.role === 'owner';
   const manage = owner || c.role === 'moderator';
@@ -554,15 +592,16 @@ function renderCommunity(c) {
     if (manage) title.append(button('Создать канал',() => promptAction('Новый канал','Создать','channel.create',{...data},
       {field:'Название канала',kind:true}),'primary','plus'));
     content.append(title,el('p','scope',member
-      ? 'Откройте текстовый канал для переписки. Голосовые каналы доступны в приложении Takt.'
+      ? 'Откройте текстовый канал для переписки. Голосовой канал можно открыть в браузере. Микрофон при входе выключен.'
       : 'Вы видите метаданные сообщества как владелец Takt. Для чтения и отправки сообщений необходимо состоять в сообществе.'));
     if (!c.channels.length) list.append(empty('В сообществе пока нет каналов.'));
     for (const ch of c.channels) {
       const ids = {...data,channelId:ch.id};
       const voice = ch.kind === 'voice';
-      const item = row(el('span','glyph',icon(voice ? 'sound' : 'hash')),textBlock(ch.name,voice ? 'Голосовой · в приложении Takt' : 'Текстовый'));
+      const item = row(el('span','glyph',icon(voice ? 'sound' : 'hash')),textBlock(ch.name,voice ? 'Голосовой' : 'Текстовый'));
       item.classList.add('channel-row');
       if (!voice && member) item.append(button('Открыть чат',() => openChat(c,ch),'open-chat','arrow'));
+      if (voice && member) item.append(button('Войти в голос',()=>openVoice(c,ch),'open-chat voice-join','sound'));
       if (manage) item.append(
         button('Переименовать канал ' + ch.name,() => promptAction('Переименовать канал','Сохранить','channel.rename',{...ids},
           {field:'Название канала',value:ch.name}),'icon-button','edit'),
@@ -609,6 +648,166 @@ function renderCommunity(c) {
   }
   content.append(list);
   navigation();
+}
+
+// Voice is independent of text navigation within one authorized community.
+function voiceChanged(kind) {
+  if(!user||panel.hidden)return;
+  if(kind==='devices') {
+    renderPersistentVoice();
+    if(audioUI?.input)void refreshAudioDevices(audioUI);
+    return;
+  }
+  navigation();
+  if(voiceView && !content.querySelector('input[type=range]:focus'))renderVoiceRoom();
+  if(audioUI?.peers && !audioUI.peers.querySelector('input[type=range]:focus'))renderAudioPeers(audioUI.peers);
+}
+function micLabel(call) {
+  if(call.micPending==='permission'||call.micPending==='enable')return 'Отменить включение микрофона';
+  if(call.micPending==='disable')return 'Микрофон выключается';
+  return call.micOn?'Выключить микрофон':'Включить микрофон';
+}
+function micButton(call,css='') {
+  const b=button(micLabel(call),()=>{void voice.toggleMic();},'icon-button voice-control '+css,
+    call.micOn?'mic':'mic-off');
+  b.classList.toggle('mic-muted',!call.micOn);
+  b.disabled=call.phase!=='ready'||call.micPending==='disable';
+  return b;
+}
+function endVoiceButton(css='') {
+  return button('Отключиться от голоса',()=>voice.leave(),'icon-button voice-control hangup '+css,'phone');
+}
+function revealVoice() {
+  const call=voice.snapshot();
+  const c=currentCommunity;
+  if(!call||!c||c.id!==call.communityId)return;
+  const ch=c.channels.find(ch=>ch.id===call.channelId&&ch.kind==='voice');
+  if(ch)openVoice(c,ch);
+}
+function renderPersistentVoice() {
+  const strip=byId('voice-strip'), mobile=byId('mobile-voice'), call=voice.snapshot();
+  strip.replaceChildren();mobile.replaceChildren();
+  strip.hidden=mobile.hidden=!call;
+  if(!call)return;
+  const label=call.phase==='ready'?'На связи · '+call.participants.length:'Подключение…';
+  const open=button(el('span','voice-strip-text',el('strong','',label),el('small','truncate',call.name)),
+    revealVoice,'voice-strip-label','sound');
+  strip.append(open,el('div','voice-strip-actions',micButton(call),
+    button('Настройки звука',showAudioSettings,'icon-button voice-control','settings'),endVoiceButton()));
+  mobile.append(button('Голос · '+label,revealVoice,'icon-button mobile-voice-open','sound'),
+    micButton(call,'mobile-call-control'),endVoiceButton('mobile-call-control'));
+}
+function openVoice(c,ch) {
+  if(ch.kind!=='voice'||!c.members.some(m=>m.id===user.id))return;
+  closeChat();drawer.close();currentCommunity=c;
+  voiceView={communityId:c.id,channelId:ch.id,name:ch.name};
+  renderVoiceRoom();
+  void voice.join({...voiceView,selfId:user.id});
+}
+function personVolume(peer) {
+  const current=voice.level(peer.userId);
+  const range=el('input','volume-range');
+  range.type='range';range.min='0';range.max='200';range.step='5';range.value=String(current.volume);
+  range.setAttribute('aria-label','Громкость '+peer.username);
+  const value=el('span','volume-value',current.volume+'%');
+  const mute=button(current.muted?'Включить звук у себя':'Заглушить у себя',()=>{
+    const l=voice.level(peer.userId);
+    voice.setLevel(peer.userId,l.volume,!l.muted);
+    mute.textContent=!l.muted?'Включить звук у себя':'Заглушить у себя';
+    mute.setAttribute('aria-pressed',String(!l.muted));
+  },'local-mute');
+  mute.setAttribute('aria-pressed',String(current.muted));
+  range.oninput=()=>{
+    const n=Number(range.value),l=voice.level(peer.userId);
+    voice.setLevel(peer.userId,n,l.muted);
+    value.textContent=n+'%';
+  };
+  return el('div','person-volume',el('div','volume-line',range,value),mute);
+}
+function showPersonAudio(peer) {
+  dialog('Громкость · '+peer.username,
+    el('p','description','Настройка действует только на этом устройстве и не меняет чужой микрофон.'),
+    personVolume(peer));
+}
+function renderVoiceRoom() {
+  if(!voiceView||!currentCommunity)return;
+  content.classList.remove('chat');content.classList.add('voice-room');
+  const view=voiceView,c=currentCommunity;
+  const state=voice.snapshot();
+  const call=state?.communityId===view.communityId&&state.channelId===view.channelId?state:null;
+  const controls=el('div','voice-room-controls');
+  const intro=el('div','voice-room-intro',el('h2','',view.name),el('p','description',
+    call?.phase==='ready'?'В голосовом канале · '+call.participants.length:
+    call?'Подключаемся к голосу…':'Подключитесь с выключенным микрофоном.'));
+  if(call?.phase==='ready')intro.append(el('p','hint voice-mic-state',call.micPending==='permission'?'Ожидание разрешения микрофона…':
+    call.micPending==='enable'?'Сервер подтверждает включение…':call.micPending==='disable'?'Микрофон выключается…':
+    call.micOn?'Ваш микрофон включён':'Ваш микрофон выключен'));
+  const cards=el('div','voice-cards');
+  if(call?.phase==='ready') {
+    for(const peer of call.participants) {
+      const self=peer.userId===call.selfId, on=self?call.micOn:peer.mic;
+      const status=el('span','voice-card-status',icon(on?'mic':'mic-off'),
+        on?'Микрофон включён':'Микрофон выключен');
+      const card=el('article','voice-card',avatar(peer.username),el('strong','voice-name',peer.username+(self?' · Вы':'')),status);
+      if(!self)card.append(personVolume(peer));
+      cards.append(card);
+    }
+    controls.append(micButton(call),button('Настройки звука',showAudioSettings,'icon-button voice-control','settings'),endVoiceButton());
+  } else if(call) controls.append(endVoiceButton());
+  else controls.append(button('Подключиться',()=>{void voice.join({...view,selfId:user.id});},'primary','sound'));
+  const back=button('К каналам',()=>load(c.id,'channels'),'chat-back');
+  content.replaceChildren(el('div','line chat-heading',el('div','chat-title',icon('sound'),
+    el('div','',el('small','eyebrow truncate',c.name),el('h1','truncate',view.name))),back),
+    el('div','voice-room-body',intro,cards,controls,
+      el('p','voice-room-privacy','Голос передаётся через сервер по TLS, без сквозного шифрования. Takt не сохраняет звук.')));
+}
+function renderAudioPeers(container) {
+  container.replaceChildren();
+  const call=voice.snapshot();
+  const peers=call?.participants.filter(p=>p.userId!==call.selfId)||[];
+  if(!peers.length) {
+    container.append(el('p','hint','Настройки громкости участников появятся в голосовом канале.'));
+    return;
+  }
+  for(const p of peers)container.append(el('section','audio-peer-settings',
+    el('div','line',avatar(p.username),textBlock(p.username,p.mic?'Микрофон включён':'Микрофон выключен')),personVolume(p)));
+}
+async function refreshAudioDevices(ui) {
+  const devices=await voice.enumerate();
+  if(audioUI!==ui||!modal.open)return;
+  function options(select,list,selected) {
+    const items=[new Option('Системное устройство','')];
+    let count=0;
+    for(const d of list)items.push(new Option(d.label||('Название скрыто браузером · '+(++count)),d.id));
+    if(selected&&!list.some(d=>d.id===selected))items.push(new Option('Сохранённое устройство (доступность не подтверждена)',selected));
+    select.replaceChildren(...items);
+    select.value=selected;
+  }
+  options(ui.input,devices.input,devices.inputSelected);
+  options(ui.output,devices.output,devices.outputSelected);
+  ui.input.disabled=!devices.available;
+  ui.output.disabled=!devices.available||!devices.outputSupported;
+  ui.choose.hidden=!devices.chooseOutput;
+  ui.status.textContent=devices.available?
+    (devices.outputSupported?'Выберите устройство; названия могут появиться только после разрешения браузера.':
+      'В этом браузере вывод выбирается в настройках операционной системы.'):
+    'Браузер не предоставил список устройств. Используется системное устройство.';
+}
+function showAudioSettings() {
+  const input=el('select',''),output=el('select',''),status=el('p','hint','Загрузка списка устройств…');
+  input.setAttribute('aria-label','Устройство ввода');output.setAttribute('aria-label','Устройство вывода');
+  input.disabled=output.disabled=true;
+  const choose=button('Разрешить выбор динамиков',()=>{void voice.chooseOutput();},'wide','sound');
+  choose.hidden=true;
+  const peers=el('div','audio-peers');
+  dialog('Настройки звука',el('p','description','Выбор устройства не включает микрофон. После смены ввода микрофон остаётся выключенным до вашего действия.'),
+    el('label','','Микрофон',input),el('label','','Динамики / наушники',output),choose,status,
+    el('h3','audio-peers-title','Громкость участников'),peers);
+  const ui={input,output,choose,status,peers};audioUI=ui;
+  input.onchange=()=>voice.setInput(input.value);
+  output.onchange=()=>{void voice.setOutput(output.value);};
+  renderAudioPeers(peers);
+  void refreshAudioDevices(ui);
 }
 
 // Account chats are server-stored plaintext (protected in transit by TLS), not
@@ -677,6 +876,7 @@ function syncDraft(s) {
 }
 
 function openChat(c,ch) {
+  voiceView=null;content.classList.remove('voice-room');
   if (ch.kind !== 'text' || !c.members.some(m => m.id === user.id)) return;
   if (activeChat?.communityId === c.id && activeChat.channelId === ch.id && !activeChat.denied) {
     drawer.close();
