@@ -76,8 +76,16 @@ public final class MainActivity extends Activity {
     private int visualEpoch,quality=1;
     private boolean visualJoining,visualPermission;
     private LinearLayout visualBar,visualArea,visualStreams;
-    private TextView visualStatus,visualTitle;
-    private ImageView viewer;
+    private TextView visualStatus,visualTitle,remoteStatus;
+    private Button visualStopBar,remoteRequest,remoteLeft,remoteRight,remoteUp,remoteDown,remoteSend;
+    private final java.util.List<Button> remoteKeys=new java.util.ArrayList<>();
+    private LinearLayout remoteArea,remoteActions;
+    private DesktopViewerWidgets.CharacterField remoteCharacter;
+    private final DesktopTarget remoteTarget=new DesktopTarget();
+    private long displayedAt;
+    private static final String[] DESKTOP_KEYS={"Enter","Tab","Backspace","Delete","Escape","ArrowUp","ArrowDown",
+        "ArrowLeft","ArrowRight","Home","End","PageUp","PageDown"};
+    private DesktopViewerWidgets.Preview viewer;
     private android.graphics.Bitmap displayed;
     private long displayedStream;
     private long lastVisualStats;
@@ -542,13 +550,13 @@ public final class MainActivity extends Activity {
     private void clearImage(){
         if(viewer!=null)viewer.setImageDrawable(null);
         if(displayed!=null){displayed.recycle();displayed=null;}
-        displayedStream=0;
+        displayedStream=0;displayedAt=0;clearRemoteTarget();
     }
     private void navigateVisual(long cid,long shown){
         if((visual!=null||visualJoining)&&(cid!=visualGroup||(shown!=0&&shown!=visualChannel)))exitVisual();
         if(visual!=null && shown==0)visual.watch(0);
         clearImage();main.removeCallbacks(visualTick);
-        shownVisual=shown;visualArea=null;visualStreams=null;viewer=null;
+        shownVisual=shown;visualArea=null;visualStreams=null;viewer=null;remoteArea=null;remoteActions=null;remoteStatus=null;remoteCharacter=null;
     }
     private void addVisualBar(){
         visualBar=card(SIDE);LinearLayout row=box(LinearLayout.HORIZONTAL);
@@ -556,13 +564,17 @@ public final class MainActivity extends Activity {
         Button back=button("Видео",false,()->{
             if(visualChannel!=0)leaveText(()->voiceRoom(visualChannel,visualName));
         });add(row,back,4,false);
-        add(row,button("Стоп",false,()->{exitVisual();paintVisual();}),4,false);
+        visualStopBar=button("Стоп",false,()->{
+            MediaSession ms=visual;
+            if(ms!=null&&ms.desktopBusy()){ms.stopDesktop();clearRemoteTarget();paintVisual();}
+            else{exitVisual();paintVisual();}
+        });add(row,visualStopBar,4,false);
         add(visualBar,row,0,false);panel(root,visualBar,8,5,false);visualBar.setVisibility(View.GONE);
     }
     private void addVideoPane(long id,String name){
         section(page,"ВИДЕО И ДЕМОНСТРАЦИЯ");
         visualArea=card(CARD);add(page,visualArea,8,false);
-        add(visualArea,label("Видео передаётся участникам этого канала. Экран Android не поддерживает удалённый ввод; указатель на чужой трансляции возможен только с разрешения ведущего.",13,MUTED,false),0,false);
+        add(visualArea,label("Видео передаётся участникам этого канала. Управлять компьютером Windows можно только по отдельному разрешению ведущего и после его включения. Android не принимает удалённый ввод.",13,MUTED,false),0,false);
         Button join=button("Подключить видео",true,()->joinVisual(id,name));add(visualArea,join,10,false);
         visualStatus=label("",13,MUTED,false);add(visualArea,visualStatus,8,false);
         Spinner profiles=new Spinner(this);
@@ -583,19 +595,155 @@ public final class MainActivity extends Activity {
         add(visualArea,button("Остановить свою трансляцию",false,this::stopSource),8,false);
         section(visualArea,"ТРАНСЛЯЦИИ");
         visualStreams=box(LinearLayout.VERTICAL);add(visualArea,visualStreams,0,false);
-        viewer=new ImageView(this);viewer.setBackground(shape(RAIL));viewer.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        viewer.setContentDescription("Просмотр трансляции");
+        viewer=new DesktopViewerWidgets.Preview(this);viewer.setBackground(shape(RAIL));viewer.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        viewer.setContentDescription("Просмотр трансляции. При разрешённом управлении касание только выбирает точку; для клика нажмите отдельную кнопку.");
         visualArea.addView(viewer,new LinearLayout.LayoutParams(-1,px(218)));viewer.setVisibility(View.GONE);
         viewer.setOnTouchListener((v,event)->{
             MediaSession ms=visual;
-            if(ms==null||!ms.pointerAllowed()||displayed==null)return false;
+            if(ms==null||displayed==null)return false;
+            if(ms.desktopBusy()){
+                int code=event.getActionMasked();
+                if(code==android.view.MotionEvent.ACTION_CANCEL){clearRemoteTarget();v.getParent().requestDisallowInterceptTouchEvent(false);updateRemotePanel(ms);return true;}
+                if(code!=android.view.MotionEvent.ACTION_DOWN&&code!=android.view.MotionEvent.ACTION_MOVE&&code!=android.view.MotionEvent.ACTION_UP)return false;
+                if(!desktopUiReady(ms)){clearRemoteTarget();updateRemotePanel(ms);return false;}
+                MediaSession.Stream stream=ms.watchedStream();
+                remoteTarget.bind(stream.id,ms.desktopGrant());
+                if(!remoteTarget.select(event.getX(),event.getY(),v.getWidth(),v.getHeight(),stream.w,stream.h)){
+                    clearRemoteTarget();updateRemotePanel(ms);return false;
+                }
+                if(code==android.view.MotionEvent.ACTION_DOWN)v.getParent().requestDisallowInterceptTouchEvent(true);
+                if(code==android.view.MotionEvent.ACTION_UP)v.getParent().requestDisallowInterceptTouchEvent(false);
+                viewer.marker(remoteTarget.x(),remoteTarget.y());ms.desktopMove(remoteTarget.x(),remoteTarget.y());
+                updateRemotePanel(ms);return true; // Never clicks or holds a button.
+            }
+            if(!ms.pointerAllowed())return false;
             int code=event.getActionMasked();if(code!=android.view.MotionEvent.ACTION_DOWN&&code!=android.view.MotionEvent.ACTION_MOVE&&code!=android.view.MotionEvent.ACTION_UP)return false;
             MediaSession.Stream stream=ms.watchedStream();
             if(stream==null||displayedStream!=stream.id)return false;
             int[] pos=VisualImage.normalize(event.getX(),event.getY(),v.getWidth(),v.getHeight(),stream.w,stream.h);
             if(pos!=null)ms.pointer(pos[0],pos[1]);return true;
         });
-        paintVisual();
+        addRemotePane();paintVisual();
+    }
+    private void clearRemoteTarget(){
+        remoteTarget.clear();
+        if(viewer!=null)viewer.marker(-1,-1);
+        if(remoteCharacter!=null){
+            remoteCharacter.setText("");
+            if(remoteCharacter.hasFocus()){
+                android.view.inputmethod.InputMethodManager ime=getSystemService(android.view.inputmethod.InputMethodManager.class);
+                if(ime!=null)ime.hideSoftInputFromWindow(remoteCharacter.getWindowToken(),0);
+                remoteCharacter.clearFocus();
+            }
+        }
+    }
+    private boolean freshDisplayed(MediaSession ms){
+        return visible&&hasWindowFocus()&&ms!=null&&visual==ms&&shownVisual==visualChannel&&displayed!=null&&
+                displayedStream==ms.watched()&&displayedStream!=0&&displayedAt>0&&android.os.SystemClock.elapsedRealtime()-displayedAt<=DesktopControl.FRAME_MS;
+    }
+    private boolean desktopUiReady(MediaSession ms){return freshDisplayed(ms)&&ms.desktopAllowed();}
+    private void addRemotePane(){
+        remoteArea=card(SIDE);add(visualArea,remoteArea,8,false);remoteArea.setVisibility(View.GONE);
+        remoteStatus=label("",13,LAVENDER,true);remoteStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(remoteArea,remoteStatus,0,false);
+        remoteRequest=button("Запросить управление",false,()->{
+            MediaSession ms=visual;
+            if(ms==null||!visible||!hasWindowFocus())return;
+            if(ms.desktopBusy()){ms.stopDesktop();clearRemoteTarget();paintVisual();}
+            else if(freshDisplayed(ms)&&ms.desktopRequestAvailable())ms.requestDesktop();
+        });add(remoteArea,remoteRequest,6,false);
+        remoteActions=box(LinearLayout.VERTICAL);add(remoteArea,remoteActions,8,false);
+        add(remoteActions,label("Коснитесь изображения, чтобы выбрать точку; нажмите кнопку для клика. Передавайте только обычный текст, не пароли или коды.",12,MUTED,false),0,false);
+        LinearLayout clicks=box(LinearLayout.HORIZONTAL);
+        remoteLeft=button("Левый клик",true,()->desktopClick("left"));add(clicks,remoteLeft,0,true);
+        remoteRight=button("Правый клик",false,()->desktopClick("right"));add(clicks,remoteRight,4,true);
+        add(remoteActions,clicks,6,false);
+        LinearLayout wheel=box(LinearLayout.HORIZONTAL);
+        remoteUp=button("Прокрутка ↑",false,()->desktopScroll(1));add(wheel,remoteUp,0,true);
+        remoteDown=button("Прокрутка ↓",false,()->desktopScroll(-1));add(wheel,remoteDown,4,true);
+        add(remoteActions,wheel,6,false);
+        remoteCharacter=new DesktopViewerWidgets.CharacterField(this);remoteCharacter.setTextColor(WHITE);
+        remoteCharacter.setHintTextColor(MUTED);remoteCharacter.setHint("Один обычный символ");
+        remoteCharacter.setContentDescription("Символ для удалённого компьютера, не пароль");
+        add(remoteActions,remoteCharacter,6,false);
+        remoteSend=button("Ввести символ",false,this::desktopSendCharacter);add(remoteActions,remoteSend,4,false);
+        remoteCharacter.setOnEditorActionListener((v,id,event)->{
+            if(id==android.view.inputmethod.EditorInfo.IME_ACTION_SEND){desktopSendCharacter();return true;}return false;
+        });
+        // Inline keys instead of a popup: no window focus handoff mid-grant.
+        remoteKeys.clear();
+        String[] labels={"Enter","Tab","⌫","Del","Esc","↑","↓","←","→","Home","End","PgUp","PgDn"};
+        for(int i=0;i<DESKTOP_KEYS.length;i+=3){
+            LinearLayout row=box(LinearLayout.HORIZONTAL);
+            for(int j=i;j<Math.min(i+3,DESKTOP_KEYS.length);j++){
+                final String key=DESKTOP_KEYS[j];
+                Button b=button(labels[j],false,()->desktopSendKey(key));b.setTextSize(12);b.setContentDescription("Клавиша "+key);
+                remoteKeys.add(b);add(row,b,j==i?0:3,true);
+            }
+            add(remoteActions,row,4,false);
+        }
+    }
+    private void desktopClick(String type){
+        MediaSession ms=visual;
+        if(!desktopUiReady(ms)||!remoteTarget.same(ms.watched(),ms.desktopGrant()))return;
+        if(ms.desktopClick(remoteTarget.x(),remoteTarget.y(),type)){
+            if("left".equals(type))remoteTarget.leftClick();
+        }else note("Клик не передан. Проверьте связь.");
+        updateRemotePanel(ms);
+    }
+    private void desktopScroll(int delta){
+        MediaSession ms=visual;
+        if(!desktopUiReady(ms)||!remoteTarget.same(ms.watched(),ms.desktopGrant()))return;
+        if(!ms.desktopScroll(remoteTarget.x(),remoteTarget.y(),delta))note("Прокрутка не передана.");
+    }
+    private void desktopSendKey(String key){
+        MediaSession ms=visual;
+        if(!desktopUiReady(ms)||!remoteTarget.same(ms.watched(),ms.desktopGrant())||!remoteTarget.clicked())return;
+        if(!ms.desktopKey(key))note("Клавиша не передана. Проверьте связь.");
+    }
+    private void desktopSendCharacter(){
+        MediaSession ms=visual;
+        if(remoteCharacter==null||!desktopUiReady(ms)||!remoteTarget.same(ms.watched(),ms.desktopGrant())||!remoteTarget.clicked())return;
+        String value=remoteCharacter.getText().toString();
+        if(!DesktopControl.scalar(value)){note("Введите ровно один обычный символ.");return;}
+        if(ms.desktopText(value))remoteCharacter.setText("");
+        else note("Символ не передан. Проверьте связь.");
+    }
+    private void updateRemotePanel(MediaSession ms){
+        if(remoteArea==null||remoteStatus==null)return;
+        MediaSession.Stream stream=ms==null?null:ms.watchedStream();
+        boolean screen=stream!=null&&"screen".equals(stream.kind);
+        remoteArea.setVisibility(screen?View.VISIBLE:View.GONE);
+        if(!screen){remoteTarget.bind(0,0);clearRemoteTarget();return;}
+        boolean busy=ms.desktopBusy(),armed=ms.desktopArmed(),ready=desktopUiReady(ms);
+        remoteTarget.bind(stream.id,ms.desktopGrant());
+        if(!ready&&remoteTarget.selected())clearRemoteTarget();
+        if(viewer!=null)viewer.marker(remoteTarget.x(),remoteTarget.y());
+        String host=busy?ms.desktopHost():ms.name(stream.owner);
+        String status=ms.version()!=3?"Старый сервер: управление недоступно.":
+            !stream.desktopCapable?"Владелец не предлагает удалённое управление.":
+            ms.desktopPending()?"Ожидаем разрешения "+host:
+            ms.desktopAwaitingArm()?"Разрешено "+host+" · ожидаем включения · "+ms.desktopRemaining()+" с":
+            armed?"Управление "+host+" · "+ms.desktopRemaining()+" с"+(ready?"":" · ожидаем свежий кадр"):
+            ms.desktopSourceActive()?"Остановите свою трансляцию перед управлением.":
+            "Запросите управление у "+host+". Только после явного разрешения.";
+        if(!status.contentEquals(remoteStatus.getText()))remoteStatus.setText(status);
+        remoteRequest.setVisibility(ms.version()==3&&stream.desktopCapable?View.VISIBLE:View.GONE);
+        remoteRequest.setText(busy?"Стоп управления":"Запросить управление");
+        remoteRequest.setEnabled(busy||freshDisplayed(ms)&&ms.desktopRequestAvailable());
+        remoteActions.setVisibility(armed?View.VISIBLE:View.GONE);
+        boolean selected=ready&&remoteTarget.same(stream.id,ms.desktopGrant()),typing=selected&&remoteTarget.clicked();
+        remoteLeft.setEnabled(selected);remoteRight.setEnabled(selected);remoteUp.setEnabled(selected);remoteDown.setEnabled(selected);
+        remoteCharacter.setEnabled(typing);remoteSend.setEnabled(typing);for(Button key:remoteKeys)key.setEnabled(typing);
+        if(!armed&&remoteCharacter.length()>0)remoteCharacter.setText("");
+    }
+    private void updateVisualBar(MediaSession ms){
+        if(visualTitle==null||visualStopBar==null)return;
+        boolean busy=ms!=null&&ms.desktopBusy();
+        String title="Видео · "+visualName+(ProjectionService.sharing(ms)?" · экран открыт":"");
+        if(busy)title="Управление · "+ms.desktopHost()+(ms.desktopPending()?" · запрос":" · "+ms.desktopRemaining()+" с");
+        if(!title.contentEquals(visualTitle.getText()))visualTitle.setText(title);
+        visualStopBar.setText(busy?"Стоп управления":"Стоп");
     }
     private VisualProfile visualProfile(MediaSession ms,boolean screen){return VisualProfile.choose(ms.version(),quality,screen);}
     private int maxVideo(VisualProfile profile){return VisualProfile.side(quality,profile);}
@@ -606,7 +754,7 @@ public final class MainActivity extends Activity {
         visualGroup=gid;visualChannel=cid;visualName=name;visualJoining=true;paintVisual();
         worker.execute(()->{
             try{
-                Api.MediaTicket grant=conn.mediaTicket("communities/"+gid+"/channels/"+cid+"/media-ticket");
+                Api.MediaTicket grant=conn.visualTicket("communities/"+gid+"/channels/"+cid+"/media-ticket");
                 String ticket=grant.value;
                 main.post(()->{
                     if(epoch!=visualEpoch||!visible||api!=conn)return;
@@ -638,7 +786,7 @@ public final class MainActivity extends Activity {
         MediaSession ms=visual;
         boolean active=ms!=null||visualJoining;
         visualBar.setVisibility(active?View.VISIBLE:View.GONE);
-        if(active)visualTitle.setText("Видео · "+visualName+(ProjectionService.sharing(ms)?" · экран открыт":""));
+        if(active)updateVisualBar(ms);
         if(ms!=null && ms.own()==null && camera!=null){camera.close();camera=null;}
         if(visualArea==null||visualStreams==null)return;
         updateVisualStatus(ms);
@@ -662,6 +810,7 @@ public final class MainActivity extends Activity {
             }
         }
         if(viewer!=null)viewer.setVisibility(ms!=null&&ms.watched()!=0?View.VISIBLE:View.GONE);
+        updateRemotePanel(ms);
         main.removeCallbacks(visualTick);
         if(visible&&ms!=null&&viewer!=null&&(ms.own()!=null||ms.watched()!=0))main.post(visualTick);
         if(ms==null||ms.watched()==0)clearImage();
@@ -687,9 +836,10 @@ public final class MainActivity extends Activity {
             android.graphics.Bitmap image=android.graphics.BitmapFactory.decodeByteArray(f.jpeg,0,f.jpeg.length);
             if(image!=null){
                 android.graphics.Bitmap old=displayed;displayed=image;displayedStream=f.stream;
-                viewer.setImageBitmap(image);if(old!=null)old.recycle();
+                viewer.setImageBitmap(image);displayedAt=android.os.SystemClock.elapsedRealtime();if(old!=null)old.recycle();
             }
         }
+        updateRemotePanel(ms);updateVisualBar(ms);
         MediaSession.Stream watching=ms.watchedStream();
         main.postDelayed(visualTick,watching==null?500:Math.max(70,1000/watching.fps));
     }
@@ -1295,6 +1445,13 @@ public final class MainActivity extends Activity {
         visible=true;paintVisual();
         if (channel!=0 && !busy) {
             if (failures>0) schedule(); else history();
+        }
+    }
+    @Override public void onWindowFocusChanged(boolean focus){
+        super.onWindowFocusChanged(focus);
+        MediaSession ms=visual;
+        if(!focus&&ms!=null&&ms.desktopBusy()){
+            ms.stopDesktop();clearRemoteTarget();paintVisual();
         }
     }
     @Override protected void onPause() {

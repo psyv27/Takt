@@ -48,10 +48,20 @@ final class Api {
         }
         return parseMediaTicket(result,2);
     }
+    MediaTicket visualTicket(String path)throws Exception{return visualTicket(path,this::call);}
+    static MediaTicket visualTicket(String path,TicketRequest request)throws Exception {
+        JSONObject result;
+        try{result=request.call(path,object("version",3));}
+        catch(Failure failure){
+            if(failure.status!=400||!"invalid_request".equals(failure.code))throw failure;
+            return mediaTicket(path,request);
+        }
+        return parseMediaTicket(result,3);
+    }
     static MediaTicket parseMediaTicket(JSONObject result,int version) throws Exception {
-        if((version!=1&&version!=2)||result.length()!=(version==2?3:2)||
+        if(version<1||version>3||result.length()!=(version>=2?3:2)||
                 VoiceWire.number(result,"expiresIn",15,15)!=15||
-                (version==2&&VoiceWire.number(result,"version",2,2)!=2))throw new IOException("ticket protocol");
+                (version>=2&&VoiceWire.number(result,"version",version,version)!=version))throw new IOException("ticket protocol");
         Object ticket=result.get("ticket");
         if(!(ticket instanceof String)||!((String)ticket).matches("[A-Za-z0-9_-]{43}"))throw new IOException("ticket protocol");
         return new MediaTicket((String)ticket,version);

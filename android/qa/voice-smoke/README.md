@@ -20,3 +20,8 @@ From the same combined checkout with media server support, run `python android/q
 ## Quality / mixed-version smoke
 
 Run `python android/qa/voice-smoke/run.py --quality` against a combined checkout with v2 media support. Uses production Java TLS, real versioned tickets, and generates a 6 kHz synthetic voice signal, legacy 1 kHz audio, and changing 1280×720 JPEG rectangles for at least six seconds. It checks actual receiver RMS, anti-aliasing at the legacy boundary, decoded frame identity/size, explicit compatibility profile visibility and stop. No microphone, camera, screen, account, or TLS trust outside the ephemeral local fixture is used. Handset camera throughput, audio routing, notification and screen lock still need physical testing.
+
+
+## Desktop control controller smoke
+
+Run `python android/qa/voice-smoke/run.py --control` on the combined v3 server/client checkout. The production Android Java controller uses a disposable TLS loopback and a fake consenting Windows host that *only records* scoped typed messages. The test checks separate request/approve/arm, stale-frame rejection, normalized move/click/scroll, one printable Unicode scalar, allowed navigation key, legacy visibility, revoke and canceled pending request. It never opens any hardware camera, screen or microphone; no OS input, clipboard or file transfer is used. Physical mobile UI/focus and Windows host safeguards need their separate tests.
