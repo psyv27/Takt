@@ -48,6 +48,14 @@ public class AndroidVoiceSmoke {
      check(!dev[0].played.containsKey(988),"self echo");
      s[1].mic(true);waitFor("B reached A",()->dev[0].played.containsKey(-988));
      waitFor("C mixed A+B",()->dev[2].played.containsKey(0));
+     s[2].localLevel(id[0],200,false);s[2].localLevel(id[1],50,false);
+     waitFor("C independent gain mix",()->dev[2].played.containsKey(1482));
+     s[2].localLevel(id[0],200,true);
+     waitFor("C local mute",()->dev[2].played.containsKey(-494));
+     int seen=dev[1].played.getOrDefault(988,0);
+     waitFor("B still hears A at normal level",()->dev[1].played.getOrDefault(988,0)>seen);
+     check(s[0].sending()&&s[1].sending(),"local volume altered other mic state");
+     s[2].localLevel(id[0],100,false);s[2].localLevel(id[1],100,false);
      // A continues transmitting while its same-community catalog/text has a separate HTTP request.
      check(!nav.navigate(cid,0,"") && nav.isCurrent(call),"chat navigation changed call");
      String text="Writing while speaking";
@@ -63,7 +71,7 @@ public class AndroidVoiceSmoke {
      int n=dev[0].capture;Thread.sleep(180);check(n==dev[0].capture,"capture after mute");
      s[1].leave();waitFor("departure",()->s[0].peers().size()==2 && s[2].peers().size()==2);
      check(errors.equals(Arrays.asList("left")),"unexpected failure "+errors);
-     System.out.println("PASS: 3 independent Android Java accounts registered, invited, authenticated via HTTPS tickets + actual strict TLS1.3/WSS; muted join, A to B/C, B to A, simultaneous A+B mixed at C, no self echo, text chat while transmitting, returned to same roster, mute ack, roster departure");
+     System.out.println("PASS: 3 independent Android Java accounts registered, invited, authenticated via HTTPS tickets + actual strict TLS1.3/WSS; muted join, A to B/C, B to A, simultaneous A+B mixed at C, no self echo, C-only gain/mute without changing B, text chat while transmitting, returned to same roster, mute ack, roster departure");
    }finally{
      for(VoiceSession v:s)if(v!=null)v.leave();
      var field=VoiceSession.class.getDeclaredField("HTTP");field.setAccessible(true);

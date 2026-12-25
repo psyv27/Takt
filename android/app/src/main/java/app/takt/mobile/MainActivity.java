@@ -59,6 +59,14 @@ public final class MainActivity extends Activity {
     private LinearLayout voiceRoster;
     private final java.util.Map<Long,Button> voiceRows=new java.util.HashMap<>();
     private android.media.AudioFocusRequest voiceFocus;
+    private VoicePreferenceStore preferenceStore;
+    private VoiceSettings sound=new VoiceSettings();
+    private String soundScope="";
+    private boolean soundDirty;
+    private final Runnable saveSound=this::saveSoundNow;
+    private AlertDialog soundDialog;
+    private TextView soundStatus;
+    private Button audioVoice,soundMute,soundLeave;
     private static final int MIC_PERMISSION = 201;
 
     private int px(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
@@ -166,6 +174,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        preferenceStore=new VoicePreferenceStore(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         root = box(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
@@ -271,7 +280,7 @@ public final class MainActivity extends Activity {
         status.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
     }
     private void login(String reason) {
-        exitVoice();
+        exitVoice();saveSoundNow();soundScope="";sound=new VoiceSettings();
         String previous = api == null ? Protocol.DEFAULT_ORIGIN : api.origin;
         api = null;
         group = channel = userId = 0;
@@ -307,7 +316,9 @@ public final class MainActivity extends Activity {
                 host.setEnabled(false); user.setEnabled(false); pass.setEnabled(false);
                 request(register ? "register" : "login",object("username",name,"password",password), result -> {
                     JSONObject actor = result.getJSONObject("user");
-                    userId = actor.getLong("id"); username = actor.getString("username");
+                    userId=actor.getLong("id");username=actor.getString("username");
+                    soundScope=VoiceSettings.scope(api.origin,userId);
+                    sound=preferenceStore.load(soundScope);soundDirty=false;
                     home();
                 }, () -> {host.setEnabled(true); user.setEnabled(true); pass.setEnabled(true);});
             }),register ? 10 : 22,false);
@@ -342,6 +353,7 @@ public final class MainActivity extends Activity {
         LinearLayout info=box(LinearLayout.HORIZONTAL);info.addView(avatar(username,userId,48));
         add(info,label("@"+username,19,WHITE,true),12,true);add(content,info,0,false);
         add(content,label(api.origin,13,MUTED,false),14,false);
+        add(content,button("Звуковые устройства",false,this::showAudioSettings),10,false);
         add(content,label("Текст и голос передаются через TLS-сервер. Тексты хранятся на сервере; сквозного шифрования нет. Микрофон включается только вручную.",14,MUTED,false),14,false);
         showDialog(new AlertDialog.Builder(this).setTitle("Ваш профиль").setView(content)
                 .setNeutralButton("Выйти",(d,i)->logout()).setPositiveButton("Закрыть",null));
@@ -519,7 +531,10 @@ public final class MainActivity extends Activity {
         voiceTitle=label("",14,LAVENDER,true);
         voiceTitle.setSingleLine(true);
         voiceTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        add(voiceBar,voiceTitle,0,false);
+        LinearLayout top=box(LinearLayout.HORIZONTAL);add(top,voiceTitle,0,true);
+        audioVoice=button("Звук",false,this::showAudioSettings);audioVoice.setTextSize(13);
+        audioVoice.setContentDescription("Настройки устройств и громкости участников");add(top,audioVoice,8,false);
+        add(voiceBar,top,0,false);
         voiceState=label("",14,WHITE,true);
         voiceState.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(voiceBar,voiceState,0,false);
@@ -545,10 +560,146 @@ public final class MainActivity extends Activity {
         TextView icon=label("◖  Голосовой канал",18,LAVENDER,true);add(intro,icon,0,false);
         add(intro,label("Войдите, чтобы услышать друзей. Микрофон выключен до вашего разрешения.",14,MUTED,false),8,false);
         joinVoice=button("Войти без микрофона",true,this::joinCall);add(intro,joinVoice,16,false);
+        add(intro,button("Звуковые устройства",false,this::showAudioSettings),8,false);
         add(page,intro,0,false);
         voiceRoster=card(CARD);add(page,voiceRoster,12,false);
         add(page,label("Голос остаётся подключён при чтении чатов сообщества. В фоне связь отключается. Сквозного шифрования нет.",13,MUTED,false),14,false);
         paintVoice();
+    }
+    private void saveSoundNow(){
+        main.removeCallbacks(saveSound);
+        if(soundDirty && !soundScope.isEmpty() && preferenceStore!=null){
+            preferenceStore.save(soundScope,sound);soundDirty=false;
+        }
+    }
+    private void soundChanged(){
+        soundDirty=true;
+        main.removeCallbacks(saveSound);main.postDelayed(saveSound,300);
+    }
+    private android.media.AudioManager audioManager(){return getSystemService(android.media.AudioManager.class);}
+    private String routeChoice(boolean input){
+        String key=input?sound.input():sound.output();
+        if(key.isEmpty())return "Системное устройство";
+        VoiceRoute.Device device=VoiceRoute.find(AndroidVoiceDevices.enumerate(audioManager(),input).choices,key);
+        return device==null?"Ранее выбранное недоступно":device.label;
+    }
+    private void refreshSoundStatus(){
+        if(soundDialog==null || soundDialog!=dialog || soundStatus==null)return;
+        VoiceRoute.Snapshot route=voice!=null&&voice.joined()?voice.routes():VoiceRoute.Snapshot.EMPTY;
+        boolean active=callNav.active()!=null,hot=voice!=null&&voice.wanted();
+        String state=hot?(voice.sending()?"Микрофон включён":"Микрофон ожидает включения"):"Микрофон выключен";
+        String value=state+"\nФактический вход: "+route.input+"\nФактический вывод: "+route.output;
+        if(soundMute!=null)soundMute.setEnabled(hot);
+        if(soundLeave!=null)soundLeave.setEnabled(active);
+        if(!route.problem.isEmpty())value+="\n"+route.problem;
+        soundStatus.setText(value);
+    }
+    private void attachSoundControls(LinearLayout content){
+        LinearLayout row=box(LinearLayout.HORIZONTAL);
+        soundMute=button("Выключить микр.",false,()->{if(voice!=null && voice.wanted()){voice.mic(false);paintVoice();}});
+        soundLeave=button("Выйти из голоса",false,()->{exitVoice();paintVoice();});
+        add(row,soundMute,0,true);add(row,soundLeave,5,true);add(content,row,8,false);
+    }
+    private void showAudioSettings(){
+        if(userId==0||api==null||!visible)return;
+        ScrollView sc=new ScrollView(this);LinearLayout content=box(LinearLayout.VERTICAL);
+        content.setGravity(Gravity.TOP);padded(content,16,10);sc.addView(content);
+        section(content,"УСТРОЙСТВА");
+        add(content,button("Микрофон · "+routeChoice(true),false,()->chooseAudioDevice(true)),8,false);
+        add(content,button("Вывод · "+routeChoice(false),false,()->chooseAudioDevice(false)),8,false);
+        TextView actual=label("",13,MUTED,false);actual.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(content,actual,12,false);
+        attachSoundControls(content);
+        add(content,label("Android может связать микрофон с гарнитурой. После смены устройства включите микрофон вручную. Если выбранный вывод пропал или не подтверждён, звук приостанавливается до нового выбора.",13,MUTED,false),10,false);
+        if(android.os.Build.VERSION.SDK_INT<31)
+            add(content,label("На Android 10–11 Bluetooth для звонка выбирайте через системный маршрут.",12,MUTED,false),8,false);
+        if(voice!=null && voice.joined()){
+            section(content,"ГРОМКОСТЬ СОБЕСЕДНИКОВ");
+            add(content,label("Только у вас. 100% — обычная громкость; 0% или «Приглушить» — тишина.",13,MUTED,false),8,false);
+            for(VoiceWire.Peer p:voice.peers())if(p.id!=userId)add(content,volumeCard(p),10,false);
+            add(content,button("Обновить участников",false,this::showAudioSettings),10,false);
+        }
+        AlertDialog current=showDialog(new AlertDialog.Builder(this).setTitle("Звук").setView(sc).setPositiveButton("Закрыть",null));
+        soundDialog=current;soundStatus=actual;refreshSoundStatus();
+    }
+    private void chooseAudioDevice(boolean input){
+        if(userId==0||!visible)return;
+        // Route picker may cover the call controls. Stop capture and require manual re-enable.
+        if(voice!=null && voice.wanted()){voice.mic(false);paintVoice();Toast.makeText(this,"Микрофон выключен для выбора устройства.",Toast.LENGTH_SHORT).show();}
+        String old=input?sound.input():sound.output();
+        java.util.List<VoiceRoute.Device> choices=AndroidVoiceDevices.enumerate(audioManager(),input).choices;
+        java.util.ArrayList<String> names=new java.util.ArrayList<>(),keys=new java.util.ArrayList<>();
+        names.add("Системное устройство");keys.add(VoiceSettings.SYSTEM);
+        java.util.ArrayList<String> rejected=new java.util.ArrayList<>();
+        for(VoiceRoute.Device d:choices){
+            if(!d.selectable || VoiceRoute.find(choices,d.key)==null){rejected.add(d.label);continue;}
+            names.add(d.label);keys.add(d.key);
+        }
+        final int[] picked={keys.indexOf(old)};
+        String heading=input?"Выбор микрофона":"Выбор вывода";
+        if(!rejected.isEmpty())heading+=" · неподдерживаемых: "+rejected.size();
+        String note=rejected.isEmpty()?"": "Android не предоставляет прямой выбор для: "+String.join(", ",rejected)+". Системный маршрут может их использовать.";
+        AlertDialog.Builder builder=new AlertDialog.Builder(this).setTitle(heading)
+            .setSingleChoiceItems(names.toArray(new String[0]),picked[0],(d,i)->picked[0]=i)
+            .setNegativeButton("Отмена",(d,i)->showAudioSettings())
+            .setPositiveButton("Применить",(d,i)->{
+                if(picked[0]<0 || userId==0 || !visible){showAudioSettings();return;}
+                String key=keys.get(picked[0]);
+                // Recheck actual availability after the picker has been open.
+                if(!VoiceRoute.usable(AndroidVoiceDevices.enumerate(audioManager(),input).choices,key)){
+                    Toast.makeText(this,"Устройство больше не доступно.",Toast.LENGTH_LONG).show();showAudioSettings();return;
+                }
+                String in=input?key:sound.input(),out=input?sound.output():key;
+                if(voice!=null)voice.selectRoutes(in,out);
+                sound.routes(in,out);soundChanged();saveSoundNow();
+                paintVoice();showAudioSettings();
+            });
+        if(!note.isEmpty())builder.setNeutralButton("Почему?",(d,i)->showDialog(new AlertDialog.Builder(this)
+                .setTitle("Недоступные устройства").setMessage(note).setPositiveButton("Назад",(a,b)->chooseAudioDevice(input))));
+        showDialog(builder);
+    }
+    private VoiceWire.Peer peer(long id){
+        if(voice==null || !voice.joined() || id==userId)return null;
+        for(VoiceWire.Peer p:voice.peers())if(p.id==id)return p;return null;
+    }
+    private void changeLevel(long id,int gain,boolean mute){
+        if(peer(id)==null)return;
+        voice.localLevel(id,gain,mute);soundChanged();paintVoice();
+    }
+    private LinearLayout volumeCard(VoiceWire.Peer p){
+        LinearLayout row=card(CARD);add(row,memberRow(p.name,p.id,"Локальная громкость",false),0,false);
+        VoiceSettings.Level current=sound.level(p.id);
+        TextView value=label(current.mute?"Приглушён · "+current.gain+"%":current.gain+"%",14,LAVENDER,true);
+        add(row,value,4,false);
+        SeekBar slider=new SeekBar(this);slider.setMax(VoiceSettings.MAX_GAIN);slider.setProgress(current.gain);
+        slider.setContentDescription("Громкость "+p.name+" от 0 до 200 процентов");
+        slider.setProgressTintList(ColorStateList.valueOf(LAVENDER));slider.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        slider.setMinimumHeight(px(48));add(row,slider,0,false);
+        Button mute=button(current.mute?"Слышать":"Приглушить",false,null);
+        Runnable refresh=()->{
+            VoiceSettings.Level l=sound.level(p.id);
+            boolean present=peer(p.id)!=null;
+            value.setText(!present?"Участник вышел":(l.mute?"Приглушён · ":"")+l.gain+"%");
+            slider.setEnabled(present);mute.setEnabled(present);
+            mute.setText(l.mute?"Слышать":"Приглушить");
+        };
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            @Override public void onStartTrackingTouch(SeekBar b){}
+            @Override public void onStopTrackingTouch(SeekBar b){saveSoundNow();}
+            @Override public void onProgressChanged(SeekBar b,int progress,boolean fromUser){
+                if(fromUser){changeLevel(p.id,progress,sound.level(p.id).mute);refresh.run();}
+            }
+        });
+        mute.setOnClickListener(v->{VoiceSettings.Level l=sound.level(p.id);changeLevel(p.id,l.gain,!l.mute);refresh.run();saveSoundNow();});
+        add(row,mute,4,false);return row;
+    }
+    private void showParticipantVolume(long id){
+        VoiceWire.Peer p=peer(id);if(p==null)return;
+        LinearLayout content=box(LinearLayout.VERTICAL);padded(content,12,8);
+        TextView actual=label("",13,MUTED,false);add(content,actual,0,false);attachSoundControls(content);
+        add(content,volumeCard(p),8,false);
+        AlertDialog current=showDialog(new AlertDialog.Builder(this).setTitle("Громкость участника").setView(content).setPositiveButton("Закрыть",null));
+        soundDialog=current;soundStatus=actual;refreshSoundStatus();
     }
     private void toggleMic() {
         if(voice==null || !voice.joined() || !visible)return;
@@ -575,6 +726,9 @@ public final class MainActivity extends Activity {
             voiceState.setTextColor(connected&&voice.sending()?GREEN:WHITE);
             String text=state;
             if(connected && !voice.warning().isEmpty())text+=" · "+voice.warning();
+            boolean routeProblem=connected&&!voice.routes().problem.isEmpty();
+            audioVoice.setText(routeProblem?"Звук !":"Звук");
+            if(routeProblem)text+=" · Проверьте звук";
             voiceState.setText(text);
             micVoice.setEnabled(connected && (voice.wanted() || !voice.pending()));
             micVoice.setText(connected && voice.wanted()?"Выкл. микр.":"Вкл. микр.");
@@ -594,10 +748,20 @@ public final class MainActivity extends Activity {
             if(show){
                 java.util.List<VoiceWire.Peer> peers=voice.peers();
                 add(voiceRoster,label("УЧАСТНИКИ · "+peers.size(),12,LAVENDER,true),0,false);
-                for(VoiceWire.Peer p:peers)
-                    add(voiceRoster,memberRow(p.name,p.id,p.mic?"Микрофон включён":"Без микрофона",p.mic),5,false);
+                for(VoiceWire.Peer p:peers){
+                    VoiceSettings.Level level=sound.level(p.id);
+                    String detail=p.mic?"Микрофон включён":"Без микрофона";
+                    if(p.id!=userId)detail+=" · "+(level.mute?"Приглушён":level.gain+"%");
+                    LinearLayout member=memberRow(p.name,p.id,detail,p.mic);
+                    if(p.id!=userId){
+                        member.setFocusable(true);member.setOnClickListener(w->showParticipantVolume(p.id));
+                        member.setContentDescription(p.name+", настройка локальной громкости");
+                    }
+                    add(voiceRoster,member,5,false);
+                }
             }
         }
+        refreshSoundStatus();
     }
     private void joinCall(){
         if(!visible || api==null || voice!=null)return;
@@ -637,7 +801,7 @@ public final class MainActivity extends Activity {
                             if("session".equals(reason)){login("Сеанс истёк. Войдите снова.");return;}
                             note("playback".equals(reason)?"Не удалось воспроизвести звук.":"Голос отключён. Можно войти снова.");
                         });}
-                    });
+                    },new VoiceAudio(manager),sound);
                     try{voice.connect(conn.origin,ticket);paintVoice();}
                     catch(RuntimeException e){exitVoice();paintVoice();note("Не удалось подключиться.");}
                 });
@@ -878,7 +1042,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onPause() {
         visible=false;
-        exitVoice();paintVoice();
+        saveSoundNow();exitVoice();paintVoice();
         main.removeCallbacks(poll);
         dismissDialog();
         super.onPause();
@@ -900,7 +1064,7 @@ public final class MainActivity extends Activity {
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {
-        exitVoice();dismissDialog();
+        saveSoundNow();exitVoice();dismissDialog();
         generation++;
         main.removeCallbacksAndMessages(null);
         worker.shutdownNow();

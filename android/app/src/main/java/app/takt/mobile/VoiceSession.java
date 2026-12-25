@@ -18,6 +18,9 @@ import org.json.JSONObject;
 final class VoiceSession extends WebSocketListener {
     interface Devices {
         boolean capture(short[] frame); void stopCapture(); void play(short[] frame); void stopPlayback(); void close();
+        default void selectRoutes(String input,String output){}
+        default boolean maintainRoutes(){return false;}
+        default VoiceRoute.Snapshot routeSnapshot(){return VoiceRoute.Snapshot.EMPTY;}
     }
     interface Events {
         void changed();
@@ -32,23 +35,28 @@ final class VoiceSession extends WebSocketListener {
     private final long group, channel, self;
     private final Events events;
     private final VoiceWire.Mixer mixer;
+    private final VoiceSettings settings;
+    private boolean routeDirty=true;
+    private VoiceRoute.Snapshot routes=VoiceRoute.Snapshot.EMPTY;
     private final ScheduledThreadPoolExecutor media=new ScheduledThreadPoolExecutor(1);
     private final Devices audio;
     private final WebSocket.Factory sockets;
     private final short[] in=new short[320], out=new short[320];
     private long selfStream,sequence,lastRx,lastPlay,micSince;
-    private int generation;
     private boolean joined,closed,wanted,ack,pending;
     private String warning="";
     private WebSocket socket;
     private List<VoiceWire.Peer> roster=Collections.emptyList();
 
-    VoiceSession(long group,long channel,long self,Events e) {
-        this(group,channel,self,e,new VoiceAudio(),HTTP);
+    VoiceSession(long group,long channel,long self,Events e,Devices audio,VoiceSettings settings){
+        this(group,channel,self,e,audio,HTTP,settings);
     }
-    VoiceSession(long group,long channel,long self,Events e,Devices audio,WebSocket.Factory sockets) {
-        this.group=group;this.channel=channel;this.self=self;events=e;mixer=new VoiceWire.Mixer(self);
-        this.audio=audio;this.sockets=sockets;
+    VoiceSession(long group,long channel,long self,Events e,Devices audio,WebSocket.Factory sockets){
+        this(group,channel,self,e,audio,sockets,new VoiceSettings());
+    }
+    VoiceSession(long group,long channel,long self,Events e,Devices audio,WebSocket.Factory sockets,VoiceSettings settings){
+        this.group=group;this.channel=channel;this.self=self;events=e;this.settings=settings;
+        mixer=new VoiceWire.Mixer(self,settings);this.audio=audio;this.sockets=sockets;
         media.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
         media.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
     }
@@ -117,45 +125,63 @@ final class VoiceSession extends WebSocketListener {
     synchronized boolean sending(){return joined&&!closed&&wanted&&ack;}
     synchronized List<VoiceWire.Peer> peers(){return roster;}
     synchronized String warning(){return warning;}
+    synchronized VoiceRoute.Snapshot routes(){return routes;}
+    synchronized void selectRoutes(String input,String output){
+        if(closed)return;
+        settings.routes(input,output);routeDirty=true;
+        if(wanted)mic(false);
+        warning="Выбор устройства изменён. Микрофон выключен.";
+        events.changed();
+    }
+    synchronized void localLevel(long id,int gain,boolean mute){
+        if(closed || id==self)return;
+        for(VoiceWire.Peer p:roster)if(p.id==id){mixer.localLevel(id,gain,mute);break;}
+    }
+    private void publishRoutes(){
+        VoiceRoute.Snapshot next=audio.routeSnapshot();
+        if(!routes.input.equals(next.input)||!routes.output.equals(next.output)||!routes.problem.equals(next.problem)){
+            routes=next;events.changed();
+        }
+    }
     synchronized void mic(boolean enabled){
         if(closed || !joined || enabled==wanted || (enabled && pending))return;
-        wanted=enabled;pending=true;micSince=TimeUnit.NANOSECONDS.toMillis(System.nanoTime());generation++;warning="";
+        wanted=enabled;pending=true;micSince=TimeUnit.NANOSECONDS.toMillis(System.nanoTime());warning="";
         if(!enabled)media.execute(audio::stopCapture);
         if(!socket.send("{\"type\":\"mic\",\"enabled\":"+enabled+"}")){end("unavailable");return;}
         events.changed();
     }
-    // Serialize non-blocking device I/O with mic/leave transitions: no tick can start
-    // recording or playback after leave() has invalidated this session.
-    private synchronized void tick() {
-        long now=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()); boolean tx,rx; int gen;
-        synchronized(this){
-            if(closed)return;
-            if(now-lastRx>(joined?45000:10000) || (pending && now-micSince>7000)){end("timeout");return;}
-            gen=generation;tx=wanted&&ack;rx=joined&&mixer.mix(out,now);
-        }
+    // Device operations and mute/leave are serialized. No capture can begin after leave().
+    private synchronized void tick(){
+        if(closed)return;
+        long now=TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+        if(now-lastRx>(joined?45000:10000) || (pending && now-micSince>7000)){end("timeout");return;}
+        if(!joined)return;
         try{
-            if(rx){audio.play(out);lastPlay=now;}
-            else if(now-lastPlay>200){audio.stopPlayback();}
+            if(routeDirty){
+                audio.stopCapture();audio.stopPlayback();audio.selectRoutes(settings.input(),settings.output());routeDirty=false;
+            }
+            if(audio.maintainRoutes() && wanted){
+                mic(false);warning="Аудиомаршрут изменился. Включите микрофон вручную.";events.changed();
+            }
+            if(mixer.mix(out,now)){audio.play(out);lastPlay=now;}
+            else if(now-lastPlay>200)audio.stopPlayback();
         }catch(RuntimeException e){end("playback");return;}
-        if(!tx){audio.stopCapture();return;}
+        finally{publishRoutes();}
+        if(closed || !wanted || !ack){audio.stopCapture();publishRoutes();return;}
         try{
             if(!audio.capture(in))return;
-            synchronized(this) {
-                if(closed || gen!=generation || !wanted || !ack) return;
-                if(sequence>VoiceWire.U32){end("limit");return;}
-                // At most two queued frames. Sequence gaps signal dropped audio, not delayed replay.
-                long seq=sequence++;
-                if(socket.queueSize()>325) return;
-                if(!socket.send(ByteString.of(VoiceWire.tx(seq,in))))end("unavailable");
-            }
+            if(sequence>VoiceWire.U32){end("limit");return;}
+            long seq=sequence++;
+            if(socket.queueSize()>325)return;
+            if(!socket.send(ByteString.of(VoiceWire.tx(seq,in))))end("unavailable");
         }catch(RuntimeException e){
             audio.stopCapture();
-            synchronized(this){if(!closed && generation==gen){mic(false);warning="Микрофон недоступен. Можно слушать.";events.changed();}}
-        }
+            if(!closed){mic(false);warning="Микрофон недоступен. Проверьте звуковое устройство.";events.changed();}
+        }finally{publishRoutes();}
     }
     private synchronized void end(String why) {
         if(closed) return;
-        closed=true;joined=false;wanted=ack=false;generation++;
+        closed=true;joined=false;wanted=ack=false;
         if(socket!=null){socket.cancel();socket=null;}
         roster=Collections.emptyList();mixer.clear();
         media.execute(()->{audio.close();java.util.Arrays.fill(in,(short)0);java.util.Arrays.fill(out,(short)0);});

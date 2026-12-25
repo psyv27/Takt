@@ -52,7 +52,7 @@ def run():
         classes = d / "classes"
         classes.mkdir()
         compiler = [shutil.which("javac")] if shutil.which("javac") else ["java", "-m", "jdk.compiler/com.sun.tools.javac.Main"]
-        sources = [JAVA_SRC / f"{s}.java" for s in ("Api", "Protocol", "VoiceWire", "VoiceAudio", "VoiceSession", "VoiceNavigation")]
+        sources = [JAVA_SRC / f"{s}.java" for s in ("Api", "Protocol", "VoiceWire", "VoiceAudio", "VoiceSession", "VoiceNavigation", "VoiceSettings", "VoiceRoute", "AndroidVoiceDevices")]
         subprocess.run(compiler + ["-source", "17", "-target", "17", "-encoding", "UTF-8",
                        "-cp", cp, "-d", str(classes)] + list(map(str, sources)) + [str(HERE / "AndroidVoiceSmoke.java")],
                        check=True, timeout=60)

@@ -73,6 +73,11 @@ public class VoiceTest {
     private static class Devices implements VoiceSession.Devices {
         final AtomicInteger capture=new AtomicInteger(), played=new AtomicInteger();
         final CountDownLatch done=new CountDownLatch(1),firstPlay=new CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicInteger resets=new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicBoolean unplugged=new java.util.concurrent.atomic.AtomicBoolean();
+        @Override public void selectRoutes(String in,String out){resets.incrementAndGet();}
+        @Override public boolean maintainRoutes(){return unplugged.getAndSet(false);}
+
         public boolean capture(short[] f){capture.incrementAndGet();Arrays.fill(f,(short)1000);return true;}
         public void play(short[] f){played.incrementAndGet();firstPlay.countDown();}
         public void stopCapture(){} public void stopPlayback(){} public void close(){done.countDown();}
@@ -114,5 +119,29 @@ public class VoiceTest {
             w.listener.onMessage(w,data);assertFalse(s.joined());assertEquals(0,d.capture.get());
             assertEquals(Arrays.asList("protocol"),ends);assertTrue(d.done.await(2,TimeUnit.SECONDS));
         }
+    }
+    @Test public void routeSwitchAndDisconnectNeverAutoUnmute() throws Exception {
+        Socket w=new Socket();Devices d=new Devices();List<String> ends=new CopyOnWriteArrayList<>();
+        VoiceSession s=make(w,d,ends);
+        try{
+            w.listener.onMessage(w,ready(false));
+            // Before any explicit mic action, route setup may occur but no capture.
+            for(int i=0;i<100 && d.resets.get()<1;i++)Thread.sleep(10);
+            assertTrue(d.resets.get()>0);assertEquals(0,d.capture.get());
+            s.mic(true);w.listener.onMessage(w,"{\"type\":\"roster\",\"participants\":"+roster(true)+"}");
+            for(int i=0;i<100&&w.frames.isEmpty();i++)Thread.sleep(10);assertFalse(w.frames.isEmpty());
+            s.selectRoutes(VoiceSettings.deviceKey(true,15,"","mic"),"");
+            int before=w.frames.size();assertFalse(s.wanted());assertTrue(w.controls.contains("{\"type\":\"mic\",\"enabled\":false}"));
+            w.listener.onMessage(w,"{\"type\":\"roster\",\"participants\":"+roster(false)+"}");
+            Thread.sleep(150);assertEquals(before,w.frames.size());assertTrue(d.resets.get()>=2);
+            s.mic(true);w.listener.onMessage(w,"{\"type\":\"roster\",\"participants\":"+roster(true)+"}");
+            for(int n=0;n<100&&w.frames.size()==before;n++)Thread.sleep(10);
+            assertTrue(w.frames.size()>before);
+            d.unplugged.set(true);
+            for(int n=0;n<100&&s.wanted();n++)Thread.sleep(10);
+            assertFalse(s.wanted());w.listener.onMessage(w,"{\"type\":\"roster\",\"participants\":"+roster(false)+"}");
+            before=w.frames.size();Thread.sleep(150);assertEquals(before,w.frames.size());
+            s.leave();assertTrue(d.done.await(2,TimeUnit.SECONDS));
+        }finally{s.leave();}
     }
 }

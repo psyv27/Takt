@@ -74,8 +74,15 @@ final class VoiceWire {
             Source(Peer p) {stream=p.stream; mic=p.mic;}
         }
         private final long self;
+        private final VoiceSettings levels;
         private final Map<Long,Source> sources=new HashMap<>();
-        Mixer(long self) {this.self=self;}
+        Mixer(long self){this(self,new VoiceSettings());}
+        Mixer(long self,VoiceSettings levels){this.self=self;this.levels=levels;}
+        void localLevel(long id,int gain,boolean mute){
+            levels.put(id,gain,mute);
+            Source source=sources.get(id);
+            if(source!=null && levels.level(id).effective()==0)source.q.clear();
+        }
         void update(List<Peer> members) {
             Map<Long,Source> next=new HashMap<>();
             for(Peer p:members) if(p.id!=self) {
@@ -94,6 +101,7 @@ final class VoiceWire {
             Source s=sources.get(id);
             if(s==null || !s.mic || sid!=s.stream || seq<=s.seq) return;
             s.seq=seq;
+            if(levels.level(id).effective()==0)return;
             byte[] audio=new byte[SAMPLES]; b.get(audio);
             if(s.q.size()==3) s.q.removeFirst();
             s.q.addLast(new Frame(audio,now));
@@ -102,14 +110,19 @@ final class VoiceWire {
         boolean mix(short[] out,long now) {
             java.util.Arrays.fill(sum,0);
             int contributors=0;
-            for(Source s:sources.values()) {
-                while(!s.q.isEmpty() && now-s.q.peekFirst().at>160) s.q.removeFirst();
-                Frame f=s.q.pollFirst(); if(f==null) continue;
+            for(Map.Entry<Long,Source> entry:sources.entrySet()) {
+                Source s=entry.getValue();int gain=levels.level(entry.getKey()).effective();
+                if(gain==0){s.q.clear();continue;}
+                while(!s.q.isEmpty() && now-s.q.peekFirst().at>160)s.q.removeFirst();
+                Frame f=s.q.pollFirst();if(f==null)continue;
                 contributors++;
-                for(int i=0;i<SAMPLES;i++) sum[i]+=decode(f.audio[i]);
+                for(int i=0;i<SAMPLES;i++)sum[i]+=decode(f.audio[i])*gain/100;
             }
-            if(contributors==0) return false;
-            for(int i=0;i<SAMPLES;i++) out[i]=(short)Math.max(-32768,Math.min(32767,sum[i]));
+            if(contributors==0)return false;
+            // Peak limit the entire 40ms mixed frame before the 16-bit conversion.
+            // At most 7 sources × 200% × 32124 fits safely in an int.
+            int peak=32767;for(int sample:sum)peak=Math.max(peak,Math.abs(sample));
+            for(int i=0;i<SAMPLES;i++)out[i]=(short)Math.max(-32768,Math.min(32767,(long)sum[i]*32767/peak));
             return true;
         }
         void clear(){sources.clear();}
