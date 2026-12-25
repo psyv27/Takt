@@ -54,7 +54,7 @@ def run():
         classes.mkdir()
         compiler = [shutil.which("javac")] if shutil.which("javac") else ["java", "-m", "jdk.compiler/com.sun.tools.javac.Main"]
         sources = [JAVA_SRC / f"{s}.java" for s in ("Api", "Protocol", "VoiceWire", "VoiceAudio", "VoiceSession", "VoiceNavigation", "VoiceSettings", "VoiceRoute", "AndroidVoiceDevices", "MediaSession", "VisualImage", "VisualProfile", "DesktopControl")]
-        fixture = "AndroidControlSmoke" if "--control" in sys.argv else "AndroidQualitySmoke" if "--quality" in sys.argv else "AndroidMediaSmoke" if "--media" in sys.argv else "AndroidVoiceSmoke"
+        fixture = "AndroidControlSmoke" if "--control" in sys.argv or "--control-fallback" in sys.argv else "AndroidQualitySmoke" if "--quality" in sys.argv else "AndroidMediaSmoke" if "--media" in sys.argv else "AndroidVoiceSmoke"
         subprocess.run(compiler + ["-source", "17", "-target", "17", "-encoding", "UTF-8",
                        "-cp", cp, "-d", str(classes)] + list(map(str, sources)) + [str(HERE / (fixture+".java"))],
                        check=True, timeout=60)
@@ -75,7 +75,7 @@ def run():
             # Desktop JDK normally filters Origin; Android's Accounts client explicitly sends it.
             subprocess.run(["java", "-Dsun.net.http.allowRestrictedHeaders=true",
                           "-Djavax.net.ssl.trustStore=" + str(store), "-cp", str(classes) + os.pathsep + cp,
-                          "app.takt.mobile."+fixture, origin], env=env, check=True, timeout=75)
+                          "app.takt.mobile."+fixture, origin] + (["fallback"] if "--control-fallback" in sys.argv else []), env=env, check=True, timeout=75)
         finally:
             server.terminate()
             try:
@@ -86,6 +86,6 @@ def run():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--media"], ["--quality"], ["--control"]):
-        raise SystemExit("usage: run.py [--media|--quality|--control]")
+    if sys.argv[1:] not in ([], ["--media"], ["--quality"], ["--control"], ["--control-fallback"]):
+        raise SystemExit("usage: run.py [--media|--quality|--control|--control-fallback]")
     run()

@@ -25,3 +25,5 @@ Run `python android/qa/voice-smoke/run.py --quality` against a combined checkout
 ## Desktop control controller smoke
 
 Run `python android/qa/voice-smoke/run.py --control` on the combined v3 server/client checkout. The production Android Java controller uses a disposable TLS loopback and a fake consenting Windows host that *only records* scoped typed messages. The test checks separate request/approve/arm, stale-frame rejection, normalized move/click/scroll, one printable Unicode scalar, allowed navigation key, legacy visibility, revoke and canceled pending request. It never opens any hardware camera, screen or microphone; no OS input, clipboard or file transfer is used. Physical mobile UI/focus and Windows host safeguards need their separate tests.
+
+Run `python android/qa/voice-smoke/run.py --control-fallback` against the **previous v1/v2 server** in a disposable combined checkout to verify genuine HTTP negotiation fallback and normal WSS without desktop control.

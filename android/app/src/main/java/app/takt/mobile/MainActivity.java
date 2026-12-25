@@ -628,6 +628,9 @@ public final class MainActivity extends Activity {
     private void clearRemoteTarget(){
         remoteTarget.clear();
         if(viewer!=null)viewer.marker(-1,-1);
+        clearRemoteCharacter();
+    }
+    private void clearRemoteCharacter(){
         if(remoteCharacter!=null){
             remoteCharacter.setText("");
             if(remoteCharacter.hasFocus()){
@@ -726,6 +729,7 @@ public final class MainActivity extends Activity {
             ms.desktopAwaitingArm()?"Разрешено "+host+" · ожидаем включения · "+ms.desktopRemaining()+" с":
             armed?"Управление "+host+" · "+ms.desktopRemaining()+" с"+(ready?"":" · ожидаем свежий кадр"):
             ms.desktopSourceActive()?"Остановите свою трансляцию перед управлением.":
+            ms.pointerBusy()?"Сначала завершите визуальный указатель.":
             "Запросите управление у "+host+". Только после явного разрешения.";
         if(!status.contentEquals(remoteStatus.getText()))remoteStatus.setText(status);
         remoteRequest.setVisibility(ms.version()==3&&stream.desktopCapable?View.VISIBLE:View.GONE);
@@ -735,7 +739,7 @@ public final class MainActivity extends Activity {
         boolean selected=ready&&remoteTarget.same(stream.id,ms.desktopGrant()),typing=selected&&remoteTarget.clicked();
         remoteLeft.setEnabled(selected);remoteRight.setEnabled(selected);remoteUp.setEnabled(selected);remoteDown.setEnabled(selected);
         remoteCharacter.setEnabled(typing);remoteSend.setEnabled(typing);for(Button key:remoteKeys)key.setEnabled(typing);
-        if(!armed&&remoteCharacter.length()>0)remoteCharacter.setText("");
+        if(!typing&&(remoteCharacter.length()>0||remoteCharacter.hasFocus()))clearRemoteCharacter();
     }
     private void updateVisualBar(MediaSession ms){
         if(visualTitle==null||visualStopBar==null)return;
@@ -803,7 +807,7 @@ public final class MainActivity extends Activity {
             MediaSession.Stream watching=ms.watchedStream();
             if(watching!=null){
                 add(visualStreams,button("Закрыть просмотр",false,()->{ms.watch(0);clearImage();paintVisual();}),6,false);
-                if(watching.control) add(visualStreams,button(ms.pointerAllowed()?"Отозвать указатель":"Попросить указатель",false,()->{
+                if(watching.control&&!ms.desktopBusy()&&watching.desktopController==0) add(visualStreams,button(ms.pointerAllowed()?"Отозвать указатель":"Попросить указатель",false,()->{
                     if(ms.pointerAllowed())ms.revoke();else ms.requestPointer();paintVisual();
                 }),6,false);
                 if(ms.pointerAllowed())add(visualStreams,label("Разрешён визуальный указатель. Проведите пальцем по изображению; клики и клавиши не передаются.",12,GREEN,false),6,false);

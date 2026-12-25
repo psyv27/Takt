@@ -74,7 +74,7 @@ final class MediaSession extends WebSocketListener {
         long n=now();
         if(n-lastRx>(ready?45000:10000)||deadline!=0&&n>deadline){close("timeout");return;}
         if(grantRequested&&n>=requestUntil){grantRequested=false;note="Запрос указателя истёк.";events.changed();}
-        if(desktop.expiredPending(n)){desktop.clearPending();note="Время запроса управления истекло.";events.changed();}
+        if(desktop.expiredPending(n)){note="Время запроса управления истекло.";stopDesktop();}
         if(desktop.expiredGrant(n)){revokeDesktopLocal();note="Время управления истекло.";events.changed();}
         if(grant!=0&&n>=grantUntil){clearGrant();note="Разрешение на указатель истекло.";events.changed();}
     }
@@ -116,7 +116,7 @@ final class MediaSession extends WebSocketListener {
             boolean control=bool(s,"controlCapable");
             boolean desktopCapable=version==3&&bool(s,"desktopCapable"),desktopArmed=version==3&&bool(s,"desktopArmed");
             long desktopController=version==3?n(s,"desktopControllerId",0,VoiceWire.MAX_ID):0;
-            if(desktopCapable&&(!"screen".equals(kind)||owner==self)||
+            if(desktopCapable&&(!control||!"screen".equals(kind)||owner==self)||
                     desktopController!=0&&(!desktopCapable||desktopController==owner||!next.containsKey(desktopController)||controller!=0)||
                     desktopArmed&&desktopController==0)throw new JSONException("desktop scope");
             if(!profile.allows(kind,w,h,fps)||!ids.add(id)||!owners.add(owner)||!next.containsKey(owner)
@@ -170,12 +170,12 @@ final class MediaSession extends WebSocketListener {
             }else if(type.equals("watching")){
                 long id=n(j,"streamId",1,VoiceWire.U32);boolean enabled=bool(j,"enabled");
                 if(enabled&&watchPending==id&&find(id)!=null){watched=id;rxSeq=-1;latest=null;lastViewerFrame=0;watchPending=0;}
-                if(!enabled&&watched==id){watched=0;rxSeq=-1;latest=null;}
+                if(!enabled&&watched==id){watched=0;rxSeq=-1;latest=null;lastViewerFrame=0;desktop.clear();clearGrant();grantRequested=false;}
                 deadline=0;events.changed();
             }else if(type.equals("error")){
                 note="Видео: "+j.optString("code","unavailable").replaceAll("[^a-z_]","");
                 if(pendingStart!=null){Start cb=startCallback;startCallback=null;pendingStart=null;if(cb!=null)cb.failed(note);}
-                watchPending=0;grantRequested=false;revokeDesktopLocal();deadline=0;events.changed();
+                watchPending=0;grantRequested=false;boolean wasPending=desktop.pendingStream!=0;revokeDesktopLocal();deadline=0;if(wasPending)watch(0);events.changed();
             }else if(version==3&&type.equals("desktop.pending")){
                 shape(j,"type","streamId","requestId");
                 long id=n(j,"streamId",1,VoiceWire.U32),rid=n(j,"requestId",1,VoiceWire.U32);
@@ -250,6 +250,7 @@ final class MediaSession extends WebSocketListener {
     synchronized Stream own(){return own;}
     synchronized long watched(){return watched;}
     synchronized boolean pending(){return pendingStart!=null;}
+    synchronized boolean pointerBusy(){return grant!=0||grantRequested;}
     synchronized boolean pointerAllowed(){return grant!=0&&grantStream==watched&&now()<grantUntil;}
     private Stream find(long id){for(Stream s:streams)if(s.id==id)return s;return null;}
     synchronized Stream watchedStream(){return find(watched);}
@@ -320,7 +321,10 @@ final class MediaSession extends WebSocketListener {
         if(send(Api.object("type","desktop.request","streamId",s.id)))events.changed();
     }
     private void revokeDesktopLocal(){
-        long id=desktop.stream,gid=desktop.grant;desktop.clear();
+        long id=desktop.stream,gid=desktop.grant;boolean busy=desktop.busy();desktop.clear();
+        // If anything is still queued, cancel rather than queue a revoke
+        // or unwatch behind an old action/request.
+        if(busy&&socket!=null&&socket.queueSize()>0){close("control_slow");return;}
         if(gid!=0)send(Api.object("type","desktop.revoke","streamId",id,"grantId",gid));
     }
     synchronized void stopDesktop(){
@@ -334,8 +338,12 @@ final class MediaSession extends WebSocketListener {
         long n=now();
         // No stale control backlog; disconnect on a congested socket so an
         // old click can never be delivered much later.
-        if(socket.queueSize()>1024){close("control_slow");return false;}
-        if(!desktop.rate(event.optString("type"),n))return false;
+        long queued=socket.queueSize();String type=event.optString("type");
+        if(queued>0){
+            if("move".equals(type)&&queued<=1024)return false;
+            close("control_slow");return false;
+        }
+        if(!desktop.rate(type,n))return false;
         return send(Api.object("type","desktop.input","streamId",desktop.stream,"grantId",desktop.grant,
                 "seq",desktop.sequence++,"event",event));
     }

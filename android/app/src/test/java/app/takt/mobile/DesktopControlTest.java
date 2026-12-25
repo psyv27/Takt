@@ -94,6 +94,27 @@ public final class DesktopControlTest {
             assertFalse(s.desktopBusy());assertTrue(ended.isEmpty());
         }finally{s.close("left");}
     }
+    @Test public void AndroidSourceNeverAdvertisesDesktopInjection(){
+        MediaTest.Wire w=new MediaTest.Wire();List<String> ended=new ArrayList<>();
+        MediaSession s=new MediaSession(5,6,1,new MediaSession.Events(){public void changed(){}public void ended(String why){ended.add(why);}},w,3);
+        try{
+            s.connect(ORIGIN,TOKEN);w.event(MediaTest.ready("[]").replace("\"version\":1","\"version\":3").replace("jpeg1","jpeg2"));
+            s.start("screen",32,24,2,VisualProfile.LEGACY,new MediaSession.Start(){
+                public void ready(MediaSession.Stream stream){}public void failed(String why){fail(why);}
+            });
+            JSONObject start=new JSONObject(w.controls.get(0));
+            assertFalse(start.getBoolean("desktopCapable"));assertFalse(start.getBoolean("controlCapable"));
+            w.event("{\"type\":\"started\",\"streamId\":22,\"kind\":\"screen\",\"width\":32,\"height\":24,\"fps\":2,\"profile\":\"legacy\",\"desktopCapable\":false}");
+            assertNotNull(s.own());assertFalse(s.own().desktopCapable);
+            assertFalse(s.desktopRequestAvailable());
+        }catch(Exception invalid){throw new AssertionError(invalid);}finally{s.close("left");}
+    }
+    @Test public void stopWithQueuedRequestClosesInsteadOfSendingLateControl(){
+        MediaTest.Wire w=new MediaTest.Wire();List<String> ended=new ArrayList<>();MediaSession s=make(w,ended);
+        s.requestDesktop();int before=w.controls.size();w.queued=14;
+        s.stopDesktop();assertFalse(s.ready());assertFalse(s.desktopBusy());
+        assertEquals(before,w.controls.size());assertEquals(Arrays.asList("control_slow"),ended);
+    }
     @Test public void canceledPendingAndStaleGrantNeverEnableControl(){
         MediaTest.Wire w=new MediaTest.Wire();List<String> ended=new ArrayList<>();MediaSession s=make(w,ended);
         try{

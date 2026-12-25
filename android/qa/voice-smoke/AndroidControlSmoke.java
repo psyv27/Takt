@@ -50,6 +50,20 @@ public final class AndroidControlSmoke {
  public static void main(String[] args)throws Exception{
    System.setProperty("javax.net.ssl.trustStorePassword",Objects.requireNonNull(System.getenv("TAKT_SMOKE_STORE_PASS")));
    String base=args[0];check(base.matches("https://127\\.0\\.0\\.1:[0-9]+"),"loopback only");
+   if(args.length==2&&"fallback".equals(args[1])){
+     Api a=new Api(base);long self=a.call("register",Api.object("username","fallback_android","password",UUID.randomUUID().toString())).getJSONObject("user").getLong("id");
+     long cid=action(a,"action","community.create","name","Fallback QA").getLong("communityId");
+     JSONArray channels=a.call("communities/"+cid,null).getJSONArray("channels");long ch=0;
+     for(int i=0;i<channels.length();i++)if("voice".equals(channels.getJSONObject(i).getString("kind")))ch=channels.getJSONObject(i).getLong("id");
+     Api.MediaTicket ticket=a.visualTicket("communities/"+cid+"/channels/"+ch+"/media-ticket");
+     check(ticket.version==2||ticket.version==1,"older server fallback");
+     var f=MediaSession.class.getDeclaredField("HTTP");f.setAccessible(true);OkHttpClient http=(OkHttpClient)f.get(null);
+     MediaSession s=new MediaSession(cid,ch,self,new MediaSession.Events(){public void changed(){}public void ended(String why){}},http,ticket.version);
+     try{s.connect(base,ticket.value);waitFor("fallback WSS ready",s::ready);check(!s.desktopRequestAvailable(),"older server remote input exposed");
+       System.out.println("PASS actual prior-server v3 ticket fallback to v"+ticket.version+"; normal media WSS ready, desktop unavailable");
+     }finally{s.close("left");http.dispatcher().executorService().shutdown();http.connectionPool().evictAll();}
+     return;
+   }
    Api owner=new Api(base),controller=new Api(base),legacy=new Api(base);
    long ownerId=owner.call("register",Api.object("username","fake_windows","password",UUID.randomUUID().toString())).getJSONObject("user").getLong("id");
    long controllerId=controller.call("register",Api.object("username","fake_android","password",UUID.randomUUID().toString())).getJSONObject("user").getLong("id");
@@ -77,7 +91,9 @@ public final class AndroidControlSmoke {
      old=new MediaSession(cid,ch,legacyId,events,http,2);old.connect(base,legacyTicket.value);final MediaSession l=old;
      waitFor("legacy ready",()->l.ready());waitFor("legacy sees only compatible metadata",()->l.streams().stream().anyMatch(s->s.id==stream&&!s.desktopCapable));
      v.watch(stream);waitFor("watch ack",()->v.watched()==stream);
+     l.watch(stream);waitFor("legacy watch ack",()->l.watched()==stream);
      byte[] jpeg=fixture();host.frame(stream,0,jpeg);waitFor("valid viewed JPEG",()->v.takeFrame()!=null);
+     waitFor("actual legacy JPEG",()->l.takeFrame()!=null);
      check(!v.desktopClick(10,10,"left")&&!v.desktopText("x"),"input before request");
      v.requestDesktop();JSONObject request=host.await("desktop.request");check(request.getLong("requesterId")==controllerId,"named request");
      long rid=request.getLong("requestId");host.send("type","desktop.answer","streamId",stream,"requestId",rid,"allow",true);
@@ -106,14 +122,27 @@ public final class AndroidControlSmoke {
      // Host revocation immediately removes permission on the still-watched display.
      host.send("type","desktop.revoke","streamId",stream,"grantId",grantId);
      waitFor("host revoke",()->!v.desktopBusy());check(!v.desktopClick(500,600,"left")&&!v.desktopText("x"),"input after revoke");
-     waitFor("roster free",()->v.desktopRequestAvailable());long requests=host.count("desktop.request");
+     waitFor("roster free",()->v.desktopRequestAvailable());final long requests=host.count("desktop.request");
      v.requestDesktop();waitFor("second pending",()->host.count("desktop.request")>requests);
      JSONObject next=host.latest("desktop.request");long nextId=next.getLong("requestId");
+     host.send("type","desktop.answer","streamId",stream,"requestId",nextId,"allow",false);
+     waitFor("explicit owner denial",()->!v.desktopBusy());check(!v.desktopClick(10,20,"left"),"input after denial");
+     waitFor("roster free after denial",v::desktopRequestAvailable);long req3=host.count("desktop.request"),grants=host.count("desktop.granted");
+     v.requestDesktop();waitFor("third pending",()->host.count("desktop.request")>req3);
+     long third=host.latest("desktop.request").getLong("requestId");host.send("type","desktop.answer","streamId",stream,"requestId",third,"allow",true);
+     waitFor("second grant",()->host.count("desktop.granted")>grants);long secondGrant=host.latest("desktop.granted").getLong("grantId");
+     waitFor("second waiting arm",v::desktopAwaitingArm);host.send("type","desktop.arm","streamId",stream,"grantId",secondGrant);
+     waitFor("second arm",v::desktopArmed);long revocations=host.count("desktop.revoked");
+     v.stopDesktop();waitFor("controller Stop revocation",()->host.count("desktop.revoked")>revocations&&!v.desktopBusy());
+     check(host.latest("desktop.revoked").getLong("grantId")==secondGrant&&"controller".equals(host.latest("desktop.revoked").getString("reason")),"controller revoke identity");
+     waitFor("roster free after Stop",v::desktopRequestAvailable);long req4=host.count("desktop.request");
+     v.requestDesktop();waitFor("fourth pending",()->host.count("desktop.request")>req4);
+     long fourth=host.latest("desktop.request").getLong("requestId");
      v.stopDesktop();waitFor("pending request canceled by unwatch",()->v.watched()==0&&!v.desktopBusy());
-     host.send("type","desktop.answer","streamId",stream,"requestId",nextId,"allow",true);
+     host.send("type","desktop.answer","streamId",stream,"requestId",fourth,"allow",true);
      Thread.sleep(400);check(!v.desktopArmed()&&!v.desktopMove(1,2)&&host.count("desktop.input")==6,"stale request armed");
      check(failures.isEmpty(),"unexpected Android closes "+failures);
-     System.out.println("PASS actual native TLS v3: explicit named approval and separate arm, stale-frame refusal; move, left/right click, scroll, one Unicode scalar, ordinary key delivered to fake host with exact ids/seq; legacy v2 viewing preserved; revoke, canceled pending, late grant rejection; no hardware/injection.");
+     System.out.println("PASS actual native TLS v3: explicit named approval and separate arm, stale-frame refusal; move, left/right click, scroll, one Unicode scalar, ordinary key delivered to fake host with exact ids/seq; legacy v2 viewing preserved; owner denial, host/controller revoke, canceled pending, late grant rejection; no hardware/injection.");
    }finally{
      if(viewer!=null)viewer.close("left");if(old!=null)old.close("left");if(host.ws!=null)host.ws.cancel();
      http.dispatcher().executorService().shutdown();http.connectionPool().evictAll();
