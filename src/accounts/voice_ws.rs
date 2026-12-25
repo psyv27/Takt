@@ -55,6 +55,14 @@ unsafe fn exact_protocol(req:&Handle)->Result<(),Error> {
     len=(value.len()*2) as u32;
     let duplicate=WinHttpQueryHeaders(req.0,65535,name.as_ptr(),value.as_mut_ptr().cast(),&mut len,&mut index);
     if duplicate!=0 || GetLastError()!=12150 {return Err(Error::Protocol)}
+    // The protocol negotiates no extensions (including permessage-deflate).
+    // Reject any returned extension header, even empty/oversized; the media
+    // parser must never consume compressed or extension-dependent payloads.
+    let ext=wide("Sec-WebSocket-Extensions");
+    len=(value.len()*2) as u32;
+    index=0;
+    let negotiated=WinHttpQueryHeaders(req.0,65535,ext.as_ptr(),value.as_mut_ptr().cast(),&mut len,&mut index);
+    if negotiated!=0 || GetLastError()!=12150 {return Err(Error::Protocol)}
     Ok(())
 }
 fn authorization_headers(ticket:&VoiceTicket)->Secret {
