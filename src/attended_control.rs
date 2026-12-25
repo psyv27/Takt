@@ -328,6 +328,77 @@ mod tests{
         assert!(!unsafe_process("Takt-CI-Target.exe"));
         assert!(DesktopEvent::Text('Я').valid()&&DesktopEvent::Text('😎').valid()&&!DesktopEvent::Text('\n').valid()&&!DesktopEvent::Text('\u{202e}').valid());
     }
+    // Hosted synthetic fixture diagnostics only. Print flags and policy-
+    // relevant token integrity values, never account/SID names, titles, HWNDs,
+    // paths, screen pixels, keys or app data. No changes to production guard.
+    unsafe fn integrity_rid(t:H)->Option<u32>{
+        let b=token_data(t,25)?;let s=sid(&b)?;
+        let n=GetSidSubAuthorityCount(s);if n.is_null()||*n==0{return None}
+        let rid=GetSidSubAuthority(s,u32::from(*n)-1);if rid.is_null(){None}else{Some(*rid)}
+    }
+    unsafe fn diagnose_token(label:&str,t:Option<&Owned>){
+        let Some(t)=t else{println!("DESKTOP_DIAG {label} token_open=false");return};
+        let t=t.0;let mut linked=0;let mut used=0;
+        let linked_available=GetTokenInformation(t,19,(&mut linked as *mut H).cast(),size_of::<H>() as u32,&mut used)!=0&&
+            used==size_of::<H>() as u32&&linked!=0;
+        let linked_normal=if linked_available{let l=Owned(linked);normal_token(l.0)}else{false};
+        println!("DESKTOP_DIAG {label} token_open=true normal={} integrity_rid={:?} elevation={:?} ui_access={:?} linked available={} normal={}",
+            normal_token(t),integrity_rid(t),dword(t,20),dword(t,26),linked_available,linked_normal);
+    }
+    unsafe fn diagnose_hosted_eligibility(hwnd:H,target_pid:u32,target_process:H){
+        let own=token(GetCurrentProcess());let other=token(target_process);
+        diagnose_token("own",own.as_ref());diagnose_token("target",other.as_ref());
+        let same_user=match(&own,&other){
+            (Some(a),Some(b))=>match(token_data(a.0,1),token_data(b.0,1)){
+                (Some(a),Some(b))=>match(sid(&a),sid(&b)){(Some(a),Some(b))=>EqualSid(a,b)!=0,_=>false},_=>false},_=>false};
+        let same_token_session=match(&own,&other){
+            (Some(a),Some(b))=>dword(a.0,12).zip(dword(b.0,12)).is_some_and(|(a,b)|a==b),_=>false};
+        let mut own_session=0;let mut target_session=0;
+        let own_session_ok=ProcessIdToSessionId(GetCurrentProcessId(),&mut own_session)!=0;
+        let target_session_ok=ProcessIdToSessionId(target_pid,&mut target_session)!=0;
+        let console=WTSGetActiveConsoleSessionId();
+        let mut state=None;
+        if own_session_ok{if let Some((q,f))=wts_functions(){
+            let mut buf=null_mut();let mut bytes=0;
+            if q(0,own_session,8,&mut buf,&mut bytes)!=0&&!buf.is_null(){
+                if bytes>=4{state=Some(*(buf.cast::<u32>()));}f(buf);
+            }
+        }}
+        let input=OpenInputDesktop(0,0,0x0001);let input_default=if input!=0{let yes=desktop_name(input).as_deref()==Some("Default");CloseDesktop(input);yes}else{false};
+        let thread_default=desktop_name(GetThreadDesktop(GetCurrentThreadId())).as_deref()==Some("Default");
+        println!("DESKTOP_DIAG session_active={} own_session_query={} own_nonzero={} console_available={} own_on_console={} target_session_query={} same_process_session={} same_token_session={} WTS_state={:?} input_open={} input_default={} thread_default={}",
+            session_active(),own_session_ok,own_session_ok&&own_session!=0,console!=u32::MAX,own_session_ok&&own_session==console,
+            target_session_ok,own_session_ok&&target_session_ok&&own_session==target_session,same_token_session,state,input!=0,input_default,thread_default);
+        let mut protection=0u32;let protection_ok=GetProcessInformation(target_process,7,(&mut protection as *mut u32).cast(),4)!=0;
+        println!("DESKTOP_DIAG process same_user={} protection_query={} protection_none={} ordinary_process={} foreground_exact={} monitor_count={} single_monitor={}",
+            same_user,protection_ok,protection_ok&&protection==0xffff_fffe,ordinary_process(target_pid),win::GetForegroundWindow()==hwnd,
+            win::GetSystemMetrics(80),win::GetSystemMetrics(80)==1);
+        let mut cloak=0u32;
+        let dwm_query_ok=dwm_query().is_some_and(|q|q(hwnd,14,(&mut cloak as *mut u32).cast(),4)==0);
+        let mut affinity=0;
+        let affinity_ok=GetWindowDisplayAffinity(hwnd,&mut affinity)!=0;
+        let class=name_of(hwnd);
+        let excluded_class=matches!(class.as_str(),"shell_traywnd"|"shell_secondarytraywnd"|"progman"|"workerw"|"consolewindowclass"|"cascadia_hosting_window_class"|"credential dialog xaml host"|"windows.ui.core.corewindow");
+        println!("DESKTOP_DIAG window safe={} exists={} visible={} iconic={} hung={} shell={} class_nonempty={} class_excluded={} DWM_query={} cloaked={} affinity_query={} protected_affinity={} layered={}",
+            safe_window(hwnd),IsWindow(hwnd)!=0,IsWindowVisible(hwnd)!=0,win::IsIconic(hwnd)!=0,IsHungAppWindow(hwnd)!=0,hwnd==win::GetShellWindow(),
+            !class.is_empty(),excluded_class,dwm_query_ok,dwm_query_ok&&cloak!=0,affinity_ok,affinity_ok&&affinity!=0,GetWindowLongPtrW(hwnd,-20)&0x80000!=0);
+    }
+    unsafe fn diagnose_hosted_arm(hwnd:H,pid:u32,screen:Rect,indicator:H){
+        let mut thread_pid=0;let thread=GetWindowThreadProcessId(hwnd,&mut thread_pid);
+        let mut info:GuiInfo=zeroed();info.size=size_of::<GuiInfo>() as u32;
+        let info_ok=thread!=0&&GetGUIThreadInfo(thread,&mut info)!=0;
+        let mut focus_pid=0;if info_ok&&info.focus!=0{GetWindowThreadProcessId(info.focus,&mut focus_pid);}
+        let sync_proc=OpenProcess(0x1000|0x0010_0000,0,pid);
+        let sync_alive=if sync_proc!=0{let p=Owned(sync_proc);WaitForSingleObject(p.0,0)==258}else{false};
+        let mut registered_count=0;
+        let reg_query=GetRegisteredRawInputDevices(null_mut(),&mut registered_count,size_of::<RawDevice>() as u32)!=u32::MAX;
+        println!("DESKTOP_DIAG arm foreground_exact={} root_exact={} same_target_pid={} overlay_visible={} no_modifiers={} can_offer={} bound_select={} process_sync_open={} process_alive={} gui_ok={} gui_active_root={} gui_flags={:#x} capture={} menu={} move_size={} focus_present={} focus_root={} focus_same_pid={} focus_password={} local_activity={} raw_pending={} raw_query={} registered_count={}",
+            win::GetForegroundWindow()==hwnd,GetAncestor(hwnd,2)==hwnd,thread_pid==pid,
+            overlay_visible(indicator,screen),no_modifiers(),Guard::can_offer(screen,indicator),Bound::select(screen,indicator).is_some(),
+            sync_proc!=0,sync_alive,info_ok,info_ok&&info.active==hwnd,info.flags,info.capture!=0,info.menu!=0,info.move_size!=0,
+            info.focus!=0,info.focus!=0&&GetAncestor(info.focus,2)==hwnd,info.focus!=0&&focus_pid==pid,
+            info.focus!=0&&password(info.focus),LOCAL_ACTIVITY.load(Ordering::Acquire),raw_pending(indicator),reg_query,registered_count);
+    }
     #[test]
     #[ignore="disposable GitHub-hosted Windows interactive fixture only; never personal desktop"]
     fn isolated_windows_desktop_input_actual(){
@@ -361,6 +432,7 @@ mod tests{
             let mut len=1024u32;let mut file=[0u16;1024];assert_ne!(QueryFullProcessImageNameW(process.0,0,file.as_mut_ptr(),&mut len),0);
             let actual=PathBuf::from(String::from_utf16_lossy(&file[..len as usize])).canonicalize().unwrap();
             assert!(actual.to_string_lossy().eq_ignore_ascii_case(&exe_path.to_string_lossy()));
+            diagnose_hosted_eligibility(hwnd,target_pid,process.0);
             if !session_active()||!ordinary_process(target_pid)||win::GetForegroundWindow()!=hwnd||win::GetSystemMetrics(80)!=1||!safe_window(hwnd){
                 println!("DESKTOP_INPUT_UNAVAILABLE: hosted desktop is not eligible; no input attempted");return
             }
@@ -379,7 +451,10 @@ mod tests{
             #[link(name="user32")]extern "system"{fn DestroyWindow(w:H)->i32;}
             struct Banner(H);impl Drop for Banner{fn drop(&mut self){unsafe{DestroyWindow(self.0);}}}
             let banner=Banner(banner);win::ShowWindow(banner.0,4);
-            let Some(g)=Guard::arm(display,banner.0)else{println!("DESKTOP_INPUT_UNAVAILABLE: production arm refused; no input attempted");return};
+            let Some(g)=Guard::arm(display,banner.0)else{
+                diagnose_hosted_arm(hwnd,target_pid,display,banner.0);
+                println!("DESKTOP_INPUT_UNAVAILABLE: production arm refused; no input attempted");return
+            };
             assert_eq!((g.bound.root,g.bound.pid),(hwnd,target_pid));assert!(g.valid(display));
             let coords=|x:&str,y:&str|{
                 let x=num(&first,x);let y=num(&first,y);
