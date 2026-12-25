@@ -4,6 +4,11 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
@@ -23,8 +28,11 @@ import java.util.concurrent.Executors;
 import static app.takt.mobile.Api.object;
 
 public final class MainActivity extends Activity {
-    private static final int BG = 0xff11191c, CARD = 0xff202d31, MINT = 0xff72e4c2,
-            WHITE = 0xfff1f8f7, MUTED = 0xffafc3c3, ERROR = 0xffffaf99;
+    // Original approved Takt slate-and-violet palette; mobile uses focused panes.
+    private static final int BG=0xff191b26, RAIL=0xff12141e, SIDE=0xff1b1d2b,
+            CARD=0xff222433, CHAT=0xff282c37, HEADER=0xff1a1c2b, ROSTER=0xff3f414e,
+            SELECT=0xff2f323f, ACCENT=0xff7d76fa, LAVENDER=0xffb9b5ff, GREEN=0xff53e184,
+            WHITE=0xfff2f2f9, MUTED=0xffb9bdcb, ERROR=0xffffadae, INK=0xff10121d;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Protocol.Draft draft = new Protocol.Draft();
@@ -32,28 +40,79 @@ public final class MainActivity extends Activity {
     private LinearLayout root, page, messages;
     private ScrollView scroll;
     private EditText compose;
-    private TextView status;
+    private TextView status, screenHeading;
+    private Button currentRail;
     private Button send;
     private Api api;
     private boolean busy, visible, sending, ready, blocked;
     private int generation, failures;
     private long userId, group, channel, lastId;
+    private int displayedMessages;
     private String username, groupName;
-    private AlertDialog invite;
+    private JSONArray communities=new JSONArray();
+    private AlertDialog dialog;
     private final VoiceNavigation callNav = new VoiceNavigation();
     private VoiceSession voice;
     private LinearLayout voiceBar;
     private Button joinVoice, micVoice, rosterVoice;
-    private TextView voiceTitle, voiceState, voiceRoster;
+    private TextView voiceTitle, voiceState;
+    private LinearLayout voiceRoster;
+    private final java.util.Map<Long,Button> voiceRows=new java.util.HashMap<>();
     private android.media.AudioFocusRequest voiceFocus;
     private static final int MIC_PERMISSION = 201;
 
     private int px(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
-    private GradientDrawable shape(int color) {
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(color);
-        d.setCornerRadius(px(16));
-        return d;
+    private GradientDrawable shape(int color) {return rounded(color,12);}
+    private GradientDrawable rounded(int color,int radius) {
+        GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(px(radius));return d;
+    }
+    private void buttonSurface(Button b,int color,int radius) {
+        StateListDrawable states=new StateListDrawable();
+        states.addState(new int[]{-android.R.attr.state_enabled},rounded(SELECT,radius));
+        GradientDrawable focus=rounded(color,radius);focus.setStroke(px(2),LAVENDER);
+        states.addState(new int[]{android.R.attr.state_focused},focus);
+        states.addState(new int[0],rounded(color,radius));
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x26ffffff),states,null));
+    }
+    private void padded(View v,int x,int y){v.setPadding(px(x),px(y),px(x),px(y));}
+    private void panel(LinearLayout owner,View child,int marginX,int marginY,boolean fill){
+        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,fill?0:-2,fill?1f:0f);
+        p.setMargins(px(marginX),px(marginY),px(marginX),0);owner.addView(child,p);
+    }
+    private View mark(int size){
+        View icon=new View(this){
+            final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(Canvas c){
+                super.onDraw(c);
+                float r=Math.min(getWidth(),getHeight())/2f,x=getWidth()/2f,y=getHeight()/2f;
+                p.setStyle(Paint.Style.FILL);p.setColor(ACCENT);c.drawCircle(x,y,r,p);
+                p.setColor(WHITE);p.setStrokeWidth(r/8f);p.setStrokeCap(Paint.Cap.ROUND);
+                float[] h={.29f,.54f,.78f,.43f,.23f};for(int i=0;i<h.length;i++){
+                    float xx=x+(i-2)*r*.28f;c.drawLine(xx,y-r*h[i],xx,y+r*h[i],p);
+                }
+            }
+        };
+        icon.setLayoutParams(new LinearLayout.LayoutParams(px(size),px(size)));
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);return icon;
+    }
+    private TextView avatar(String name,long id,int size){
+        String clean=name.trim();
+        String initials=clean.isEmpty()?"?":new String(Character.toChars(clean.codePointAt(0))).toUpperCase(java.util.Locale.ROOT);
+        int[] colors={0xff6255a6,0xff42628a,0xff8b4d70,0xff356a62,0xff775987};
+        TextView v=label(initials,size<=38?15:20,WHITE,true);
+        v.setGravity(Gravity.CENTER);v.setBackground(rounded(colors[(int)Math.floorMod(id,colors.length)],size/2));
+        v.setLayoutParams(new LinearLayout.LayoutParams(px(size),px(size)));
+        v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);return v;
+    }
+    private void section(LinearLayout where,String title){
+        TextView text=label(title,12,MUTED,true);
+        text.setLetterSpacing(.08f);add(where,text,20,false);
+    }
+    private static String roleName(String role){
+        switch(role){case "admin":return "Администратор Takt";case "owner":return "Владелец";case "moderator":return "Модератор";default:return "Участник";}
+    }
+    private LinearLayout card(int surface){
+        LinearLayout l=box(LinearLayout.VERTICAL);l.setBackground(shape(surface));padded(l,12,12);return l;
     }
     private LinearLayout box(int orientation) {
         LinearLayout l = new LinearLayout(this);
@@ -81,10 +140,12 @@ public final class MainActivity extends Activity {
         b.setAllCaps(false);
         b.setText(text);
         b.setTextSize(15);
-        b.setTextColor(primary ? BG : WHITE);
-        b.setMinHeight(px(48));
-        b.setBackground(shape(primary ? MINT : CARD));
-        b.setPadding(px(14), px(10), px(14), px(10));
+        b.setTextColor(new ColorStateList(new int[][]{new int[]{-android.R.attr.state_enabled},new int[0]},
+                new int[]{MUTED,primary?INK:WHITE}));
+        b.setMinHeight(px(48));b.setMinimumHeight(px(48));b.setMinWidth(px(48));b.setMinimumWidth(px(48));
+        b.setStateListAnimator(null);
+        buttonSurface(b,primary?ACCENT:SELECT,10);
+        b.setPadding(px(12),px(8),px(12),px(8));
         if (action != null) b.setOnClickListener(v -> action.run());
         return b;
     }
@@ -98,8 +159,9 @@ public final class MainActivity extends Activity {
         e.setHintTextColor(MUTED);
         e.setTextColor(WHITE);
         e.setTextSize(16);
-        e.setBackground(shape(CARD));
-        e.setPadding(px(14),px(14),px(14),px(14));
+        e.setBackground(shape(SELECT));
+        e.setMinimumHeight(px(50));
+        e.setPadding(px(14),px(12),px(14),px(12));
         return e;
     }
     @Override protected void onCreate(Bundle state) {
@@ -111,49 +173,101 @@ public final class MainActivity extends Activity {
             if (android.os.Build.VERSION.SDK_INT >= 35) {
                 android.graphics.Insets bars = i.getInsets(android.view.WindowInsets.Type.systemBars()
                         | android.view.WindowInsets.Type.ime() | android.view.WindowInsets.Type.displayCutout());
-                v.setPadding(px(16)+bars.left, px(8)+bars.top, px(16)+bars.right, px(10)+bars.bottom);
-            } else v.setPadding(px(16),px(8),px(16),px(10));
+                v.setPadding(bars.left,bars.top,bars.right,bars.bottom);
+            } else v.setPadding(0,0,0,0);
             return i;
         });
         setContentView(root);
         login("");
     }
     private void screen(String title,String action,Runnable run) {screen(title,action,run,0,"");}
-    private void screen(String title, String action, Runnable run,long shownVoice,String voiceName) {
+    private void screen(String title,String action,Runnable run,long shownVoice,String voiceName) {
         if(callNav.navigate(group,shownVoice,voiceName)) exitVoice();
+        dismissDialog();
         generation++;
-        busy = sending = ready = blocked = false;
-        lastId = failures = 0;
-        draft.clear();
-        main.removeCallbacks(poll);
-        compose = null;
-        messages = null;
-        joinVoice=null;voiceRoster=null;
+        busy=sending=ready=blocked=false;
+        lastId=failures=displayedMessages=0;
+        draft.clear();main.removeCallbacks(poll);
+        compose=null;messages=null;joinVoice=null;voiceRoster=null;currentRail=null;voiceRows.clear();
         root.removeAllViews();
-        LinearLayout header = box(LinearLayout.HORIZONTAL);
-        TextView brand = label("Takt",25,MINT,true);
-        add(header,brand,0,true);
-        if (run != null) add(header,button(action,false,run),8,false);
-        add(root,header,0,false);
-        TextView heading = label(title,22,WHITE,true);
-        heading.setMaxLines(2);
-        heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        add(root,heading,12,false);
+        boolean catalog=group!=0 && channel==0 && shownVoice==0;
+        LinearLayout top=box(LinearLayout.HORIZONTAL);
+        top.setBackgroundColor(HEADER);padded(top,12,8);
+        if(run!=null && group!=0){
+            Button back=button(catalog?"‹ Серверы":"☰ Каналы",false,run);
+            back.setTextSize(13);padded(back,8,5);add(top,back,0,false);
+        }else top.addView(mark(32));
+        LinearLayout names=box(LinearLayout.VERTICAL);
+        String eyebrow=group!=0 && !catalog?groupName:"TAKT";
+        TextView brand=label(eyebrow,11,LAVENDER,true);
+        brand.setSingleLine(true);brand.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        brand.setLetterSpacing(.05f);add(names,brand,0,false);
+        TextView heading=label(title,20,WHITE,true);heading.setMaxLines(2);
+        heading.setEllipsize(android.text.TextUtils.TruncateAt.END);add(names,heading,2,false);screenHeading=heading;
+        add(top,names,10,true);
+        if(group!=0){
+            Button people=button("Люди",false,this::showMembers);people.setTextSize(13);padded(people,7,4);
+            people.setContentDescription("Участники сообщества");add(top,people,5,false);
+        }else if(api!=null && userId!=0){
+            Button settings=button("Профиль",false,this::showProfile);settings.setTextSize(13);add(top,settings,5,false);
+        }
+        add(root,top,0,false);
         addVoiceBar();
-        status = label("",14,ERROR,false);
-        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        status.setVisibility(View.GONE);
-        add(root,status,6,false);
-        scroll = new ScrollView(this);
-        page = box(LinearLayout.VERTICAL);
-        page.setGravity(Gravity.TOP);
-        page.setPadding(0,0,0,px(12));
+        status=label("",13,ERROR,false);status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        padded(status,14,6);status.setVisibility(View.GONE);add(root,status,0,false);
+
+        scroll=new ScrollView(this);
+        scroll.setFillViewport(true);scroll.setClipToPadding(false);
+        page=box(LinearLayout.VERTICAL);page.setGravity(Gravity.TOP);
+        page.setBackgroundColor(channel!=0?CHAT:SIDE);page.setPadding(px(14),px(14),px(14),px(20));
         scroll.addView(page);
-        add(root,scroll,6,true);
+        if(catalog){
+            LinearLayout body=box(LinearLayout.HORIZONTAL);
+            body.setGravity(Gravity.TOP);
+            ScrollView railScroll=makeRail();
+            body.addView(railScroll,new LinearLayout.LayoutParams(px(58),-1));
+            body.addView(scroll,new LinearLayout.LayoutParams(0,-1,1));
+            add(root,body,0,true);
+        }else add(root,scroll,0,true);
         paintVoice();
+    }
+    private ScrollView makeRail(){
+        ScrollView sc=new ScrollView(this);sc.setBackgroundColor(RAIL);sc.setFillViewport(true);
+        sc.setVerticalScrollBarEnabled(false);
+        LinearLayout rail=box(LinearLayout.VERTICAL);rail.setGravity(Gravity.TOP|Gravity.CENTER_HORIZONTAL);padded(rail,5,8);
+        Button servers=button("☰",false,this::home);servers.setContentDescription("Все сообщества");
+        buttonSurface(servers,CARD,13);rail.addView(servers,new LinearLayout.LayoutParams(px(48),px(48)));
+        boolean current=false;
+        for(int i=0;i<communities.length();i++){
+            JSONObject item=communities.optJSONObject(i);if(item==null)continue;
+            long id=item.optLong("id");String name=item.optString("name");
+            if(id<=0 || name.isEmpty())continue;
+            if(id==group)current=true;
+            railItem(rail,id,name);
+        }
+        if(!current && group>0)railItem(rail,group,groupName);
+        sc.addView(rail);return sc;
+    }
+    private void railItem(LinearLayout rail,long id,String name){
+        String initials=name.isEmpty()?"?":new String(Character.toChars(name.codePointAt(0))).toUpperCase(java.util.Locale.ROOT);
+        Button b=button(initials,id==group,()->channels(id,name));
+        b.setContentDescription("Сообщество "+name+(id==group?", выбрано":""));b.setSelected(id==group);
+        b.setTextSize(19);padded(b,0,0);buttonSurface(b,id==group?ACCENT:SELECT,14);
+        if(id==group)currentRail=b;
+        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(px(48),px(48));p.topMargin=px(8);rail.addView(b,p);
+    }
+    private void dismissDialog(){if(dialog!=null){dialog.dismiss();dialog=null;}}
+    private AlertDialog showDialog(AlertDialog.Builder builder){
+        dismissDialog();
+        AlertDialog next=builder.create();dialog=next;
+        if(next.getWindow()!=null)next.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        next.setOnDismissListener(d->{if(dialog==next)dialog=null;});
+        next.show();
+        return next;
     }
     private void note(String text) {
         status.setText(text);
+        status.setTextColor("Загрузка…".equals(text)?MUTED:ERROR);
         status.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
     }
     private void login(String reason) {
@@ -161,8 +275,13 @@ public final class MainActivity extends Activity {
         String previous = api == null ? Protocol.DEFAULT_ORIGIN : api.origin;
         api = null;
         group = channel = userId = 0;
-        username = "";
-        screen("Вход в Takt",null,null);
+        username = "";communities=new JSONArray();
+        screen("Вход",null,null);
+        LinearLayout hero=card(CARD);hero.setGravity(Gravity.CENTER_HORIZONTAL);
+        hero.addView(mark(70));
+        add(hero,label("Твой круг. Твой Takt.",23,WHITE,true),14,false);
+        add(hero,label("Общайтесь в чатах и голосовых каналах с друзьями.",14,MUTED,false),8,false);
+        add(page,hero,12,false);
         EditText host = field("HTTPS-адрес сервера",InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         host.setText(previous);
         host.setVisibility(previous.equals(Protocol.DEFAULT_ORIGIN) ? View.GONE : View.VISIBLE);
@@ -211,91 +330,193 @@ public final class MainActivity extends Activity {
     }
     private void logout() {
         if (busy) { note("Дождитесь завершения запроса."); return; }
-        new AlertDialog.Builder(this).setTitle("Выйти из Takt?")
+        showDialog(new AlertDialog.Builder(this).setTitle("Выйти из Takt?")
                 .setMessage("При выходе локальные черновики удаляются. Если сервер недоступен, можно забыть сеанс только на телефоне.")
-                .setPositiveButton("Выйти",(d,i)->request("logout",object(),r->login(""),null))
+                .setPositiveButton("Выйти",(d,i)->{exitVoice();paintVoice();request("logout",object(),r->login(""),null);})
                 .setNegativeButton("Отмена",null)
-                .setNeutralButton("Забыть локально",(d,i)->login("Сеанс на сервере остаётся действительным.")).show();
+                .setNeutralButton("Забыть локально",(d,i)->login("Сеанс на сервере остаётся действительным.")));
+    }
+    private void showProfile(){
+        if(api==null || userId==0)return;
+        LinearLayout content=box(LinearLayout.VERTICAL);padded(content,22,8);
+        LinearLayout info=box(LinearLayout.HORIZONTAL);info.addView(avatar(username,userId,48));
+        add(info,label("@"+username,19,WHITE,true),12,true);add(content,info,0,false);
+        add(content,label(api.origin,13,MUTED,false),14,false);
+        add(content,label("Текст и голос передаются через TLS-сервер. Тексты хранятся на сервере; сквозного шифрования нет. Микрофон включается только вручную.",14,MUTED,false),14,false);
+        showDialog(new AlertDialog.Builder(this).setTitle("Ваш профиль").setView(content)
+                .setNeutralButton("Выйти",(d,i)->logout()).setPositiveButton("Закрыть",null));
     }
     private void home() {
-        channel = group = 0;
-        screen("Сообщества","Выйти",this::logout);
-        add(page,label("@"+username+"  ·  "+api.origin,14,MUTED,false),6,false);
-        add(page,button("Обновить список",false,this::home),12,false);
-        LinearLayout groups = box(LinearLayout.VERTICAL);
-        add(page,groups,4,false);
-        EditText name = field("Название сообщества",InputType.TYPE_CLASS_TEXT);
-        add(page,name,24,false);
-        add(page,button("Создать сообщество",true,()->changeGroup("community.create","name",name)),8,false);
-        EditText code = field("Код приглашения",InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        add(page,code,20,false);
-        add(page,button("Вступить по коду",false,()->changeGroup("invite.accept","code",code)),8,false);
+        channel=group=0;
+        screen("Сообщества",null,null);
+        LinearLayout intro=card(CARD);
+        LinearLayout identity=box(LinearLayout.HORIZONTAL);identity.addView(avatar(username,userId,42));
+        LinearLayout who=box(LinearLayout.VERTICAL);
+        add(who,label("@"+username,16,WHITE,true),0,false);
+        add(who,label("Ваши сообщества",13,MUTED,false),3,false);
+        add(identity,who,10,true);add(intro,identity,0,false);
+        LinearLayout tools=box(LinearLayout.HORIZONTAL);
+        add(tools,button("+ Создать",true,()->groupDialog(false)),0,true);
+        add(tools,button("Вступить",false,()->groupDialog(true)),8,true);
+        add(intro,tools,14,false);add(page,intro,0,false);
+        section(page,"СООБЩЕСТВА");
+        LinearLayout groups=box(LinearLayout.VERTICAL);add(page,groups,4,false);
+        add(page,button("Обновить список",false,this::home),14,false);
         request("communities",null,r->{
-            JSONArray all = r.getJSONArray("communities");
-            if (all.length()==0) add(groups,label("Пока нет сообществ",16,MUTED,false),14,false);
-            for (int i=0;i<all.length();i++) {
-                JSONObject item = all.getJSONObject(i);
-                long id = item.getLong("id");
-                String title = item.getString("name");
-                add(groups,button(title,false,()->channels(id,title)),8,false);
+            communities=r.getJSONArray("communities");
+            if(communities.length()==0)add(groups,label("Здесь появятся сообщества. Создайте первое или вступите по приглашению.",14,MUTED,false),12,false);
+            for(int i=0;i<communities.length();i++){
+                JSONObject item=communities.getJSONObject(i);
+                long id=item.getLong("id");String title=item.getString("name"),role=item.getString("role");
+                LinearLayout row=box(LinearLayout.HORIZONTAL);row.setBackground(new RippleDrawable(ColorStateList.valueOf(0x26ffffff),shape(CARD),null));
+                padded(row,12,10);row.setMinimumHeight(px(66));row.addView(avatar(title,id,44));
+                LinearLayout details=box(LinearLayout.VERTICAL);
+                add(details,label(title,17,WHITE,true),0,false);add(details,label(roleName(role),12,MUTED,false),4,false);
+                add(row,details,12,true);add(row,label("›",20,LAVENDER,true),6,false);
+                row.setFocusable(true);row.setContentDescription(title+", "+roleName(role));row.setOnClickListener(v->channels(id,title));
+                add(groups,row,8,false);
             }
         },null);
     }
-    private void changeGroup(String action,String key,EditText input) {
-        String value = input.getText().toString().trim();
-        if (value.isEmpty()) {note("Заполните поле.");return;}
-        request("action",object("action",action,key,value),r->channels(r.getLong("communityId"),"Каналы"),null);
+    private void groupDialog(boolean accept){
+        if(busy){note("Дождитесь обновления.");return;}
+        LinearLayout content=box(LinearLayout.VERTICAL);padded(content,20,8);
+        EditText input=field(accept?"Код приглашения":"Название сообщества",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        add(content,input,0,false);
+        showDialog(new AlertDialog.Builder(this).setTitle(accept?"Вступить в сообщество":"Новое сообщество")
+                .setView(content).setNegativeButton("Отмена",null).setPositiveButton(accept?"Вступить":"Создать",(d,i)->{
+                    String value=input.getText().toString().trim();
+                    if(value.isEmpty()){note("Заполните поле.");return;}
+                    request("action",object("action",accept?"invite.accept":"community.create",accept?"code":"name",value),
+                            r->channels(r.getLong("communityId"),"Каналы"),null);
+                }));
     }
     private void channels(long id,String title) {
-        channel = 0; group = id; groupName = title;
-        screen(title,"К списку",this::home);
-        add(page,button("Обновить каналы",false,()->channels(id,groupName)),8,false);
+        channel=0;group=id;groupName=title;
+        screen(title,"К серверам",this::home);
         request("communities/"+id,null,r->{
-            if (r.getLong("id") != id) throw new java.io.IOException();
-            groupName = r.getString("name");
-            boolean member = false;
-            JSONArray members = r.getJSONArray("members");
-            for(int i=0;i<members.length();i++) if(members.getJSONObject(i).getLong("id")==userId) member=true;
-            add(page,label(groupName+"  ·  Участников "+members.length(),15,MUTED,false),16,false);
-            if (!member) add(page,label("Чат доступен участникам сообщества.",15,MUTED,false),12,false);
-            JSONArray list = r.getJSONArray("channels");
+            if(r.getLong("id")!=id)throw new java.io.IOException();
+            groupName=r.getString("name");screenHeading.setText(groupName);
+            if(currentRail!=null && !groupName.isEmpty()){
+                currentRail.setText(new String(Character.toChars(groupName.codePointAt(0))).toUpperCase(java.util.Locale.ROOT));
+                currentRail.setContentDescription("Сообщество "+groupName+", выбрано");
+            }
+            JSONArray members=r.getJSONArray("members"),list=r.getJSONArray("channels");
+            boolean member=false;
+            for(int i=0;i<members.length();i++)if(members.getJSONObject(i).getLong("id")==userId)member=true;
+            LinearLayout summary=card(CARD);
+            LinearLayout identity=box(LinearLayout.HORIZONTAL);identity.addView(avatar(groupName,id,42));
+            LinearLayout labelBox=box(LinearLayout.VERTICAL);
+            add(labelBox,label(groupName,17,WHITE,true),0,false);
+            String role=r.getString("role");
+            add(labelBox,label(roleName(role),12,LAVENDER,false),3,false);
+            add(identity,labelBox,10,true);add(summary,identity,0,false);
+            add(summary,label("Участников: "+members.length(),13,MUTED,false),10,false);
+            add(page,summary,0,false);
+            if(!member)add(page,label("Чаты и голос доступны участникам сообщества.",13,MUTED,false),10,false);
             VoiceNavigation.Call call=callNav.active();
             boolean callAllowed=call==null;
-            for(int i=0;i<list.length();i++) {
-                JSONObject ch = list.getJSONObject(i);
-                long cid = ch.getLong("id");
-                String name = ch.getString("name");
-                if (!"text".equals(ch.getString("kind"))) {
-                    if(member && "voice".equals(ch.getString("kind")) && call!=null && call.channel==cid)
-                        callAllowed=true;
-                    if(member && "voice".equals(ch.getString("kind")))
-                        add(page,button("Голос · "+name,false,()->voiceRoom(cid,name)),10,false);
-                    else add(page,label("Голос · "+name,16,MUTED,false),12,false);
-                } else if(member) add(page,button("#  "+name,false,()->chat(cid,name)),10,false);
-                else add(page,label("#  "+name,16,WHITE,false),12,false);
+            for(String kind:new String[]{"text","voice"}){
+                section(page,kind.equals("text")?"ТЕКСТОВЫЕ КАНАЛЫ":"ГОЛОСОВЫЕ КАНАЛЫ");
+                int count=0;
+                for(int i=0;i<list.length();i++){
+                    JSONObject data=list.getJSONObject(i);
+                    if(!kind.equals(data.getString("kind")))continue;
+                    count++;long cid=data.getLong("id");String name=data.getString("name");
+                    boolean speaking=kind.equals("voice");
+                    if(member && speaking && call!=null && call.channel==cid)callAllowed=true;
+                    Button row=button((speaking?"◖  ":"#  ")+name,false,()->{
+                        if(speaking)voiceRoom(cid,name);else chat(cid,name);
+                    });
+                    row.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+                    row.setContentDescription((speaking?"Голосовой канал ":"Текстовый канал ")+name);
+                    row.setEnabled(member);buttonSurface(row,CARD,8);
+                    if(speaking)voiceRows.put(cid,row);
+                    add(page,row,5,false);
+                }
+                if(count==0)add(page,label("Пока нет каналов",13,MUTED,false),10,false);
             }
-            if(!callAllowed){exitVoice();paintVoice();note("Доступ к голосовому каналу закрыт.");}
-            String role = r.getString("role");
-            if (role.equals("moderator") || role.equals("owner") || role.equals("admin")) {
-                EditText name = field("Название канала",InputType.TYPE_CLASS_TEXT);
-                add(page,name,26,false);
-                add(page,button("Создать текстовый канал",true,()->request("action",
-                        object("action","channel.create","name",name.getText().toString().trim(),
-                                "kind","text","communityId",id),v->channels(id,groupName),null)),8,false);
-                add(page,button("Создать голосовой канал",false,()->request("action",
-                        object("action","channel.create","name",name.getText().toString().trim(),
-                                "kind","voice","communityId",id),v->channels(id,groupName),null)),8,false);
-                add(page,button("Создать приглашение",false,()->request("action",
-                        object("action","invite.create","communityId",id),v->showCode(v.getString("code")),null)),10,false);
-            }
+            if(!callAllowed){exitVoice();note("Доступ к голосовому каналу закрыт.");}
+            paintVoice();
+            section(page,"СООБЩЕСТВО");
+            add(page,button("Обновить каналы",false,()->channels(id,groupName)),6,false);
+            if(role.equals("moderator") || role.equals("owner") || role.equals("admin"))
+                add(page,button("Управление",false,()->communitySettings(id)),8,false);
         },null);
+    }
+    private void communitySettings(long cid){
+        if(busy){note("Дождитесь обновления.");return;}
+        showDialog(new AlertDialog.Builder(this).setTitle("Управление сообществом")
+            .setItems(new String[]{"Создать текстовый канал","Создать голосовой канал","Создать приглашение"},(d,i)->{
+                if(cid!=group)return;
+                if(i==2)request("action",object("action","invite.create","communityId",cid),r->showCode(r.getString("code")),null);
+                else channelDialog(cid,i==0?"text":"voice");
+            }).setNegativeButton("Закрыть",null));
+    }
+    private void channelDialog(long cid,String kind){
+        LinearLayout content=box(LinearLayout.VERTICAL);padded(content,20,8);
+        EditText field=field("Название канала",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        add(content,field,0,false);
+        showDialog(new AlertDialog.Builder(this).setTitle(kind.equals("text")?"Текстовый канал":"Голосовой канал")
+            .setView(content).setNegativeButton("Отмена",null).setPositiveButton("Создать",(d,i)->{
+                if(cid!=group)return;
+                String name=field.getText().toString().trim();if(name.isEmpty()){note("Заполните название.");return;}
+                request("action",object("action","channel.create","name",name,"kind",kind,"communityId",cid),r->channels(cid,groupName),null);
+            }));
+    }
+    private LinearLayout memberRow(String name,long id,String detail,boolean on){
+        LinearLayout row=box(LinearLayout.HORIZONTAL);row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(avatar(name,id,34));LinearLayout look=box(LinearLayout.VERTICAL);
+        add(look,label("@"+name+(id==userId?" (вы)":""),15,WHITE,true),0,false);
+        add(look,label(detail,12,on?GREEN:MUTED,false),3,false);
+        add(row,look,10,true);padded(row,9,8);return row;
+    }
+    private void showMembers(){
+        if(api==null || userId==0 || group==0 || dialog!=null)return;
+        long cid=group;int ticket=generation;Api conn=api;
+        ScrollView sc=new ScrollView(this);LinearLayout rows=box(LinearLayout.VERTICAL);
+        rows.setGravity(Gravity.TOP);padded(rows,16,8);sc.addView(rows);
+        add(rows,label("Загрузка участников…",14,MUTED,false),6,false);
+        AlertDialog current=showDialog(new AlertDialog.Builder(this).setTitle("Участники")
+            .setView(sc).setPositiveButton("Закрыть",null));
+        worker.execute(()->{
+            try{
+                JSONObject data=conn.call("communities/"+cid,null);
+                if(data.getLong("id")!=cid)throw new java.io.IOException();
+                JSONArray members=data.getJSONArray("members");
+                main.post(()->{
+                    if(ticket!=generation || sceneChanged(conn,cid,current))return;
+                    boolean stillMember=false;
+                    for(int i=0;i<members.length();i++){
+                        JSONObject p=members.optJSONObject(i);if(p!=null && p.optLong("id")==userId)stillMember=true;
+                    }
+                    if(!stillMember && callNav.active()!=null){exitVoice();paintVoice();}
+                    rows.removeAllViews();add(rows,label("Участников: "+members.length(),13,MUTED,false),0,false);
+                    for(int i=0;i<members.length();i++){
+                        JSONObject p=members.optJSONObject(i);
+                        if(p!=null && p.optLong("id")>0)add(rows,memberRow(p.optString("username"),p.optLong("id"),roleName(p.optString("role")),false),3,false);
+                    }
+                    if(members.length()==0)add(rows,label("В сообществе пока нет участников.",14,MUTED,false),10,false);
+                });
+            }catch(Exception ex){main.post(()->{
+                if(sessionLost(conn,ex) || ticket!=generation || sceneChanged(conn,cid,current))return;
+                if(ex instanceof Api.Failure){
+                    int code=((Api.Failure)ex).status;
+                    if((code==403 || code==404) && callNav.active()!=null){exitVoice();paintVoice();}
+                }
+                rows.removeAllViews();add(rows,label("Не удалось загрузить участников. Откройте список снова.",14,ERROR,false),6,false);
+            });}
+        });
+    }
+    private boolean sceneChanged(Api conn,long cid,AlertDialog current){
+        return api!=conn || group!=cid || dialog!=current || !visible;
     }
     private void addVoiceBar() {
         // The controls are outside the scrolling chat/catalog, including when a keyboard is open.
         voiceBar=box(LinearLayout.VERTICAL);
-        voiceBar.setBackground(shape(CARD));
-        voiceBar.setPadding(px(8),px(5),px(8),px(5));
-        voiceTitle=label("",14,MINT,true);
+        voiceBar.setBackground(shape(SIDE));
+        voiceBar.setPadding(px(12),px(7),px(12),px(6));
+        voiceTitle=label("",14,LAVENDER,true);
         voiceTitle.setSingleLine(true);
         voiceTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
         add(voiceBar,voiceTitle,0,false);
@@ -312,17 +533,21 @@ public final class MainActivity extends Activity {
             });
         });
         add(row,rosterVoice,4,true);
-        add(row,button("Покинуть",false,()->{exitVoice();paintVoice();}),4,true);
-        add(voiceBar,row,3,false);
-        add(root,voiceBar,6,false);
+        Button leave=button("Покинуть",false,()->{exitVoice();paintVoice();});
+        leave.setTextColor(ERROR);buttonSurface(leave,SELECT,10);
+        add(row,leave,4,true);add(voiceBar,row,3,false);
+        panel(root,voiceBar,8,6,false);
     }
     private void voiceRoom(long id,String name) {
         channel=0;
         screen("Голос · "+name,"К каналам",()->channels(group,groupName),id,name);
-        add(page,label("Вход без микрофона. Во время звонка можно читать и писать в чатах этого сообщества. При уходе из приложения связь отключится. Сервер передаёт голос; сквозного шифрования нет.",14,MUTED,false),10,false);
-        joinVoice=button("Войти без микрофона",true,this::joinCall);
-        add(page,joinVoice,16,false);
-        voiceRoster=label("",17,WHITE,false);add(page,voiceRoster,16,false);
+        LinearLayout intro=card(CARD);
+        TextView icon=label("◖  Голосовой канал",18,LAVENDER,true);add(intro,icon,0,false);
+        add(intro,label("Войдите, чтобы услышать друзей. Микрофон выключен до вашего разрешения.",14,MUTED,false),8,false);
+        joinVoice=button("Войти без микрофона",true,this::joinCall);add(intro,joinVoice,16,false);
+        add(page,intro,0,false);
+        voiceRoster=card(CARD);add(page,voiceRoster,12,false);
+        add(page,label("Голос остаётся подключён при чтении чатов сообщества. В фоне связь отключается. Сквозного шифрования нет.",13,MUTED,false),14,false);
         paintVoice();
     }
     private void toggleMic() {
@@ -345,24 +570,33 @@ public final class MainActivity extends Activity {
         if(active) {
             String state=!connected?"Подключение…":voice.sending()?"Микрофон включён"
                     :voice.wanted()?"Включение микрофона…":voice.pending()?"Выключение микрофона…":"Микрофон выключен";
-            voiceTitle.setText("Голос · "+call.name);
+            voiceTitle.setText((connected?"●  Голос · ":"Голос · ")+call.name);
+            voiceTitle.setTextColor(connected?GREEN:LAVENDER);
+            voiceState.setTextColor(connected&&voice.sending()?GREEN:WHITE);
             String text=state;
             if(connected && !voice.warning().isEmpty())text+=" · "+voice.warning();
             voiceState.setText(text);
             micVoice.setEnabled(connected && (voice.wanted() || !voice.pending()));
-            micVoice.setText(connected && voice.wanted()?"Выкл. микрофон":"Вкл. микрофон");
+            micVoice.setText(connected && voice.wanted()?"Выкл. микр.":"Вкл. микр.");
+            buttonSurface(micVoice,connected && voice.wanted()?0xff354e42:SELECT,10);
             rosterVoice.setVisibility(callNav.showingCall()?View.GONE:View.VISIBLE);
         }
         if(joinVoice!=null)joinVoice.setVisibility(active?View.GONE:View.VISIBLE);
-        if(voiceRoster!=null) {
-            StringBuilder lines=new StringBuilder();
-            if(connected && callNav.showingCall()) {
+        for(java.util.Map.Entry<Long,Button> row:voiceRows.entrySet()){
+            boolean chosen=active && call.channel==row.getKey();
+            row.getValue().setSelected(chosen);
+            buttonSurface(row.getValue(),chosen?SELECT:CARD,8);
+        }
+        if(voiceRoster!=null){
+            boolean show=connected && callNav.showingCall();
+            voiceRoster.setVisibility(show?View.VISIBLE:View.GONE);
+            voiceRoster.removeAllViews();
+            if(show){
                 java.util.List<VoiceWire.Peer> peers=voice.peers();
-                lines.append("Участники: ").append(peers.size());
-                for(VoiceWire.Peer p:peers)lines.append("\n@").append(p.name)
-                    .append(p.id==userId?" (вы)":"").append(p.mic?" · микрофон включён":" · без микрофона");
+                add(voiceRoster,label("УЧАСТНИКИ · "+peers.size(),12,LAVENDER,true),0,false);
+                for(VoiceWire.Peer p:peers)
+                    add(voiceRoster,memberRow(p.name,p.id,p.mic?"Микрофон включён":"Без микрофона",p.mic),5,false);
             }
-            voiceRoster.setText(lines);
         }
     }
     private void joinCall(){
@@ -437,19 +671,21 @@ public final class MainActivity extends Activity {
     }
     private void showCode(String code) {
         if (!visible) return;
-        invite = new AlertDialog.Builder(this).setTitle("Одноразовое приглашение")
+        showDialog(new AlertDialog.Builder(this).setTitle("Одноразовое приглашение")
                 .setMessage("Код действует 24 часа. Передайте его только приглашённому участнику.\n\n"+code)
                 .setPositiveButton("Скопировать",(d,i)->getSystemService(ClipboardManager.class)
                         .setPrimaryClip(ClipData.newPlainText("Takt",code)))
-                .setNegativeButton("Закрыть",null).show();
+                .setNegativeButton("Закрыть",null));
     }
     private void chat(long id,String title) {
         channel = id;
         screen("# "+title,"К каналам",()->leaveText(()->channels(group,groupName)));
         messages = page;
-        add(root,label("TLS при передаче. Сервер хранит читаемый текст. Сквозного шифрования нет.",13,MUTED,false),4,false);
-        LinearLayout row = box(LinearLayout.HORIZONTAL);
-        compose = field("Сообщение",InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        TextView privacy=label("TLS · текст хранится на сервере",11,MUTED,false);
+        privacy.setContentDescription("Текст передаётся через TLS и хранится на сервере. Сквозного шифрования нет.");
+        padded(privacy,14,5);add(root,privacy,0,false);
+        LinearLayout row=box(LinearLayout.HORIZONTAL);row.setBackground(shape(SELECT));padded(row,7,5);
+        compose = field("Написать в #"+title,InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         compose.setSingleLine(false);
         compose.setMaxLines(4);
@@ -468,7 +704,8 @@ public final class MainActivity extends Activity {
         });
         add(row,compose,0,true);
         add(row,send,8,false);
-        add(root,row,10,false);
+        panel(root,row,9,3,false);
+        View gap=new View(this);root.addView(gap,new LinearLayout.LayoutParams(1,px(8)));
         history();
     }
     private void schedule() {
@@ -484,25 +721,44 @@ public final class MainActivity extends Activity {
             if(n>50) throw new java.io.IOException();
             long latest = n==0 ? 0 : list.getJSONObject(n-1).getLong("id");
             boolean bottom = messages.getHeight() <= scroll.getScrollY()+scroll.getHeight()+px(60);
-            if (!ready || latest != lastId || (n>0 && n!=messages.getChildCount())) {
+            if(!ready || latest!=lastId || displayedMessages!=n){
                 messages.removeAllViews();
-                if (n==0) add(messages,label("Напишите первое сообщение",15,MUTED,false),16,false);
-                long prev = 0;
-                for(int i=0;i<n;i++) {
-                    JSONObject m = list.getJSONObject(i);
-                    long mid = m.getLong("id");
-                    if (mid<=prev) throw new java.io.IOException();
-                    prev=mid;
-                    boolean mine = m.getLong("senderId")==userId;
-                    LinearLayout bubble = box(LinearLayout.VERTICAL);
-                    bubble.setBackground(shape(mine ? 0xff17453e : CARD));
-                    bubble.setPadding(px(13),px(10),px(13),px(12));
-                    String time = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
-                            .format(new Date(m.getLong("createdAt")*1000L));
-                    add(bubble,label("@"+m.getString("username")+"  ·  "+time,13,MINT,true),0,false);
-                    add(bubble,label(m.getString("text"),16,WHITE,false),5,false);
-                    add(messages,bubble,8,false);
+                if(n==0){
+                    LinearLayout empty=card(CARD);
+                    add(empty,label("Начните разговор",18,WHITE,true),0,false);
+                    add(empty,label("Напишите первое сообщение в этом канале.",14,MUTED,false),8,false);
+                    add(messages,empty,12,false);
                 }
+                long prev=0,previousSender=0,previousTime=0;
+                String previousDay="";LinearLayout groupBody=null;
+                for(int i=0;i<n;i++){
+                    JSONObject m=list.getJSONObject(i);long mid=m.getLong("id");
+                    if(mid<=prev)throw new java.io.IOException();prev=mid;
+                    long sender=m.getLong("senderId"),timestamp=m.getLong("createdAt");
+                    Date date=new Date(timestamp*1000L);
+                    String day=DateFormat.getDateInstance(DateFormat.MEDIUM).format(date);
+                    boolean newDay=!day.equals(previousDay);
+                    if(newDay){
+                        TextView divider=label(day,12,MUTED,true);divider.setGravity(Gravity.CENTER);
+                        divider.setBackground(shape(SIDE));padded(divider,12,6);add(messages,divider,12,false);
+                    }
+                    if(newDay || groupBody==null || sender!=previousSender || timestamp<previousTime || timestamp-previousTime>300){
+                        String name=m.getString("username");
+                        LinearLayout row=box(LinearLayout.HORIZONTAL);row.setGravity(Gravity.TOP);
+                        row.addView(avatar(name,sender,36));
+                        groupBody=box(LinearLayout.VERTICAL);
+                        LinearLayout byline=box(LinearLayout.HORIZONTAL);
+                        TextView author=label("@"+name,14,LAVENDER,true);author.setSingleLine(true);author.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                        add(byline,author,0,true);
+                        add(byline,label(DateFormat.getTimeInstance(DateFormat.SHORT).format(date),11,MUTED,false),6,false);
+                        add(groupBody,byline,0,false);add(row,groupBody,9,true);add(messages,row,14,false);
+                    }
+                    TextView body=label(m.getString("text"),15,WHITE,false);
+                    body.setTextIsSelectable(true);
+                    add(groupBody,body,5,false);
+                    previousDay=day;previousSender=sender;previousTime=timestamp;
+                }
+                displayedMessages=n;
                 if (bottom || !ready) {
                     ScrollView current = scroll;
                     current.post(()->current.fullScroll(View.FOCUS_DOWN));
@@ -624,7 +880,7 @@ public final class MainActivity extends Activity {
         visible=false;
         exitVoice();paintVoice();
         main.removeCallbacks(poll);
-        if (invite!=null) {invite.dismiss(); invite=null;}
+        dismissDialog();
         super.onPause();
     }
     private void leaveText(Runnable next){
@@ -632,9 +888,9 @@ public final class MainActivity extends Activity {
         if(sending){note("Дождитесь подтверждения отправки.");return;}
         if(compose.length()>0){
             int previous=generation;
-            new AlertDialog.Builder(this).setMessage("Удалить черновик и выйти из чата?")
+            showDialog(new AlertDialog.Builder(this).setMessage("Удалить черновик и выйти из чата?")
                     .setPositiveButton("Выйти",(d,i)->{if(previous==generation)next.run();})
-                    .setNegativeButton("Остаться",null).show();
+                    .setNegativeButton("Остаться",null));
         } else next.run();
     }
     @Override public void onBackPressed() {
@@ -644,7 +900,7 @@ public final class MainActivity extends Activity {
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {
-        exitVoice();
+        exitVoice();dismissDialog();
         generation++;
         main.removeCallbacksAndMessages(null);
         worker.shutdownNow();
