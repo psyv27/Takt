@@ -88,6 +88,8 @@ $allow = @(
     'accounts/public/manifest.webmanifest',
     'accounts/public/style.css',
     'accounts/public/sw.js',
+    'accounts/public/voice-web.js',
+    'accounts/public/voice-worklet.js',
     'accounts/public/takt-192.png',
     'accounts/public/takt-512.png',
     'accounts/server.mjs',

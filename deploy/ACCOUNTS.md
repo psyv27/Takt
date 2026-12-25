@@ -88,7 +88,7 @@ tar -czf "$release.tar.gz" -C accounts \
   node_modules/ws/lib/subprotocol.js node_modules/ws/lib/validation.js node_modules/ws/lib/websocket-server.js \
   node_modules/ws/lib/websocket.js \
   public/index.html public/style.css public/app.js public/manifest.webmanifest \
-  public/sw.js public/takt-192.png public/takt-512.png
+  public/sw.js public/voice-web.js public/voice-worklet.js public/takt-192.png public/takt-512.png
 sha256sum "$release.tar.gz"
 ```
 
@@ -119,7 +119,7 @@ sudo install -d -m 0755 "$dest/public" "$dest/node_modules/ws/lib"
 sudo install -o root -g root -m 0644 "$stage"/{server,service,identity,communities,messages,voice}.mjs "$stage"/{package.json,package-lock.json} "$dest/"
 sudo install -o root -g root -m 0644 "$stage/node_modules/ws/"{browser.js,index.js,LICENSE,package.json,README.md,wrapper.mjs} "$dest/node_modules/ws/"
 sudo install -o root -g root -m 0644 "$stage/node_modules/ws/lib/"{buffer-util.js,constants.js,event-target.js,extension.js,limiter.js,permessage-deflate.js,receiver.js,sender.js,stream.js,subprotocol.js,validation.js,websocket-server.js,websocket.js} "$dest/node_modules/ws/lib/"
-sudo install -o root -g root -m 0644 "$stage/public/"{index.html,style.css,app.js,manifest.webmanifest,sw.js,takt-192.png,takt-512.png} "$dest/public/"
+sudo install -o root -g root -m 0644 "$stage/public/"{index.html,style.css,app.js,manifest.webmanifest,sw.js,voice-web.js,voice-worklet.js,takt-192.png,takt-512.png} "$dest/public/"
 sudo ln -s "$dest" /opt/takt-accounts/current # только первая установка
 )
 ```

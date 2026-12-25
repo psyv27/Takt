@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { openStore, fail, fields, RequestError, sessionLifetime } from './identity.mjs';
 import { communitySchema, communities } from './communities.mjs';
 import { messageSchema, textMessages } from './messages.mjs';
-import { communityVoice, ticketPath } from './voice.mjs';
+import { communityVoice, ticketPath, webTicketPath, singleVoiceHeader, browserSessionCookie } from './voice.mjs';
 
 export const openAccounts = (path, now) => openStore(path, communitySchema, messageSchema, now);
 const messages = {
@@ -37,6 +37,8 @@ const assets = new Map([
   ['/', ['index.html','text/html']],
   ['/style.css', ['style.css','text/css']],
   ['/app.js', ['app.js','text/javascript']],
+  ['/voice-web.js', ['voice-web.js','text/javascript']],
+  ['/voice-worklet.js', ['voice-worklet.js','text/javascript']],
   ['/sw.js', ['sw.js','text/javascript']],
   ['/manifest.webmanifest', ['manifest.webmanifest','application/manifest+json']],
   ['/takt-192.png', ['takt-192.png','image/png']],
@@ -87,16 +89,18 @@ export function accountServer(store, {key, cert, origin}) {
     headersTimeout: 8000, requestTimeout: 12000, connectionsCheckingInterval: 2000,
     keepAliveTimeout: 3000, requireHostHeader: true,
   }, async (req, res) => {
+    // Origin comes from trusted service startup configuration only; the
+    // ephemeral loopback test port is read from the accepted TLS socket.
+    const host = url.port === '0' ? url.hostname + ':' + req.socket.localPort : url.host;
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss://" + host + "; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     res.setHeader('Referrer-Policy','no-referrer');
     res.setHeader('X-Content-Type-Options','nosniff');
     res.setHeader('Cross-Origin-Resource-Policy','same-origin');
-    res.setHeader('Permissions-Policy','camera=(), microphone=(), display-capture=(), geolocation=()');
+    res.setHeader('Permissions-Policy','camera=(), microphone=(self), speaker-selection=(self), display-capture=(), geolocation=()');
     try {
       // Derive the accepted site from startup configuration only. Loopback tests
       // may ask the OS for an ephemeral port; it never comes from a request.
-      const host = url.port === '0' ? url.hostname + ':' + req.socket.localPort : url.host;
       if (req.headers.host !== host) fail(403,'forbidden');
       if (req.method === 'GET' && assets.has(req.url)) {
         const [file, mime] = assets.get(req.url);
@@ -113,7 +117,15 @@ export function accountServer(store, {key, cert, origin}) {
       if (post && (req.headers.origin !== 'https://' + host || req.headers['x-takt'] !== '1')) {
         fail(403, 'forbidden');
       }
-      const token = cookie(req);
+      const webTicket = post && webTicketPath.exec(req.url);
+      // Browser-only ticket routes also reject ambiguous duplicate security
+      // headers before any authenticated action. Legacy native API unchanged.
+      if (webTicket && (singleVoiceHeader(req,'host') !== host ||
+          singleVoiceHeader(req,'origin') !== 'https://'+host ||
+          singleVoiceHeader(req,'x-takt') !== '1' ||
+          (req.headers['sec-fetch-site'] !== undefined &&
+           singleVoiceHeader(req,'sec-fetch-site') !== 'same-origin'))) fail(403,'forbidden');
+      const token = webTicket ? browserSessionCookie(req) : cookie(req);
       const data = post ? await readBody(req) : null;
       if (post && ['/api/register','/api/login'].includes(req.url)) {
         const fn = req.url === '/api/register' ? store.register : store.login;
@@ -124,7 +136,7 @@ export function accountServer(store, {key, cert, origin}) {
       }
 
       const history = !post && /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/messages$/.exec(req.url);
-      const mediaTicket = post && ticketPath.exec(req.url);
+      const mediaTicket = webTicket || (post && ticketPath.exec(req.url));
       if (mediaTicket) store.limitAction(token);
       if (post && req.url === '/api/action') store.limitAction(token, data.action === 'message.send');
       if (history) store.limitHistory(token);
@@ -141,7 +153,7 @@ export function accountServer(store, {key, cert, origin}) {
           if (match) return groups.detail(actor, Number(match[1]));
         } else if (mediaTicket) {
           fields(data);
-          return voice.issue(actor,token,Number(mediaTicket[1]),Number(mediaTicket[2]));
+          return voice.issue(actor,token,Number(mediaTicket[1]),Number(mediaTicket[2]),webTicket?'web':'native');
         } else if (req.url === '/api/logout' || req.url === '/api/logout-all') {
           fields(data);
           store.logout(actor, token, req.url === '/api/logout-all');

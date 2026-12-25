@@ -1,18 +1,21 @@
 // Account-scoped group voice over the existing HTTPS origin; no media is
 // persisted. TLS protects transport, not against the operator of this server.
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { STATUS_CODES } from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { WebSocketServer, WebSocket } from 'ws';
 import { fail, RequestError } from './identity.mjs';
 
 const protocol = 'takt.voice.pcmu.v1';
+const browserProtocolPrefix = 'takt.voice.ticket.';
 const maxRoom = 8, maxPeers = 16, maxTickets = 64, maxRateUsers = 512;
 const ticketLifetime = 15, ticketRateWindow = 60, ticketRateMax = 10;
 const maxPayload = 4096, audioHigh = 8192, controlHigh = 16384;
 const sessionPattern = /^[A-Za-z0-9_-]{43}$/;
 const voicePath = /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/voice$/;
 export const ticketPath = /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/voice-ticket$/;
+const webVoicePath = /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/voice-web$/;
+export const webTicketPath = /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/voice-web-ticket$/;
 const hash = value => createHash('sha256').update(value, 'ascii').digest('hex');
 const validId = id => Number.isSafeInteger(id) && id > 0;
 const roomKey = (cid, chid) => cid + ':' + chid;
@@ -26,9 +29,41 @@ function take(b) {
   b.tokens--;
   return true;
 }
-function singleHeader(req, name) {
+export function singleVoiceHeader(req, name) {
   const values = req.headersDistinct[name];
   return values?.length === 1 ? values[0] : undefined;
+}
+// Require a unique Cookie header and a unique session cookie name. Neither
+// cookie nor the ticket protocol token is retained beyond upgrade processing.
+export function browserSessionCookie(req) {
+  const cookie = singleVoiceHeader(req,'cookie');
+  if (typeof cookie !== 'string') return;
+  let session, seen = false;
+  for (const raw of cookie.split(';')) {
+    const part = raw.trim(), equals = part.indexOf('=');
+    const name = (equals < 0 ? part : part.slice(0,equals)).trim();
+    if (name !== '__Host-takt') continue;
+    if (seen || !part.startsWith('__Host-takt=')) return;
+    seen = true;
+    session = part.slice('__Host-takt='.length);
+    if (!sessionPattern.test(session)) return;
+  }
+  return session;
+}
+function browserToken(offer) {
+  if (typeof offer !== 'string' || !offer.startsWith(browserProtocolPrefix)) return;
+  const token = offer.slice(browserProtocolPrefix.length);
+  return sessionPattern.test(token) ? token : undefined;
+}
+const trimOws = value => value.replace(/^[ \t]+|[ \t]+$/g,'');
+function exactBrowserOffers(offers) {
+  if (typeof offers !== 'string') return false;
+  const entries = offers.split(',').map(trimOws);
+  return entries.length===2 && entries[0]===protocol && Boolean(browserToken(entries[1]));
+}
+function sameSession(cookie, record) {
+  return typeof cookie === 'string' && timingSafeEqual(
+    Buffer.from(hash(cookie),'hex'), Buffer.from(record.sessionHash,'hex'));
 }
 function closeReason(err) {
   if (err instanceof RequestError && err.message === 'session') return 'session';
@@ -57,7 +92,13 @@ export function communityVoice(store, origin) {
   let nextStream = 1, stopped = false, timer;
   const wss = new WebSocketServer({
     noServer:true, clientTracking:false, autoPong:false, perMessageDeflate:false, maxPayload,
-    handleProtocols: protocols => protocols.size === 1 && protocols.has(protocol) ? protocol : false,
+    handleProtocols: protocols => {
+      // ws receives the ordered, parsed protocol set; select only the
+      // canonical identifier, NEVER echo the admission token.
+      const offers=[...protocols];
+      return offers[0]===protocol &&
+        (offers.length===1 || (offers.length===2 && browserToken(offers[1]))) ? protocol : false;
+    },
   });
 
   // Global owner can administrate but cannot silently join a voice channel.
@@ -84,9 +125,10 @@ export function communityVoice(store, origin) {
     for (const [k,v] of tickets) if (expired(v)) tickets.delete(k);
     for (const [id,v] of rates) if (at >= v.until) rates.delete(id);
   }
-  function issue(actor, token, cid, chid) {
+  function issue(actor, token, cid, chid, transport='native') {
     // API caller authenticated actor within the current SQLite transaction.
     if (!store.db.isTransaction) throw new Error('Voice ticket needs a transaction');
+    if (transport !== 'native' && transport !== 'web') fail(400,'invalid_request');
     authorize(actor, cid, chid);
     const key = roomKey(cid, chid);
     capacity(actor.id,key);
@@ -105,7 +147,7 @@ export function communityVoice(store, origin) {
     if (tickets.size >= maxTickets) fail(503, 'voice_unavailable');
     const ticket = randomBytes(32).toString('base64url');
     tickets.set(hash(ticket), {
-      sessionHash:hash(token), userId:actor.id, cid, chid, key,
+      sessionHash:hash(token), userId:actor.id, cid, chid, key, transport,
       expiresAt:store.now()+ticketLifetime, deadline:at+ticketLifetime*1000,
     });
     return {ticket,expiresIn:ticketLifetime};
@@ -278,33 +320,60 @@ export function communityVoice(store, origin) {
     try {
       if (stopped) fail(503,'voice_unavailable');
       const host = url.port === '0' ? url.hostname+':'+req.socket.localPort : url.host;
-      if (singleHeader(req,'host') !== host ||
-          singleHeader(req,'origin') !== 'https://'+host ||
-          singleHeader(req,'x-takt') !== '1' ||
-          (req.headers['sec-fetch-site'] && singleHeader(req,'sec-fetch-site') !== 'same-origin')) {
-        fail(403,'forbidden');
-      }
-      const match = req.method === 'GET' && voicePath.exec(req.url);
+      // Exact site binding precedes ticket consumption. A malicious site
+      // must not be able to use OR burn someone else's ticket.
+      if (singleVoiceHeader(req,'host') !== host ||
+          singleVoiceHeader(req,'origin') !== 'https://'+host ||
+          (req.headers['sec-fetch-site'] !== undefined &&
+           singleVoiceHeader(req,'sec-fetch-site') !== 'same-origin')) fail(403,'forbidden');
+      const webMatch = req.method === 'GET' && webVoicePath.exec(req.url);
+      const nativeMatch = req.method === 'GET' && voicePath.exec(req.url);
+      const web = Boolean(webMatch);
+      const match = webMatch || nativeMatch;
       if (!match) fail(404,'not_found');
       const cid = Number(match[1]), chid = Number(match[2]);
       if (!validId(cid) || !validId(chid)) fail(400,'invalid_request');
-      const raw = singleHeader(req,'authorization');
-      if (typeof raw !== 'string' || !raw.startsWith('TaktVoice ') ||
-          !sessionPattern.test(raw.slice(10))) fail(401,'session');
-      const digest = hash(raw.slice(10));
-      const record = tickets.get(digest);
-      // A recognizable ticket is consumed even for the wrong channel/room.
-      tickets.delete(digest);
-      if (!record || expired(record)) fail(401,'session');
-      if (record.cid !== cid || record.chid !== chid) fail(401,'session');
+      let record, exactOffers;
+      if (web) {
+        const values = req.headersDistinct['sec-websocket-protocol'] ?? [];
+        const offers = singleVoiceHeader(req,'sec-websocket-protocol');
+        exactOffers = exactBrowserOffers(offers);
+        // Consume all identifiable credentials in a syntactically malformed
+        // offer as well. A rejected/duplicate/reordered attempt cannot retry.
+        // Header size is already capped by the HTTPS server.
+        const candidates = new Set(values.flatMap(value=>value.split(','))
+          .map(p=>browserToken(trimOws(p))).filter(Boolean));
+        for (const token of candidates) {
+          const digest = hash(token);
+          const pending = tickets.get(digest);
+          tickets.delete(digest);
+          if (exactOffers) record=pending;
+        }
+        if (!exactOffers || req.headers.authorization !== undefined ||
+            req.headers['x-takt'] !== undefined) fail(400,'invalid_request');
+      } else {
+        if (singleVoiceHeader(req,'x-takt') !== '1') fail(403,'forbidden');
+        const raw = singleVoiceHeader(req,'authorization');
+        if (typeof raw !== 'string' || !raw.startsWith('TaktVoice ') ||
+            !sessionPattern.test(raw.slice(10))) fail(401,'session');
+        const digest = hash(raw.slice(10));
+        record = tickets.get(digest);
+        tickets.delete(digest);
+        exactOffers=singleVoiceHeader(req,'sec-websocket-protocol') === protocol;
+      }
+      if (!record || expired(record) || record.cid !== cid || record.chid !== chid ||
+          record.transport !== (web?'web':'native')) fail(401,'session');
+      // A second login of the same user is NOT the same session. Browser
+      // admission requires this exact cookie's session hash, constant-time.
+      if (web && !sameSession(browserSessionCookie(req),record)) fail(401,'session');
       if (record.revoked) fail(record.revoked==='session'?401:record.revoked==='not_found'?404:503, record.revoked==='internal'?'voice_unavailable':record.revoked);
-      const wsKey = singleHeader(req,'sec-websocket-key');
-      if (singleHeader(req,'sec-websocket-protocol') !== protocol ||
-          singleHeader(req,'upgrade')?.toLowerCase() !== 'websocket' ||
-          !singleHeader(req,'connection')?.toLowerCase().split(',').some(s=>s.trim()==='upgrade') ||
-          singleHeader(req,'sec-websocket-version') !== '13' ||
+      const wsKey = singleVoiceHeader(req,'sec-websocket-key');
+      if (!exactOffers ||
+          singleVoiceHeader(req,'upgrade')?.toLowerCase() !== 'websocket' ||
+          !singleVoiceHeader(req,'connection')?.toLowerCase().split(',').some(s=>s.trim()==='upgrade') ||
+          singleVoiceHeader(req,'sec-websocket-version') !== '13' ||
           typeof wsKey !== 'string' || !/^[A-Za-z0-9+/]{22}==$/.test(wsKey) ||
-          req.headers.cookie !== undefined) fail(400,'invalid_request');
+          (!web && req.headers.cookie !== undefined)) fail(400,'invalid_request');
       // No await: consume, recheck access/capacity and attach are synchronous
       // on the same service loop, preserving the revocation ordering.
       const actor = store.transaction(() => validateRecord(record));

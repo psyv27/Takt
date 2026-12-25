@@ -55,7 +55,7 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci --prefix accounts --ignore-scripts --omit=optional
-      - run: node --check accounts/public/app.js && node --check accounts/public/sw.js && node --check accounts/voice.mjs
+      - run: node --check accounts/public/app.js && node --check accounts/public/sw.js && node --check accounts/voice.mjs && node --check accounts/public/voice-web.js && node --check accounts/public/voice-worklet.js
       - run: node --test accounts/*.test.mjs integration/*.test.mjs
 
   android:
