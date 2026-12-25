@@ -17,6 +17,7 @@ mod network;
 #[allow(dead_code)]
 mod screen;
 mod video_codec;
+mod avatar_file;
 mod video_quality;
 mod video_camera;
 mod video_capture;

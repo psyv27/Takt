@@ -86,13 +86,14 @@ impl Layout {
             GROUPS=>rect(7,66,rail-14,h-134),
             RAIL_PLUS=>rect(12,h-55,40,40),
             GROUP_LABEL=>rect(sx,7,sw,34),
-            ROOM_SEARCH=>rect(sx,48+banner_h+4,sw,28),
+            ROOM_SEARCH=>rect(sx,48+banner_h+4,bw,28),
+            SOCIAL_NAV=>rect(sx+bw+8,48+banner_h+4,bw,28),
             CHANNEL_LABEL=>rect(sx,48+banner_h+38,sw,25),
             CHANNELS=>rect(sx-3,text_top,sw+6,text_h),
             VOICE_CHANNEL_LABEL=>rect(sx,text_top+text_h+4,sw,25),
             VOICE_CHANNELS=>rect(sx-3,voice_top,sw+6,voice_h),
             OPEN_CHAT=>rect(sx,join_y,sw,32),
-            ACTOR=>rect(sx+32,footer+7,sw-75,32),
+            ACTOR=>rect(sx+32,footer+6,sw-75,37),
             SETTINGS=>rect(rail+side-43,footer+7,31,32),
             MEDIA_STATUS=>rect(sx,footer-145,sw,19),
             MEDIA_NAV=>rect(sx,footer-123,bw,28),
@@ -119,9 +120,39 @@ impl Layout {
             MEDIA_REVOKE=>if roster>0{rect(right+12,h-88,roster-24,34)}else{rect(mx+26+(mw-52)/3,h-105,(mw-52)*2/3+8,32)},
             MEDIA_ALLOW=>if roster>0{rect(right+12,h-88,(roster-30)/2,34)}else{rect(mx+26+(mw-52)/3,h-105,(mw-52)/3,32)},
             MEDIA_DENY=>if roster>0{rect(right+18+(roster-30)/2,h-88,(roster-30)/2,34)}else{rect(mx+34+(mw-52)/3*2,h-105,(mw-52)/3,32)},
-            CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE|ROOM_TITLE=>rect(mx+18,7,mw-126,35),
-            CHAT_REFRESH|ROOM_CLOSE=>rect(mx+mw-100,9,84,31),
+            CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE|ROOM_TITLE|SOCIAL_TITLE=>rect(mx+18,7,mw-126,35),
+            CHAT_REFRESH|ROOM_CLOSE|SOCIAL_CLOSE=>rect(mx+mw-100,9,84,31),
             CHAT_BACK=>rect(mx+mw-94,9,78,31),
+            SOCIAL_FRIENDS|SOCIAL_REQUESTS|SOCIAL_BLOCKED|SOCIAL_DMS|SOCIAL_ME=>{
+                let col=(mw-48)/5;rect(mx+12+(id-SOCIAL_FRIENDS)*(col+6),58,col,30)
+            },
+            SOCIAL_LOOK_LABEL=>rect(mx+18,95,mw-36,23),
+            SOCIAL_LOOKUP=>rect(mx+18,119,mw-126,30),
+            SOCIAL_FIND=>rect(mx+mw-102,119,84,30),
+            SOCIAL_LIST=>rect(mx+12,157,mw-24,h-306),
+            SOCIAL_SELECTED=>rect(mx+72,h-139,mw-94,24),
+            SOCIAL_SELECTED_NOTE=>rect(mx+72,h-111,mw-94,28),
+            SOCIAL_PRIMARY|SOCIAL_SECONDARY|SOCIAL_TERTIARY|SOCIAL_BLOCK_ACTION=>{
+                let col=(mw-54)/4;rect(mx+18+(id-SOCIAL_PRIMARY)*(col+6),h-73,col,30)
+            },
+            SOCIAL_NOTE=>rect(mx+18,h-37,mw-36,34),
+            PROFILE_HEADING=>rect(mx+120,76,mw-138,28),
+            PROFILE_USER=>rect(mx+120,112,mw-138,28),
+            PROFILE_DISPLAY_LABEL=>rect(mx+18,169,mw-36,24),
+            PROFILE_DISPLAY=>rect(mx+18,195,(mw-36).min(580),32),
+            PROFILE_ABOUT_LABEL=>rect(mx+18,242,mw-36,24),
+            PROFILE_ABOUT=>rect(mx+18,268,(mw-36).min(580),32),
+            PROFILE_ABOUT_VIEW=>rect(mx+18,181,mw-36,128),
+            PROFILE_AVATAR=>rect(mx+18,321,132,32),
+            PROFILE_AVATAR_REMOVE=>rect(mx+158,321,132,32),
+            PROFILE_SAVE=>rect(mx+18,370,200,36),
+            DM_OLDER=>rect(mx+18,58,130,30),
+            DM_REFRESH=>rect(mx+156,58,108,30),
+            DM_PRIVACY=>rect(mx+18,93,mw-36,29),
+            DM_HISTORY=>rect(mx+10,126,mw-20,h-241),
+            DM_PROMPT=>rect(mx+25,h-105,mw-132,21),
+            DM_INPUT=>rect(mx+25,h-83,mw-132,38),
+            DM_SEND=>rect(mx+mw-91,h-101,68,56),
             STATUS=>rect(mx+18,54,mw-36,status_h),
             CHAT_HISTORY=>rect(mx+10,58+status_h,mw-20,h-141-status_h),
             CHAT_PROMPT=>rect(mx+25,h-77,mw-132,20),
@@ -240,6 +271,30 @@ pub fn avatar_color(name:&str)->u32{
 pub unsafe fn avatar(d:H,rect:Rect,font:H,name:&str){
     raw_round(d,rect,avatar_color(name),100);label(d,font,&initials(name),rect,TEXT,1);
 }
+#[link(name="gdi32")]
+extern "system"{
+    fn CreateEllipticRgn(left:i32,top:i32,right:i32,bottom:i32)->H;
+    fn ExtSelectClipRgn(d:H,region:H,mode:i32)->i32;
+    fn LPtoDP(d:H,points:*mut Point,count:i32)->i32;
+    fn SaveDC(d:H)->i32;
+    fn RestoreDC(d:H,id:i32)->i32;
+}
+pub unsafe fn avatar_image(d:H,rect:Rect,font:H,name:&str,frame:Option<&crate::screen::Frame>){
+    avatar(d,rect,font,name);
+    let Some(frame)=frame else{return};let (w,h)=frame.dimensions();
+    if w!=128||h!=128{return}
+    let save=SaveDC(d);if save==0{return}
+    let mut points=[Point{x:rect.left,y:rect.top},Point{x:rect.right,y:rect.bottom}];
+    if LPtoDP(d,points.as_mut_ptr(),2)==0{RestoreDC(d,save);return}
+    let region=CreateEllipticRgn(points[0].x,points[0].y,points[1].x,points[1].y);
+    if region!=0{
+        if ExtSelectClipRgn(d,region,1)!=0{
+            let info=VideoBitmap{size:40,width:w as i32,height:-(h as i32),planes:1,bits:32,compression:0,
+                image_size:0,xppm:0,yppm:0,used:0,important:0,colors:[0]};
+            StretchDIBits(d,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,0,0,w as i32,h as i32,frame.pixels().as_ptr(),&info,0,0xcc0020);
+        }DeleteObject(region);
+    }RestoreDC(d,save);
+}
 // Full background coverage is mandatory: a real Win32 BUTTON may erase
 // itself to COLOR_BTNFACE before WM_DRAWITEM. Rounded corners must overwrite
 // every pixel with the surrounding panel (including actual maximized windows).
@@ -251,11 +306,11 @@ pub fn control_background(id:i32,(signed,voice_page,wide):(bool,bool,bool))->u32
     match id {
         GROUPS|RAIL_PLUS=>RAIL,
         GROUP_LABEL|CHANNEL_LABEL|VOICE_CHANNEL_LABEL|CHANNELS|VOICE_CHANNELS|VOICE_BAR|
-        OPEN_CHAT|VOICE_MIC|VOICE_DEAF|VOICE_NAV|VOICE_LEAVE|MEDIA_NAV|MEDIA_STOP|MEDIA_STATUS|ROOM_SEARCH=>SIDE,
+        OPEN_CHAT|VOICE_MIC|VOICE_DEAF|VOICE_NAV|VOICE_LEAVE|MEDIA_NAV|MEDIA_STOP|MEDIA_STATUS|ROOM_SEARCH|SOCIAL_NAV=>SIDE,
         ACTOR|SETTINGS|PERF_GAME|PERF_RAM|PERF_NET=>TITLE,
         VOICE_MEMBERS|ROSTER_TITLE|VOICE_PEER_TITLE|VOICE_GAIN_TEXT|VOICE_SLIDER|VOICE_PEER_MUTE|MEDIA_STREAM_TITLE|MEDIA_STREAMS|MEDIA_WATCH|MEDIA_REQUEST|MEDIA_DESKTOP_REQUEST|MEDIA_REVOKE|MEDIA_ALLOW|MEDIA_DENY=>if wide{ROSTER}else{center},
-        CHAT_INPUT|VALUE|CHAT_PROMPT|CHAT_SEND|AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST|MEDIA_SOURCES|ROOM_QUERY=>INPUT_BG,
-        CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE|CHAT_REFRESH|CHAT_BACK|AUDIO_TAB|AUDIO_ACCOUNT_TAB|MEDIA_TITLE|ROOM_TITLE|ROOM_CLOSE=>HEADER,
+        CHAT_INPUT|VALUE|CHAT_PROMPT|CHAT_SEND|AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST|MEDIA_SOURCES|ROOM_QUERY|SOCIAL_LOOKUP|PROFILE_DISPLAY|PROFILE_ABOUT|DM_INPUT|DM_PROMPT|DM_SEND=>INPUT_BG,
+        CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE|CHAT_REFRESH|CHAT_BACK|AUDIO_TAB|AUDIO_ACCOUNT_TAB|MEDIA_TITLE|ROOM_TITLE|ROOM_CLOSE|SOCIAL_TITLE|SOCIAL_CLOSE|SOCIAL_SELECTED|SOCIAL_SELECTED_NOTE=>HEADER,
         _=>center,
     }
 }
@@ -263,9 +318,9 @@ pub unsafe fn button(item:&Draw,context:(bool,bool,bool)){
     let id=item.id as i32;let disabled=item.state&4!=0;let pressed=item.state&1!=0;
     let mut buf=[0u16;256];let n=GetWindowTextW(item.hwnd,buf.as_mut_ptr(),buf.len() as i32).max(0) as usize;
     let text=String::from_utf16_lossy(&buf[..n]);
-    let primary=matches!(id,LOGIN|OPEN_CHAT|CHAT_SEND|MEDIA_START|MEDIA_PREVIEW|MEDIA_ALLOW|MEDIA_DESKTOP_REQUEST|ROOM_OPEN)||
+    let primary=matches!(id,LOGIN|OPEN_CHAT|CHAT_SEND|MEDIA_START|MEDIA_PREVIEW|MEDIA_ALLOW|MEDIA_DESKTOP_REQUEST|ROOM_OPEN|SOCIAL_PRIMARY|SOCIAL_FIND|PROFILE_SAVE|DM_SEND)||text.starts_with("• ")||
         id==PERF_GAME&&(text.contains("Вкл.")||text.contains("активен"));
-    let danger=matches!(id,VOICE_LEAVE|LOGOUT_ALL|MEDIA_STOP|MEDIA_REVOKE);
+    let danger=matches!(id,VOICE_LEAVE|LOGOUT_ALL|MEDIA_STOP|MEDIA_REVOKE)||matches!(id,SOCIAL_BLOCK_ACTION|SOCIAL_TERTIARY|PROFILE_AVATAR_REMOVE)&&(text.starts_with("Блокировать")||text.starts_with("Удалить"));
     let bg=if disabled{0x303240}else if pressed{0x514a91}else if primary{ACCENT}else if danger{0x943c51}else if id==SETTINGS||id==RAIL_PLUS{0x353746}else{0x353743};
     let fg=if disabled{DIM}else{TEXT};
     raw_fill(item.dc,item.rect,control_background(id,context));
@@ -352,19 +407,20 @@ pub unsafe fn measure(w:H,item:&mut Measure){
         AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>px(30) as u32,
         MEDIA_STREAMS|MEDIA_SOURCES=>px(34) as u32,
         ROOM_RESULTS=>px(57) as u32,
-        CHAT_HISTORY if item.data!=0=>measure_row(GetDlgItem(w,CHAT_HISTORY),&*(item.data as *const ChatRow)),
+        SOCIAL_LIST=>px(52) as u32,
+        CHAT_HISTORY|DM_HISTORY if item.data!=0=>measure_row(GetDlgItem(w,item.id as i32),&*(item.data as *const ChatRow)),
         _=>px(38) as u32
     };
 }
 pub unsafe fn list(item:&Draw,bold:H,small:H){
     let id=item.id as i32;
-    let background=if id==CHAT_HISTORY{MAIN}else{control_background(id,RENDER_CONTEXT.with(|c|c.get()))};
+    let background=if matches!(id,CHAT_HISTORY|DM_HISTORY){MAIN}else{control_background(id,RENDER_CONTEXT.with(|c|c.get()))};
     raw_fill(item.dc,item.rect,background);
     if item.item==u32::MAX{return}
     let use_font=SendMessageW(item.hwnd,0x31,0,0) as H;
     let selected=item.state&1!=0;
     let r=item.rect;
-    if id==CHAT_HISTORY {
+    if matches!(id,CHAT_HISTORY|DM_HISTORY) {
         if selected{raw_round(item.dc,r,0x2b2d40,5);}
         if item.data==0{return}
         let row=&*(item.data as *const ChatRow);
@@ -373,7 +429,11 @@ pub unsafe fn list(item:&Draw,bold:H,small:H){
             return;
         }
         let ar=Rect{left:r.left+px(13),top:r.top+px(5),right:r.left+px(49),bottom:r.top+px(41)};
-        avatar(item.dc,ar,bold,&row.username);
+        let img=if id==DM_HISTORY{PANEL.with(|p|p.try_borrow().ok().and_then(|slot|slot.as_ref().and_then(|a|{
+            let id=if row.own{a.user.as_ref()?.id}else{a.social.dm.as_ref().filter(|v|v.can_send)?.peer};
+            a.social.displayed_avatar(id).cloned()
+        })))}else{None};
+        avatar_image(item.dc,ar,bold,&row.username,img.as_deref());
         let header=Rect{left:r.left+px(65),top:r.top+px(3),right:r.right-px(7),bottom:r.top+px(23)};
         let mut name_size=header;
         let old=SelectObject(item.dc,bold);
@@ -399,6 +459,16 @@ pub unsafe fn list(item:&Draw,bold:H,small:H){
         avatar(item.dc,ar,bold,name);
         label(item.dc,bold,name,Rect{left:r.left+px(43),top:r.top+px(2),right:r.right-px(3),bottom:r.top+px(23)},TEXT,0);
         label(item.dc,small,detail,Rect{left:r.left+px(43),top:r.top+px(23),right:r.right-px(3),bottom:r.bottom-px(3)},MUTED,0);
+    }else if id==SOCIAL_LIST{
+        if selected{raw_round(item.dc,Rect{left:r.left+px(3),top:r.top+px(2),right:r.right-px(3),bottom:r.bottom-px(2)},SELECTED,7);}
+        let (name,detail)=value.split_once('\n').unwrap_or((&value,""));
+        let image=PANEL.with(|p|p.try_borrow().ok().and_then(|slot|slot.as_ref().and_then(|a|{
+            let row=a.social.rows.get(item.item as usize)?;row.avatar.then(||a.social.avatar(row.id,row.version)).flatten().cloned()
+        })));
+        let ar=Rect{left:r.left+px(9),top:r.top+px(7),right:r.left+px(47),bottom:r.top+px(45)};
+        avatar_image(item.dc,ar,bold,name,image.as_deref());
+        label(item.dc,bold,name,Rect{left:r.left+px(60),top:r.top+px(4),right:r.right-px(6),bottom:r.top+px(26)},TEXT,0);
+        label(item.dc,small,detail,Rect{left:r.left+px(60),top:r.top+px(25),right:r.right-px(6),bottom:r.bottom-px(4)},MUTED,0);
     }else if id==ROOM_RESULTS {
         if selected{raw_round(item.dc,Rect{left:r.left+px(3),top:r.top+px(2),right:r.right-px(3),bottom:r.bottom-px(2)},SELECTED,7);}
         let (name,detail)=value.split_once('\n').unwrap_or((&value,""));
@@ -468,7 +538,7 @@ unsafe fn paint_media(p:&Panel,d:H){
 }
 pub unsafe fn background(p:&Panel,d:H){
     let l=p.layout;let signed=p.user.is_some();let call=p.voice.is_some();let h=l.content_h(signed);let w=l.w;let form=p.settings_open;
-    fill(d,BoxR::new(0,0,w,l.h),if signed&&(p.voice_page||p.media.page)&&!form{VOICE_MAIN}else if signed{MAIN}else{RAIL});
+    fill(d,BoxR::new(0,0,w,l.h),if signed&&(p.voice_page||p.media.page)&&!form&&!p.social.visible(){VOICE_MAIN}else if signed{MAIN}else{RAIL});
     if !signed{
         let cw=(w-48).clamp(340,430);let x=(w-cw)/2;let y=((h-485)/2).max(8);
         rounded(d,BoxR::new(x-1,y-1,cw+2,(h-y-8).min(520)),LINE,17);
@@ -490,7 +560,7 @@ pub unsafe fn background(p:&Panel,d:H){
     let banner_h=l.banner_h();mountains(d,BoxR::new(l.rail,48,l.side,banner_h));
     fill(d,BoxR::new(l.rail,h-48,l.side,48),TITLE);
     fill(d,BoxR::new(l.rail,h-49,l.side,1),LINE);
-    if let Some(user)=&p.user{avatar(d,BoxR::new(l.rail+10,h-41,32,32).raw(),p.bold,&user.username);}
+    if let Some(user)=&p.user{avatar_image(d,BoxR::new(l.rail+10,h-41,32,32).raw(),p.bold,p.social.own.as_ref().map(|v|v.display_name.as_str()).unwrap_or(&user.username),p.social.displayed_avatar(user.id).map(|f|f.as_ref()));}
     if call{fill(d,BoxR::new(l.rail+7,h-196,l.side-14,1),LINE);}
     fill(d,BoxR::new(0,h,w,l.h-h),TITLE);
     fill(d,BoxR::new(0,h,w,1),LINE);
@@ -498,7 +568,28 @@ pub unsafe fn background(p:&Panel,d:H){
         if l.roster>0{fill(d,BoxR::new(l.roster_x()+14,h-126,l.roster-28,1),LINE);}
         else if p.voice_page&&!form{fill(d,BoxR::new(l.main_x+20,h-134,l.main_w-40,1),LINE);}
     }
-    if p.search_open{
+    if let Some(page)=p.social.page{
+        match page{
+            social_ui::Page::Contacts(_)=>{
+                let r=l.client(SOCIAL_LOOKUP,true,call,false);rounded(d,BoxR::new(r.x-2,r.y-2,r.w+4,r.h+4),INPUT_BG,7);
+                if let Some(row)=p.social.selected(){
+                    rounded(d,BoxR::new(l.main_x+12,h-146,l.main_w-24,66),HEADER,9);
+                    avatar_image(d,BoxR::new(l.main_x+20,h-137,44,44).raw(),p.bold,&row.display,row.avatar.then(||p.social.avatar(row.id,row.version)).flatten().map(|f|f.as_ref()));
+                }else{
+                    label(d,p.small,"Нет контактов в этом разделе",BoxR::new(l.main_x+18,(h/2-10).max(170),l.main_w-36,32).raw(),MUTED,1);
+                }
+            },
+            social_ui::Page::Profile(id)=>{
+                if let Some(profile)=p.social.profile_current(id){
+                    avatar_image(d,BoxR::new(l.main_x+18,70,88,88).raw(),p.title_font,&profile.display_name,p.social.displayed_avatar(id).map(|f|f.as_ref()));
+                    if p.user.as_ref().is_some_and(|u|u.id==id){for id in [PROFILE_DISPLAY,PROFILE_ABOUT]{
+                        let r=l.client(id,true,call,false);rounded(d,BoxR::new(r.x-2,r.y-2,r.w+4,r.h+4),INPUT_BG,7);
+                    }}
+                }
+            },
+            social_ui::Page::Dm(_)=>rounded(d,BoxR::new(l.main_x+13,h-109,l.main_w-26,68),INPUT_BG,11),
+        }
+    }else if p.search_open{
         let r=l.client(ROOM_QUERY,true,call,false);
         rounded(d,BoxR::new(r.x-2,r.y-2,r.w+4,r.h+4),INPUT_BG,8);
     }else if form{

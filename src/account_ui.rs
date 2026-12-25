@@ -9,6 +9,8 @@ use theme::{Layout,ChatRow};
 use preferences::Preferences;
 #[path="account_media_ui.rs"] mod media_ui;
 use media_ui::MediaUi;
+#[path="account_social_ui.rs"] mod social_ui;
+use social_ui::Social;
 
 const WINDOW_WIDTH: i32 = 1120;
 const WINDOW_HEIGHT: i32 = 720;
@@ -114,7 +116,43 @@ const ROOM_RESULTS:i32=198;
 const ROOM_OPEN:i32=199;
 const ROOM_CLOSE:i32=200;
 const ROOM_QUERY_LABEL:i32=201;
-const LAST_CONTROL:i32=ROOM_QUERY_LABEL;
+const SOCIAL_NAV:i32=202;
+const SOCIAL_TITLE:i32=203;
+const SOCIAL_CLOSE:i32=204;
+const SOCIAL_FRIENDS:i32=205;
+const SOCIAL_REQUESTS:i32=206;
+const SOCIAL_BLOCKED:i32=207;
+const SOCIAL_DMS:i32=208;
+const SOCIAL_ME:i32=209;
+const SOCIAL_LOOK_LABEL:i32=210;
+const SOCIAL_LOOKUP:i32=211;
+const SOCIAL_FIND:i32=212;
+const SOCIAL_LIST:i32=213;
+const SOCIAL_SELECTED:i32=214;
+const SOCIAL_SELECTED_NOTE:i32=215;
+const SOCIAL_PRIMARY:i32=216;
+const SOCIAL_SECONDARY:i32=217;
+const SOCIAL_TERTIARY:i32=218;
+const SOCIAL_BLOCK_ACTION:i32=219;
+const SOCIAL_NOTE:i32=220;
+const PROFILE_HEADING:i32=221;
+const PROFILE_USER:i32=222;
+const PROFILE_DISPLAY_LABEL:i32=223;
+const PROFILE_DISPLAY:i32=224;
+const PROFILE_ABOUT_LABEL:i32=225;
+const PROFILE_ABOUT:i32=226;
+const PROFILE_ABOUT_VIEW:i32=227;
+const PROFILE_SAVE:i32=228;
+const PROFILE_AVATAR:i32=229;
+const PROFILE_AVATAR_REMOVE:i32=230;
+const DM_OLDER:i32=231;
+const DM_REFRESH:i32=232;
+const DM_PRIVACY:i32=233;
+const DM_HISTORY:i32=234;
+const DM_INPUT:i32=235;
+const DM_SEND:i32=236;
+const DM_PROMPT:i32=237;
+const LAST_CONTROL:i32=DM_PROMPT;
 const VOICE_TIMER:usize=18;
 const MEDIA_TIMER:usize=19;
 const TIMER: usize = 17;
@@ -125,14 +163,14 @@ enum Operation {
     Logout(bool), Forget, Refresh, Detail(u64),
     CreateGroup(String), Join(Secret), CreateChannel { group: u64, voice: bool, name: String },
     Messages(ChannelKey), SendMessage { key: ChannelKey, text: String, nonce: String },
-    VoiceTicket(ChannelKey),MediaTicket(ChannelKey),
+    VoiceTicket(ChannelKey),MediaTicket(ChannelKey),Social(social_ui::Op),
 }
 enum Update {
     SignedIn, LoggedOut, Forgotten, Communities(Vec<Community>), Detail(Detail),
     GroupChanged, ChannelChanged(u64),
     Messages { key: ChannelKey, messages: Vec<Message> },
     MessageSent { key: ChannelKey, nonce: String, message: Message },
-    VoiceTicket(VoiceTicket),MediaTicket(MediaTicket),
+    VoiceTicket(VoiceTicket),MediaTicket(MediaTicket),Social(social_ui::SocialUpdate),
 }
 #[derive(Clone, Copy)]
 struct ChatRequest { key: ChannelKey, sending: bool }
@@ -179,6 +217,7 @@ fn perform(session: &mut Option<Session>, op: Operation) -> Result<Update, Error
             session.as_ref().ok_or(Error::Session)?.create_channel(group, voice, &name)?;
             Ok(Update::ChannelChanged(group))
         }
+        Operation::Social(op)=>Ok(Update::Social(op.perform(session.as_ref().ok_or(Error::Session)?)?)),
         Operation::VoiceTicket(key)=>Ok(Update::VoiceTicket(session.as_ref().ok_or(Error::Session)?.voice_ticket(key)?)),
         Operation::MediaTicket(key)=>Ok(Update::MediaTicket(session.as_ref().ok_or(Error::Session)?.media_ticket(key)?)),
         Operation::Messages(key)=>Ok(Update::Messages { key, messages:session.as_ref().ok_or(Error::Session)?.messages(key)? }),
@@ -232,6 +271,9 @@ pub unsafe fn dialog_message(msg: &mut Msg) -> bool {
         let search_handled=PANEL.with(|p|if let Ok(mut slot)=p.try_borrow_mut(){if let Some(panel)=slot.as_mut(){
             if panel.user.is_some()&&msg.w==0x4b&&GetKeyState(0x11)<0&&GetKeyState(0x12)>=0{panel.open_search();return true}
             if panel.search_open&&msg.w==0x1b{panel.close_search();return true}
+            if panel.social.visible()&&msg.w==13&&msg.hwnd==panel.child(SOCIAL_LOOKUP){panel.social_command(SOCIAL_FIND,0);return true}
+            if panel.social.visible()&&msg.w==13&&GetKeyState(0x11)<0&&msg.hwnd==panel.child(DM_INPUT){panel.social_command(DM_SEND,0);return true}
+            if panel.social.visible()&&msg.w==0x1b{panel.close_social();return true}
             if panel.search_open&&msg.w==13&&(msg.hwnd==panel.child(ROOM_QUERY)||msg.hwnd==panel.child(ROOM_RESULTS)){panel.open_search_hit();return true}
         }false}else{false});if search_handled{return true}
     }
@@ -284,7 +326,7 @@ unsafe fn button(w: H, font: H, id: i32, s: &str, x: i32, y: i32, width: i32) {
 }
 unsafe fn list(w: H, font: H, id: i32, x: i32, y: i32, width: i32, height: i32) {
     let hwnd=control(w,font,id,"LISTBOX","",0x00210151,x,y,width,height); // dark owner-drawn LBS_HASSTRINGS
-    let item=match id{GROUPS=>59,VOICE_MEMBERS=>47,MEDIA_STREAMS=>34,MEDIA_SOURCES=>34,ROOM_RESULTS=>57,AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>30,_=>34};
+    let item=match id{GROUPS=>59,VOICE_MEMBERS=>47,MEDIA_STREAMS=>34,MEDIA_SOURCES=>34,ROOM_RESULTS=>57,SOCIAL_LIST=>52,AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>30,_=>34};
     SendMessageW(hwnd,0x1a0,0,px(item) as isize);
 }
 unsafe fn multiline(w:H,font:H,id:i32,read_only:bool,x:i32,y:i32,width:i32,height:i32) {
@@ -401,7 +443,7 @@ struct Panel {
     voice_page:bool, media:MediaUi,after_pending:Option<(Operation,&'static str)>,
     game_mode:GameMode,game_active:bool,perf_hidden:bool,perf_path:Option<std::path::PathBuf>,meter:RateMeter,
     perf_sample_at:Instant,net_rates:Rates,ram_cached:Option<usize>,paint_gate:PaintGate,
-    search_open:bool,search_hits:Vec<Hit>,search_target:Option<Hit>,loaded_catalog:BTreeMap<u64,Vec<Channel>>,
+    search_open:bool,search_hits:Vec<Hit>,search_target:Option<Hit>,loaded_catalog:BTreeMap<u64,Vec<Channel>>,social:Social,
 
 }
 impl Drop for Panel {
@@ -422,7 +464,7 @@ impl Panel {
         text(w,font,PASSWORD_LABEL,"Пароль (15–128 символов)",315,75,297,22);
         entry(w,font,USER,"",false,32,18,99,281);
         entry(w,font,PASSWORD,"",true,256,315,99,297);
-        text(w,font,ACTOR,"",18,79,594,45);
+        text(w,small,ACTOR,"",18,79,594,45);
         button(w,font,LOGIN,"Войти",18,137,143);
         button(w,font,REGISTER,"Зарегистрироваться",170,137,205);
         button(w,font,LOGOUT,"Выйти",18,137,113);
@@ -498,6 +540,7 @@ impl Panel {
         text(w,small,AUDIO_NOTE,"Смена микрофона выключает его. Включите вручную. При недоступном выводе используется устройство Windows по умолчанию.",0,0,200,40);
         text(w,small,VOICE_NOTE,"Голос: TLS, не E2EE. Эфир и помощь — «Видео / экран».",18,494,594,45);
         Self::create_media_controls(w,font,bold,small,title_font);
+        Self::create_social_controls(w,font,bold,small,title_font);
         let perf_path=performance::settings_path();let game_mode=performance::load(perf_path.as_deref());
         let now=Instant::now();
         let mut state = Self { w, font,bold,small,title_font,layout:Layout::new(WINDOW_WIDTH,WINDOW_HEIGHT),
@@ -506,7 +549,7 @@ impl Panel {
             voice_page:false,media:MediaUi::default(),after_pending:None,
             game_mode,game_active:game_mode.effective(false),perf_hidden:false,perf_path,meter:RateMeter::new(now,performance::ACCOUNT_PAYLOAD.totals()),
             perf_sample_at:now,net_rates:Rates::default(),ram_cached:working_set(),paint_gate:PaintGate::new(),search_open:false,
-            search_hits:Vec::new(),search_target:None,loaded_catalog:BTreeMap::new() };
+            search_hits:Vec::new(),search_target:None,loaded_catalog:BTreeMap::new(),social:Social::default() };
         state.relayout();state.enable_controls();
         Some(state)
     }
@@ -573,6 +616,7 @@ impl Panel {
     unsafe fn open_search(&mut self){
         if self.user.is_none(){return}
         if self.search_open{self.close_search();return}
+        self.close_social();
         // Leaving media explicitly still revokes pointer/OS assistance;
         // independent voice and chat stay live in the same community.
         self.leave_media_page();self.settings_open=false;self.voice_page=false;
@@ -611,6 +655,7 @@ impl Panel {
         self.layout=Layout::new((r.right*96/dpi).max(320),(r.bottom*96/dpi).max(360));
         self.position_controls();
         if self.chat.is_some(){self.render_messages();}
+        if self.social.dm.is_some(){self.render_dm(true);}
         InvalidateRect(self.w,null(),0);
     }
     unsafe fn position_controls(&self){
@@ -672,27 +717,28 @@ impl Panel {
     unsafe fn enable_controls(&self) {
         let signed=self.user.is_some();
         let voicing=signed&&self.voice.is_some();
-        let search_page=signed&&self.search_open;
-        let settings=signed&&self.settings_open&&!search_page;
+        let social_page=signed&&self.social.visible();
+        let search_page=signed&&self.search_open&&!social_page;
+        let settings=signed&&self.settings_open&&!search_page&&!social_page;
         let audio_page=settings&&self.audio_settings;
         let manage_page=settings&&!audio_page;
-        RENDER_CONTEXT.with(|c|c.set((signed,voicing&&(self.voice_page||self.media.page)&&!settings,self.layout.roster>0)));
-        let media_page=voicing&&self.media.page&&!settings&&!search_page;
-        let roster_page=voicing&&self.voice_page&&!settings&&!media_page&&!search_page;
-        let chatting=signed&&self.chat.is_some()&&!roster_page&&!settings&&!media_page&&!search_page;
-        let empty=signed&&!chatting&&!roster_page&&!settings&&!media_page&&!search_page;
-        self.show(STATUS,!media_page&&!search_page);
+        RENDER_CONTEXT.with(|c|c.set((signed,voicing&&(self.voice_page||self.media.page)&&!settings&&!social_page,self.layout.roster>0)));
+        let media_page=voicing&&self.media.page&&!settings&&!search_page&&!social_page;
+        let roster_page=voicing&&self.voice_page&&!settings&&!media_page&&!search_page&&!social_page;
+        let chatting=signed&&self.chat.is_some()&&!roster_page&&!settings&&!media_page&&!search_page&&!social_page;
+        let empty=signed&&!chatting&&!roster_page&&!settings&&!media_page&&!search_page&&!social_page;
+        self.show(STATUS,!media_page&&!search_page&&!social_page);
         let wide=self.layout.roster>0;
         for id in [LOGIN_TITLE,LOGIN_HINT,DEFAULT_SERVER,SWITCH_SERVER,USER,PASSWORD,USER_LABEL,PASSWORD_LABEL,LOGIN,REGISTER] {
             self.show(id,!signed && (id!=DEFAULT_SERVER||!self.custom_server));
         }
         self.show(SERVER,!signed&&self.custom_server);
         for id in [SERVER,SWITCH_SERVER,USER,PASSWORD,LOGIN,REGISTER]{self.enable(id,!signed&&!self.pending);}
-        self.show(STATUS,!media_page&&!search_page);
+        self.show(STATUS,!media_page&&!search_page&&!social_page);
         for id in [PERF_GAME,PERF_RAM,PERF_NET,ROOM_SEARCH]{self.show(id,signed);}
         self.enable(PERF_GAME,signed);self.enable(ROOM_SEARCH,signed);
         self.set_changed(PERF_GAME,self.game_mode.label(self.game_active));
-        self.set_changed(ROOM_SEARCH,if search_page{"←  К каналам"}else{"⌕  Комнаты / поиск"});
+        self.set_changed(ROOM_SEARCH,if search_page{"← Каналы"}else{"⌕ Комнаты"});
         if signed&&!self.perf_hidden{
             self.set_changed(PERF_RAM,&performance::ram_label(self.ram_cached));
             self.set_changed(PERF_NET,&performance::net_label(self.net_rates));
@@ -706,7 +752,7 @@ impl Panel {
         for id in [GROUPS,CHANNELS,VOICE_CHANNELS,RAIL_PLUS]{self.enable(id,signed&&!self.pending);}
         self.enable(SETTINGS,signed);
         self.set(GROUP_LABEL,self.selected.and_then(|id|self.groups.iter().find(|g|g.id==id)).map(|g|g.name.as_str()).unwrap_or("Сообщества"));
-        if let Some(user)=self.user.as_ref(){self.set(ACTOR,&user.username);}
+        if let Some(user)=self.user.as_ref(){self.set_changed(ACTOR,&self.social.own.as_ref().filter(|p|p.user_id==user.id).map(|p|format!("{}\r\n@{}",p.display_name,p.username)).unwrap_or_else(||format!("@{}",user.username)));}
         self.show(SETTINGS_TITLE,settings);
         self.set(SETTINGS_TITLE,if audio_page{"Настройки звука"}else{"Аккаунт и сообщества"});
         for id in [SETTINGS_NOTE,LOGOUT,LOGOUT_ALL,REFRESH,FORGET,ROLE,VALUE_LABEL,VALUE,CREATE_GROUP,JOIN_GROUP,CREATE_TEXT,CREATE_VOICE,CATALOG_NOTE]{
@@ -728,7 +774,7 @@ impl Panel {
             }
         }else{"Открыть чат"};
         let already=voice_choice.is_some_and(|c|self.voice.as_ref().is_some_and(|v|v.key.channel==c.id&&Some(v.key.community)==self.selected));
-        self.set(OPEN_CHAT,action);self.show(OPEN_CHAT,signed&&selected.is_some()&&!already&&!settings&&!search_page);
+        self.set(OPEN_CHAT,action);self.show(OPEN_CHAT,signed&&selected.is_some()&&!already&&!settings&&!search_page&&!social_page);
         self.enable(OPEN_CHAT,signed&&!self.pending&&self.is_member&&selected.is_some());
         for id in [CHAT_TITLE,CHAT_HISTORY,CHAT_INPUT,CHAT_SEND,CHAT_REFRESH,CHAT_NOTE,CHAT_PROMPT]{self.show(id,chatting);}
         self.show(CHAT_NEW,false);
@@ -792,6 +838,7 @@ impl Panel {
             SendMessageW(self.child(VOICE_SLIDER),0x405,1,p.volume as isize);
         }
         self.media_controls(voicing,ready);
+        self.social_controls(signed);
         self.position_controls();InvalidateRect(self.w,null(),0);
     }
     unsafe fn load_preferences(&mut self,origin:&str,actor:u64){
@@ -869,6 +916,7 @@ impl Panel {
         else { self.open_chat(); }
     }
     unsafe fn open_voice(&mut self) {
+        self.close_social();
         if self.pending||!self.is_member||self.user.is_none(){return}
         let Some(community)=self.selected else{return};
         let Some(channel)=self.selected_channel.and_then(|i|self.channels.get(i)).filter(|c|c.voice)else{return};
@@ -947,6 +995,7 @@ impl Panel {
         self.enable_controls();
     }
     unsafe fn open_chat(&mut self) {
+        self.close_social();
         if self.pending || !self.is_member || self.user.is_none() { return; }
         let Some(community)=self.selected else {return;};
         let Some(channel)=self.selected_channel.and_then(|i|self.channels.get(i)).filter(|c|!c.voice) else {return;};
@@ -1039,6 +1088,7 @@ impl Panel {
         self.status("Черновик очищен. Новая отправка получит новый идентификатор.");
     }
     unsafe fn account_exit(&mut self,op:Operation,label:&'static str){
+        self.clear_social();
         self.close_voice();self.close_chat();
         if self.pending{
             self.after_pending=Some((op,label));
@@ -1046,6 +1096,7 @@ impl Panel {
         }else{self.submit(op,label);}
     }
     unsafe fn pick_group(&mut self,group:u64){
+        self.close_social();
         if self.search_open{self.close_search();}
         if let Some(index)=self.groups.iter().position(|g|g.id==group){SendMessageW(self.child(GROUPS),0x186,index,0);}
         if self.selected==Some(group)&&self.chat.is_some(){
@@ -1058,6 +1109,7 @@ impl Panel {
         self.submit(Operation::Detail(group),if leaving{"Голос завершён. Загрузка другого сообщества…"}else{"Загрузка каналов…"});
     }
     unsafe fn command(&mut self,id:i32,code:usize) {
+        if self.social_command(id,code){return}
         if id==PERF_GAME&&code==0&&self.user.is_some(){self.cycle_game();return}
         if id==ROOM_SEARCH&&code==0{self.open_search();return}
         if id==ROOM_CLOSE&&code==0&&self.search_open{self.close_search();return}
@@ -1084,6 +1136,7 @@ impl Panel {
         if code==0 && self.voice.is_some(){
             match id {
                 VOICE_NAV=>{
+                    self.close_social();
                     if self.search_open{self.close_search();}self.leave_media_page();self.settings_open=false;self.voice_page=!self.voice_page;self.enable_controls();return;
                 },
                 VOICE_MIC=>{
@@ -1106,6 +1159,7 @@ impl Panel {
             }
         }
         if code==0&&self.user.is_some()&&matches!(id,SETTINGS|RAIL_PLUS){
+            self.close_social();
             if self.search_open{self.close_search();}self.leave_media_page();
             self.settings_open=if id==RAIL_PLUS{true}else{!self.settings_open};
             self.audio_settings=id==SETTINGS&&self.settings_open;
@@ -1154,6 +1208,7 @@ impl Panel {
             return;
         }
         if matches!(id,CHANNELS|VOICE_CHANNELS) && (code==1 || code==2) {
+            self.close_social();
             if self.search_open{self.close_search();}
             let row=SendMessageW(self.child(id),0x188,0,0) as usize;
             let voice=id==VOICE_CHANNELS;
@@ -1228,6 +1283,7 @@ impl Panel {
         self.clear_channels();
     }
     unsafe fn clear_account(&mut self) {
+        self.clear_social();
         self.user=None;
         self.prefs=Preferences::default();self.prefs_path=None;self.prefs_scope=None;
         self.input_devices.clear();self.output_devices.clear();self.audio_settings=false;
@@ -1272,6 +1328,7 @@ impl Panel {
         };
         KillTimer(self.w,TIMER);
         self.pending = false;
+        let social_request=self.social.pending.take();
         if let Some((op,label))=self.after_pending.take(){
             // The user left/revoked the session while a text HTTP request
             // was in progress. Never restore stale reply state or media.
@@ -1287,7 +1344,9 @@ impl Panel {
         let mut next = None;
         match reply.result {
             Err(e) => {
-                if let Some(request)=reply.chat_request.filter(|_|self.user.is_some()) {
+                if let Some(request)=social_request.filter(|_|self.user.is_some()){
+                    self.social_reply(request,Err(e));
+                }else if let Some(request)=reply.chat_request.filter(|_|self.user.is_some()) {
                     self.chat_error(request,e);
                 } else if reply.media_request.is_some(){
                     self.media.ticket_pending=false;self.media.status=e.message().into();
@@ -1298,6 +1357,7 @@ impl Panel {
                     self.status(e.message());
                 }
             }
+            Ok(Update::Social(update))=>{if let Some(request)=social_request.filter(|_|self.user.is_some()){self.social_reply(request,Ok(update));}},
             Ok(Update::SignedIn) => { next = Some((Operation::Refresh,"Вход выполнен. Загрузка сообществ…")); }
             Ok(Update::LoggedOut) => self.status("Вы вышли из аккаунта."),
             Ok(Update::Forgotten) => self.status("Локальная сессия удалена. Серверная сессия не отозвана."),
@@ -1356,7 +1416,7 @@ impl Panel {
                     else if self.is_member { "Каналы обновлены." }
                     else { "Для переписки нужно вступить в сообщество." });
                 self.render_idle_roster();
-                if self.is_member&&!self.settings_open&&!self.voice_page&&!self.search_open&&!nav_voice&&!nav_missing&&self.chat.is_none()&&
+                if self.is_member&&!self.settings_open&&!self.voice_page&&!self.search_open&&!self.social.visible()&&!nav_voice&&!nav_missing&&self.chat.is_none()&&
                     self.selected_channel.and_then(|i|self.channels.get(i)).is_some_and(|c|!c.voice) {
                     self.open_chat();
                 }
@@ -1444,7 +1504,7 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             let id=GetDlgCtrlID(lp as H);
             let context=RENDER_CONTEXT.with(|c|c.get());
             let c=theme::control_background(id,context);
-            let fg=if matches!(id,STATUS|CHAT_NOTE|VOICE_NOTE|CHANNEL_LABEL|VOICE_CHANNEL_LABEL|ROSTER_TITLE|SETTINGS_NOTE|LOGIN_HINT|CHAT_PROMPT|AUDIO_NOTE|VOICE_GAIN_TEXT|PERF_RAM|PERF_NET|ROOM_HINT|ROOM_QUERY_LABEL|GAME_NOTE){theme::MUTED}else{theme::TEXT};
+            let fg=if matches!(id,STATUS|CHAT_NOTE|VOICE_NOTE|CHANNEL_LABEL|VOICE_CHANNEL_LABEL|ROSTER_TITLE|SETTINGS_NOTE|LOGIN_HINT|CHAT_PROMPT|AUDIO_NOTE|VOICE_GAIN_TEXT|PERF_RAM|PERF_NET|ROOM_HINT|ROOM_QUERY_LABEL|GAME_NOTE|SOCIAL_LOOK_LABEL|SOCIAL_NOTE|SOCIAL_SELECTED_NOTE|PROFILE_USER|PROFILE_DISPLAY_LABEL|PROFILE_ABOUT_LABEL|DM_PRIVACY|DM_PROMPT){theme::MUTED}else{theme::TEXT};
             SetBkColor(wp,theme::rgb(c));SetTextColor(wp,theme::rgb(fg));SetDCBrushColor(wp,theme::rgb(c));
             return GetStockObject(18) as isize;
         }
@@ -1512,7 +1572,7 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
                     if msg==0x113 && wp==TIMER { a.tick(); }
                     else if msg==0x113 && wp==VOICE_TIMER { a.voice_tick(); }
                     else if msg==0x113 && wp==MEDIA_TIMER { a.media_tick(); }
-                    else if msg==0x113 && wp==PERF_TIMER { a.performance_tick(false); }
+                    else if msg==0x113 && wp==PERF_TIMER { a.performance_tick(false); a.social_tick(); }
                     else if msg==0x111 { a.command((wp & 0xffff) as i32,wp>>16); }
                 } }
             }); return 0;
@@ -2012,7 +2072,7 @@ mod approved_theme_render {
                 let button=matches!(id,LOGIN|REGISTER|LOGOUT|LOGOUT_ALL|REFRESH|FORGET|CREATE_GROUP|JOIN_GROUP|
                     CREATE_TEXT|CREATE_VOICE|OPEN_CHAT|CHAT_SEND|CHAT_BACK|CHAT_REFRESH|CHAT_NEW|SWITCH_SERVER|
                     PERF_GAME|ROOM_SEARCH|ROOM_OPEN|ROOM_CLOSE|VOICE_MIC|VOICE_DEAF|VOICE_LEAVE|VOICE_PEER_MUTE|VOICE_NAV|SETTINGS|RAIL_PLUS|
-                    AUDIO_TAB|AUDIO_ACCOUNT_TAB|AUDIO_RESCAN|MEDIA_NAV|MEDIA_STOP|MEDIA_CAMERA|MEDIA_SCREEN|MEDIA_PROFILE|MEDIA_PREVIEW|MEDIA_START|MEDIA_WATCH|MEDIA_REQUEST|MEDIA_ALLOW|MEDIA_DENY|MEDIA_REVOKE|MEDIA_VIEW_TOGGLE|MEDIA_DESKTOP_REQUEST);
+                    AUDIO_TAB|AUDIO_ACCOUNT_TAB|AUDIO_RESCAN|MEDIA_NAV|MEDIA_STOP|MEDIA_CAMERA|MEDIA_SCREEN|MEDIA_PROFILE|MEDIA_PREVIEW|MEDIA_START|MEDIA_WATCH|MEDIA_REQUEST|MEDIA_ALLOW|MEDIA_DENY|MEDIA_REVOKE|MEDIA_VIEW_TOGGLE|MEDIA_DESKTOP_REQUEST|SOCIAL_NAV|SOCIAL_CLOSE|SOCIAL_FRIENDS|SOCIAL_REQUESTS|SOCIAL_BLOCKED|SOCIAL_DMS|SOCIAL_ME|SOCIAL_FIND|SOCIAL_PRIMARY|SOCIAL_SECONDARY|SOCIAL_TERTIARY|SOCIAL_BLOCK_ACTION|PROFILE_SAVE|PROFILE_AVATAR|PROFILE_AVATAR_REMOVE|DM_OLDER|DM_REFRESH|DM_SEND);
                 // Simulate the WHITE COLOR_BTNFACE erasure of a real native
                 // button before its owner draw; every corner must be replaced.
                 if button{theme::raw_fill(mem,r,0xffffff);}
@@ -2161,6 +2221,75 @@ mod approved_theme_render {
                 assert!(PANEL.with(|p|p.borrow().is_none()));
             }
             TEST_DPI.with(|d|d.set(0));
+        }
+    }
+    #[test]
+    fn social_native_profile_friends_dm_at_all_dpi_and_voice_preserved(){
+        use crate::accounts::{Profile,Contact,Conversation,Relation,DmPage};
+        use social_ui::{Page,Filter,Dm,Request,SocialUpdate};
+        unsafe{
+            let output=std::env::var_os("TAKT_ACCOUNT_RENDER_DIR").map(std::path::PathBuf::from);
+            for (name,w,h,dpi,mode) in [
+                ("social-friends-100",1120,720,96,0),("social-profile-125",1120,720,120,1),
+                ("social-dm-150",1120,720,144,2),("social-requests-compact",780,560,96,3),
+                ("social-dm-readonly-compact",780,560,96,4),("social-profile-compact",780,560,96,1),
+            ]{
+                let hwnd=hidden(w,h,dpi);synthetic(true,false);
+                PANEL.with(|slot|{
+                    let mut a=slot.borrow_mut();let p=a.as_mut().unwrap();
+                    let key=p.voice.as_ref().unwrap().key;
+                    p.set(CHAT_INPUT,"Незаконченный текст сообщества");p.pending=true;
+                    p.command(SOCIAL_NAV,0);p.pending=false;
+                    let mine=Profile{user_id:1,username:"alex".into(),display_name:"Алексей".into(),about:"Играю с друзьями, люблю кооператив.".into(),has_avatar:true,avatar_version:1};
+                    let mira=Profile{user_id:2,username:"mira".into(),display_name:"Мира".into(),about:"Мирные игры и голосовые вечера".into(),has_avatar:true,avatar_version:1};
+                    let mut raw=vec![0;128*128*4];for (i,p) in raw.chunks_exact_mut(4).enumerate(){let x=i%128;let y=i/128;p.copy_from_slice(&[100+(x/2)as u8,60+(y/2)as u8,170,0]);}
+                    let avatar=std::sync::Arc::new(crate::screen::Frame::from_bgrx(128,128,raw.into_boxed_slice()).unwrap());
+                    p.social.own=Some(mine.clone());p.social.cache(1,1,Some(avatar.clone()));p.social.cache(2,1,Some(avatar));
+                    p.social.contacts=vec![Contact{profile:mira,relation:Relation::Friend},
+                        Contact{profile:Profile{user_id:3,username:"murad".into(),display_name:"Мурад".into(),about:"".into(),has_avatar:false,avatar_version:0},relation:Relation::Friend},
+                        Contact{profile:Profile::fallback(4,"leyla".into()),relation:Relation::Incoming},
+                        Contact{profile:Profile::fallback(5,"samir".into()),relation:Relation::Outgoing},
+                        Contact{profile:Profile::fallback(6,"test_blocked".into()),relation:Relation::Blocked}];
+                    p.social.conversations=vec![Conversation{user_id:2,username:"mira".into(),relation:Relation::Friend,can_send:true,has_messages:true,last_message_id:10,updated_at:4}];
+                    p.social.catalog_loaded=true;
+                    p.social.note="ЛС только для взаимных друзей.".into();
+                    match mode{
+                        0=>{p.social.page=Some(Page::Contacts(Filter::Friends));p.social.selected=Some(2);p.rebuild_social_list();},
+                        1=>{p.social.page=Some(Page::Profile(1));p.present_profile(mine);assert_eq!(p.read(PROFILE_DISPLAY),"Алексей");assert_eq!(p.read(PROFILE_ABOUT),"Играю с друзьями, люблю кооператив.");p.social.note="Фото 128×128 · локальный PNG/JPEG без метаданных.".into();},
+                        3=>{p.social.page=Some(Page::Contacts(Filter::Requests));p.social.selected=Some(4);p.rebuild_social_list();},
+                        _=>{
+                            p.social.page=Some(Page::Dm(2));
+                            p.social.dm=Some(Dm{peer:2,username:"mira".into(),display:"Мира".into(),can_send:false,loaded:false,more:false,messages:vec![]});
+                            let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                            let messages=vec![Message{id:8,sender_id:2,username:"mira".into(),text:"Привет! Сегодня играем?".into(),created_at:now-180},
+                                Message{id:9,sender_id:1,username:"alex".into(),text:"Конечно, буду через пять минут.".into(),created_at:now-120},
+                                Message{id:10,sender_id:2,username:"mira".into(),text:"Напиши, когда будешь готова 🎮".into(),created_at:now-60}];
+                            let page=DmPage{peer_id:2,can_send:mode==2,messages,has_more:true};
+                            p.social_reply(Request::DmPage(2,None),Ok(SocialUpdate::DmPage(page.clone(),None)));
+                            p.social_reply(Request::DmPage(2,None),Ok(SocialUpdate::DmPage(page,None)));
+                            assert_eq!(p.social.dm.as_ref().unwrap().messages.len(),3,"dedupe");
+                            p.set(DM_INPUT,if mode==2{"Уже подключаюсь!"}else{""});
+                        }
+                    }
+                    p.enable_controls();
+                    let visible=|id|GetWindowLongW(p.child(id),-16)&0x10000000!=0;
+                    assert!(visible(SOCIAL_NAV)&&visible(SOCIAL_CLOSE)&&visible(VOICE_MIC)&&visible(VOICE_LEAVE)&&visible(PERF_RAM)&&visible(PERF_NET));
+                    assert!(!visible(CHAT_HISTORY)&&!visible(CHAT_INPUT));
+                    assert_eq!(p.voice.as_ref().unwrap().key,key);
+                    assert_eq!(p.read(CHAT_INPUT),"Незаконченный текст сообщества");
+                    if mode==4{assert_eq!(GetWindowLongW(p.child(DM_SEND),-16)&0x08000000,0x08000000);}
+                    client_bounds(p);
+                });
+                let path=output.as_ref().map(|dir|dir.join(format!("{name}.bmp")));
+                bitmap(path.as_deref());
+                PANEL.with(|slot|{
+                    let mut a=slot.borrow_mut();let p=a.as_mut().unwrap();let key=p.voice.as_ref().unwrap().key;
+                    p.close_social();assert_eq!(p.voice.as_ref().unwrap().key,key);assert_eq!(p.read(CHAT_INPUT),"Незаконченный текст сообщества");
+                    p.clear_social();assert!(p.social.own.is_none()&&p.social.dm.is_none()&&p.social.contacts.is_empty());
+                });
+                DestroyWindow(hwnd);
+                assert!(PANEL.with(|p|p.borrow().is_none()));
+            }TEST_DPI.with(|d|d.set(0));
         }
     }
     #[test]

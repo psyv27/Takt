@@ -147,7 +147,7 @@ impl Panel{
         button(w,small,MEDIA_VIEW_TOGGLE,"Мой кадр",0,0,120);
     }
     pub(super) unsafe fn media_controls(&self,voicing:bool,voice_ready:bool){
-        let m=&self.media;let page=voicing&&m.page&&!self.settings_open&&!self.search_open;
+        let m=&self.media;let page=voicing&&m.page&&!self.settings_open&&!self.search_open&&!self.social.visible();
         self.show(MEDIA_NAV,voicing);self.enable(MEDIA_NAV,voice_ready);
         self.set(MEDIA_NAV,if page{"К чату"}else{"Видео / экран"});
         let capturing=m.preview.is_some()||m.publishing();
@@ -305,6 +305,7 @@ impl Panel{
         self.media.status="Остановка захвата…".into();self.sync_overlay();self.enable_controls();
     }
     unsafe fn open_media(&mut self){
+        self.close_social();
         if self.search_open{self.close_search();}
         if self.media.page{self.leave_media_page();self.voice_page=self.chat.is_none();self.enable_controls();return}
         let Some(v)=self.voice.as_ref().filter(|v|v.last.as_ref().is_some_and(|s|s.active&&s.ready))else{return};

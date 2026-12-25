@@ -107,6 +107,12 @@ gdip!{
     fn GdipBitmapLockBits(image:P,rect:*const Rect,flags:u32,format:i32,data:*mut BitmapData)->i32;
     fn GdipBitmapUnlockBits(image:P,data:*mut BitmapData)->i32;
     fn GdipDisposeImage(image:P)->i32;
+    fn GdipGetImageType(image:P,kind:*mut u32)->i32;
+    fn GdipGetImageGraphicsContext(image:P,out:*mut P)->i32;
+    fn GdipSetInterpolationMode(graphics:P,mode:i32)->i32;
+    fn GdipGraphicsClear(graphics:P,color:u32)->i32;
+    fn GdipDrawImageRectRectI(graphics:P,image:P,x:i32,y:i32,w:i32,h:i32,sx:i32,sy:i32,sw:i32,sh:i32,unit:i32,attrs:P,cb:usize,data:P)->i32;
+    fn GdipDeleteGraphics(graphics:P)->i32;
 }
 fn started()->bool{
     static TOKEN:OnceLock<usize>=OnceLock::new();
@@ -155,6 +161,40 @@ pub fn decode(bytes:&[u8],expected:(u32,u32))->Option<Frame>{
             Frame::from_bgrx(w,h,data.into_boxed_slice())
         }else{None};
         GdipBitmapUnlockBits(image.0,&mut bmp);result
+    }
+}
+/// Decode ONLY a bounded/preflighted user-selected local JPEG/PNG and draw
+/// a centered square directly into a fresh 128×128 32-bit bitmap. Source
+/// metadata, paths and original pixels never go into the emitted JPEG.
+pub fn crop_local_avatar(bytes:&[u8],expected:(u32,u32))->Option<Frame>{
+    let(w,h)=expected;
+    if bytes.len()>8*1024*1024||w==0||h==0||w>4096||h>4096||w.checked_mul(h)?>12_000_000||!started(){return None}
+    unsafe{
+        let stream=stream()?;let write:unsafe extern "system" fn(P,*const u8,u32,*mut u32)->i32=std::mem::transmute(method(stream.0,4));
+        let mut n=0;if write(stream.0,bytes.as_ptr(),bytes.len() as u32,&mut n)<0||n as usize!=bytes.len(){return None}
+        seek(stream.0,0)?;let mut p=null_mut();
+        if GdipLoadImageFromStream(stream.0,&mut p)!=0||p.is_null(){return None}let image=Image(p);
+        let(mut iw,mut ih,mut kind)=(0,0,0);
+        if GdipGetImageType(image.0,&mut kind)!=0||kind!=1||GdipGetImageWidth(image.0,&mut iw)!=0||GdipGetImageHeight(image.0,&mut ih)!=0||(iw,ih)!=expected{return None}
+        let mut output=null_mut();let side=128i32;
+        if GdipCreateBitmapFromScan0(side,side,0,RGB32,std::ptr::null(),&mut output)!=0||output.is_null(){return None}
+        let out=Image(output);let mut graphics=null_mut();
+        if GdipGetImageGraphicsContext(out.0,&mut graphics)!=0||graphics.is_null(){return None}
+        struct Graphics(P);impl Drop for Graphics{fn drop(&mut self){unsafe{GdipDeleteGraphics(self.0);}}}
+        let g=Graphics(graphics);
+        let crop=w.min(h);let sx=(w-crop)/2;let sy=(h-crop)/2;
+        if GdipSetInterpolationMode(g.0,7)!=0||GdipGraphicsClear(g.0,0xff222433)!=0||
+            GdipDrawImageRectRectI(g.0,image.0,0,0,side,side,sx as i32,sy as i32,crop as i32,crop as i32,2,null_mut(),0,null_mut())!=0{return None}
+        drop(g);
+        let rect=Rect{x:0,y:0,w:side,h:side};let mut bmp:BitmapData=std::mem::zeroed();
+        if GdipBitmapLockBits(out.0,&rect,1,RGB32,&mut bmp)!=0{return None}
+        let result=if bmp.w==128&&bmp.h==128&&!bmp.scan.is_null()&&(512..=1024).contains(&bmp.stride.unsigned_abs()){
+            let mut data=vec![0u8;128*128*4];
+            for y in 0..128usize{let src=slice::from_raw_parts(bmp.scan.cast::<u8>().offset(y as isize*bmp.stride as isize),512);
+                data[y*512..(y+1)*512].copy_from_slice(src);}
+            Frame::from_bgrx(128,128,data.into_boxed_slice())
+        }else{None};
+        GdipBitmapUnlockBits(out.0,&mut bmp);result
     }
 }
 pub fn fit(w:u32,h:u32,max_w:u32,max_h:u32)->Option<(u32,u32)>{

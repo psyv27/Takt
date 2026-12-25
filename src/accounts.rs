@@ -97,6 +97,7 @@ pub enum Error {
     Limited, ActionLimited, MessageLimited, HistoryLimited, Busy, InvalidInvite, AlreadyMember,
     LimitReached, InvalidMessage, Entropy, NonceConflict, MessageExpired, Other,
     VoiceTicket, VoiceBusy, VoiceLimited, VoiceUnavailable, UnsupportedMediaVersion,
+    ContactConflict, DmFull, LookupLimited, AvatarInvalid,
 }
 impl Error {
     pub fn message(self) -> &'static str {
@@ -130,6 +131,10 @@ impl Error {
             Self::VoiceLimited => "Превышен лимит голосового сервера. Повторите позже.",
             Self::UnsupportedMediaVersion => "Версия медиа не поддерживается.",
             Self::VoiceUnavailable => "Голосовой сервер пока недоступен.",
+            Self::ContactConflict => "Состояние дружбы изменилось. Обновите список.",
+            Self::DmFull => "Лимит личных сообщений достигнут. Старые сообщения сохранены.",
+            Self::LookupLimited => "Слишком много поисков. Повторите позже.",
+            Self::AvatarInvalid => "Не удалось подготовить аватар. Выберите PNG/JPEG до 8 МиБ.",
         }
     }
     fn from_response(status: u32, data: &Json) -> Self {
@@ -148,10 +153,13 @@ impl Error {
             (429, Some("action_limited")) => Self::ActionLimited,
             (429, Some("message_limited")) => Self::MessageLimited,
             (429, Some("history_limited")) => Self::HistoryLimited,
+            (429, Some("lookup_limited"|"contact_limited")) => Self::LookupLimited,
             (429, _) => Self::Limited,
             (503, _) => Self::Busy,
             (400, Some("invalid_invite")) => Self::InvalidInvite,
             (409, Some("already_member")) => Self::AlreadyMember,
+            (409, Some("contact_conflict")) => Self::ContactConflict,
+            (409, Some("dm_full")) => Self::DmFull,
             (409, Some("limit_reached")) => Self::LimitReached,
             (409, Some("nonce_conflict")) => Self::NonceConflict,
             (409, Some("message_expired")) => Self::MessageExpired,
@@ -194,7 +202,8 @@ fn unsupported_ticket_version(path:&str,body:Option<&str>,status:u32,json:&Json)
 struct Response { json: Json, cookie: Option<Secret> }
 
 fn request(origin: &Origin, path: &str, body: Option<&str>, cookie: Option<&Secret>, want_cookie: bool) -> Result<Response, Error> {
-    if body.is_some_and(|s| s.len() > 4096) { return Err(Error::InvalidRequest); }
+    let max_body=if path=="/api/profile/avatar"{social_api::AVATAR_BODY_LIMIT}else{4096};
+    if body.is_some_and(|s| s.len() > max_body) { return Err(Error::InvalidRequest); }
     unsafe {
         // WINHTTP_ACCESS_TYPE_NO_PROXY: use a direct connection rather than
         // auto-detecting/retaining proxy credentials. TLS uses system trust.
@@ -349,6 +358,7 @@ fn negotiate_ticket_from(mut version:u8,mut post:impl FnMut(&str)->Result<Json,E
 }
 pub const HISTORY_LIMIT: usize = 50;
 
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Message {
     pub id: u64,
     pub sender_id: u64,
@@ -541,6 +551,9 @@ impl Session {
         Ok(m)
     }
 }
+
+mod social_api;
+pub use social_api::{Profile,Contact,Relation,Lookup,Conversation,DmPage,ContactAction,username_lookup,profile_fields};
 
 #[cfg(test)]
 mod tests {
