@@ -16,7 +16,7 @@ function messageTime(seconds) {
 }
 let user, communities = [], selected, section, revision = 0, registration = false, toastTimer;
 let activeChat = null, currentCommunity = null, voiceView = null, audioUI = null;
-let roomSearch=null,communityDirectoryOpen=true;
+let roomSearch=null,communityDirectoryOpen=true; let social=null,selfProfile=null,profileEpoch=0;
 const roomCatalog=new Map(); // Names/IDs of authorized loaded rooms only, session memory.
 const chatDrafts = new Map(); // Bounded, memory-only; never localStorage/sessionStorage.
 
@@ -164,7 +164,7 @@ byId('switch-auth').onclick = () => authMode(!registration);
 
 function signOut(reason = '') {
   revision++;
-  closeRoomSearch();roomCatalog.clear();communityDirectoryOpen=true;
+  closeSocial();selfProfile=null;profileEpoch++;closeRoomSearch();roomCatalog.clear();communityDirectoryOpen=true;
   closeChat();
   chatDrafts.clear();
   clearTimeout(toastTimer);
@@ -194,6 +194,7 @@ function signIn(account) {
   byId('start').hidden = auth.hidden = true;
   panel.hidden = false;
   load();
+  void refreshSelfProfile(account.id,++profileEpoch);
 }
 
 byId('credentials').onsubmit = async event => {
@@ -384,12 +385,604 @@ function listFilter(list, label, placeholder) {
 
 function accountDialog() {
   dialog('Моя учётная запись',
-    row(avatar(user.username),textBlock(user.username,user.isOwner ? 'Владелец Takt' : 'Пользователь Takt')),
+    row(profileAvatar(selfProfile||user),textBlock(profileName(selfProfile||user),'@'+user.username)),
+    button('Редактировать профиль',showProfileSettings,'wide profile-edit-trigger','edit'),
+    button('Друзья и сообщения',()=>{modal.close();showFriends();},'wide','people'),
     button('Настройки звука',showAudioSettings,'wide','sound'),
     button('Выйти на этом устройстве',() => promptAction('Завершить сеанс?', 'Выйти','logout',{}),'wide','logout'),
     button('Выйти на всех устройствах',() => promptAction('Завершить все сеансы?', 'Выйти везде','logout-all',{},
       {description:'Вам потребуется снова войти в Takt на каждом устройстве.',danger:true}),'wide warning','logout'));
 }
+
+
+// Social data is scoped to the signed-in account and current screen only.
+// The server, never the visible relationship labels, authorizes every action.
+const contactRelations=new Set(['none','incoming','outgoing','friend','blocked']);
+const validId=n=>Number.isSafeInteger(n)&&n>0;
+const validHandle=s=>typeof s==='string'&&/^[A-Za-z0-9_]{3,32}$/.test(s);
+const boundedText=(s,max)=>typeof s==='string'&&[...s].length<=max;
+const profileName=p=>p?.displayName||p?.username||'Пользователь';
+function validProfile(p) {
+  return p&&validId(p.userId)&&validHandle(p.username)&&boundedText(p.displayName,64)&&boundedText(p.about,160)&&
+    typeof p.hasAvatar==='boolean'&&Number.isSafeInteger(p.avatarVersion)&&p.avatarVersion>=0;
+}
+function profileAvatar(p) {
+  const node=avatar(profileName(p));
+  if(validProfile(p)&&p.hasAvatar) {
+    const photo=el('img','profile-photo');
+    photo.alt='';photo.decoding='async';photo.loading='lazy';
+    photo.addEventListener('error',()=>photo.remove(),{once:true});
+    // ID only, never a user-controlled URL. Server authorizes this exact GET.
+    photo.src='/api/profiles/'+p.userId+'/avatar';
+    node.append(photo);
+  }
+  return node;
+}
+async function refreshSelfProfile(id,epoch) {
+  try {
+    const {profile}=await api('profile');
+    if(user?.id===id&&epoch===profileEpoch&&validProfile(profile)&&profile.userId===id) {selfProfile=profile;navigation();}
+  } catch(e) {if(user?.id===id&&epoch===profileEpoch&&e.status===401)signOut('Сессия истекла. Войдите снова.');}
+}
+function socialError(e) {
+  if(e.status===404)return 'Пользователь или раздел недоступен.';
+  if(e.status===403)return 'Доступ ограничен.';
+  if(e.status===429)return 'Слишком много запросов. Попробуйте позже.';
+  return e.message||'Не удалось выполнить запрос.';
+}
+function profileFieldError(name,about) {
+  const invalid=/[\x00-\x1f\x7f-\x9f\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}]/u;
+  if([...name].length>64||new TextEncoder().encode(name).length>256||[...about].length>160||new TextEncoder().encode(about).length>640)
+    return 'Имя — до 64, о себе — до 160 символов.';
+  if(invalid.test(name)||invalid.test(about))return 'В тексте есть недопустимые символы.';
+  return '';
+}
+// Preflight dimensions before asking the decoder to allocate memory. Accept
+// JPEG (baseline/progressive original) or PNG; the output is always a static
+// clean square JPEG from a fresh canvas, independent of source metadata.
+function avatarDimensions(b) {
+  const u=new Uint8Array(b),v=new DataView(b);
+  if(u.length>=24&&u[0]===137&&u[1]===80&&u[2]===78&&u[3]===71&&u[4]===13&&u[5]===10&&u[6]===26&&u[7]===10&&
+    v.getUint32(8)===13&&v.getUint32(12)===0x49484452)return [v.getUint32(16),v.getUint32(20)];
+  if(u.length<4||u[0]!==255||u[1]!==216)throw new Error('Выберите файл JPEG или PNG.');
+  for(let i=2;i+3<u.length;){
+    if(u[i++]!==255)break;while(i<u.length&&u[i]===255)i++;
+    const marker=u[i++];if(marker===0xda||marker===0xd9)break;
+    if(marker===0x01||(marker>=0xd0&&marker<=0xd7))continue;
+    if(i+2>u.length)break;const size=v.getUint16(i);
+    if(size<2||i+size>u.length)break;
+    if((marker===0xc0||marker===0xc1||marker===0xc2)&&size>=8)
+      return [v.getUint16(i+5),v.getUint16(i+3)];
+    i+=size;
+  }
+  throw new Error('Не удалось прочитать размеры изображения.');
+}
+function readAvatarData(file) {
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve(reader.result);
+    reader.onerror=()=>reject(new Error('Не удалось открыть файл.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function cleanAvatarJpeg(base64) {
+  const binary=atob(base64),bytes=Uint8Array.from(binary,c=>c.charCodeAt(0));
+  if(bytes.length<12||bytes.length>65536||bytes[0]!==255||bytes[1]!==216||bytes.at(-2)!==255||bytes.at(-1)!==217)return null;
+  let pos=2,out=binary.slice(0,2),sof=false,jfif=false;
+  while(pos<bytes.length-2){
+    const start=pos;if(bytes[pos++]!==255)return null;
+    while(bytes[pos]===255)pos++;
+    const marker=bytes[pos++];if(pos+2>bytes.length-2)return null;
+    const len=(bytes[pos]<<8)|bytes[pos+1],end=pos+len;if(len<2||end>bytes.length-2)return null;
+    if(marker===0xc0){
+      if(sof||len<11||bytes[pos+2]!==8||bytes[pos+3]!==0||bytes[pos+4]!==128||bytes[pos+5]!==0||bytes[pos+6]!==128)return null;
+      sof=true;
+    }
+    if(marker===0xda)return sof?out+binary.slice(start):null;
+    if(marker===0xe0&&len===16&&binary.slice(pos+2,pos+7)==='JFIF\x00'&&!jfif&&bytes[pos+14]===0&&bytes[pos+15]===0){
+      jfif=true;out+=binary.slice(start,end);
+    }else if([0xc0,0xc4,0xdb].includes(marker))out+=binary.slice(start,end);
+    else if(!((marker>=0xe0&&marker<=0xef)||marker===0xfe))return null;
+    pos=end;
+  }
+  return null;
+}
+
+async function encodeAvatar(file) {
+  if(!file||file.size<=0||file.size>4*1024*1024)throw new Error('Файл должен быть не больше 4 МБ.');
+  const data=await file.arrayBuffer(),[w,h]=avatarDimensions(data);
+  if(!w||!h||w>4096||h>4096||w*h>12*1024*1024)throw new Error('Размер изображения слишком большой (до 4096×4096 и 12 Мп).');
+  let source;
+  try {
+    if(typeof createImageBitmap==='function') {
+      try {source=await createImageBitmap(file);}catch {}
+    }
+    if(!source) {
+      // CSP allows data: images, not blob:. No object URL can linger.
+      const encoded=await readAvatarData(file);
+      if(typeof encoded!=='string'||!/^data:image\/(?:jpeg|png);base64,/i.test(encoded))throw new Error('Файл должен быть JPEG или PNG.');
+      source=new Image();source.src=encoded;
+      if(source.decode)await source.decode();
+      else await new Promise((resolve,reject)=>{source.onload=resolve;source.onerror=reject;});
+    }
+    const sw=source.naturalWidth||source.width,sh=source.naturalHeight||source.height;
+    if(!sw||!sh||sw>4096||sh>4096||sw*sh>12*1024*1024)throw new Error('Некорректный размер изображения.');
+    const canvas=document.createElement('canvas');canvas.width=canvas.height=128;
+    const ctx=canvas.getContext('2d',{alpha:false});
+    if(!ctx)throw new Error('Браузер не поддерживает обработку изображений.');
+    ctx.fillStyle='#27283a';ctx.fillRect(0,0,128,128);
+    const size=Math.min(sw,sh);
+    ctx.drawImage(source,(sw-size)/2,(sh-size)/2,size,size,0,0,128,128);
+    for(const q of [.88,.74,.60,.46,.35]) {
+      const url=canvas.toDataURL('image/jpeg',q);
+      if(!url.startsWith('data:image/jpeg;base64,'))break;
+      const cleaned=cleanAvatarJpeg(url.slice(23));
+      if(cleaned&&cleaned.length<=32768){const jpeg=btoa(cleaned);return {jpeg,url:'data:image/jpeg;base64,'+jpeg};}
+    }
+    throw new Error('Не удалось сохранить маленький аватар.');
+  } finally {
+    if(source?.close)source.close();
+    else if(source)source.removeAttribute('src');
+  }
+}
+async function showProfileSettings() {
+  if(!user)return;
+  const uid=user.id,root=el('div','profile-editor',el('p','loading','Загрузка профиля…'));
+  dialog('Мой профиль',root);
+  const alive=()=>user?.id===uid&&root.isConnected&&modal.open;
+  let p;
+  try {
+    ({profile:p}=await api('profile'));
+    if(!alive())return;
+    if(!validProfile(p)||p.userId!==uid)throw new Error('Некорректный профиль.');
+  }catch(e){if(alive()) {if(e.status===401)return signOut();root.replaceChildren(el('p','error',socialError(e)));}return;}
+  selfProfile=p;navigation();
+  const preview=el('div','profile-editor-avatar',profileAvatar(p));
+  const file=el('input','avatar-file');file.type='file';file.accept='image/jpeg,image/png';file.id='avatar-file';
+  const avatarStatus=el('p','hint');avatarStatus.id='avatar-status';avatarStatus.setAttribute('role','status');
+  const upload=button('Сохранить аватар',()=>saveAvatar(false),'primary avatar-save');
+  const remove=button('Убрать аватар',()=>saveAvatar(true),'warning avatar-remove');
+  upload.disabled=true;remove.disabled=!p.hasAvatar;
+  let encoded=null,fileEpoch=0,busy=false;
+  const lockClose=value=>{const b=modal.querySelector('.line .icon-button');if(b)b.disabled=value;};
+  const repaint=()=>{preview.replaceChildren(profileAvatar(p));remove.disabled=busy||!p.hasAvatar;};
+  file.onchange=async()=>{
+    if(busy||!alive())return;
+    const epoch=++fileEpoch;
+    encoded=null;upload.disabled=true;avatarStatus.textContent='';
+    const chosen=file.files?.[0];file.value='';
+    if(!chosen){repaint();return;}
+    avatarStatus.textContent='Обработка изображения…';
+    try {
+      const result=await encodeAvatar(chosen);
+      if(!alive()||epoch!==fileEpoch)return;
+      encoded=result.jpeg;
+      const img=el('img','avatar-local-preview');img.alt='Предпросмотр нового аватара';img.src=result.url;
+      preview.replaceChildren(img);avatarStatus.textContent='Предпросмотр. Фото будет отправлено только после сохранения.';
+      upload.disabled=false;
+    }catch(e){if(alive()&&epoch===fileEpoch){repaint();avatarStatus.textContent=e.message;}}
+  };
+  async function saveAvatar(clear) {
+    if(busy||!alive()||(!clear&&!encoded))return;
+    busy=true;++fileEpoch;file.disabled=upload.disabled=remove.disabled=true;
+    modal.setAttribute('aria-busy','true');lockClose(true);
+    try {
+      const {profile}=await api('profile/avatar',{jpeg:clear?null:encoded});
+      if(!alive())return;
+      if(!validProfile(profile)||profile.userId!==uid)throw new Error('Некорректный результат.');
+      p=selfProfile=profile;encoded=null;repaint();navigation();avatarStatus.textContent=clear?'Аватар удалён.':'Аватар сохранён.';
+    }catch(e){if(alive()){if(e.status===401)return signOut();avatarStatus.textContent=socialError(e);}}
+    finally {busy=false;if(alive())lockClose(false);modal.removeAttribute('aria-busy');if(alive()){file.disabled=false;upload.disabled=!encoded;remove.disabled=!p.hasAvatar;}}
+  }
+  const form=el('form','profile-form');
+  const name=el('input','');name.id='profile-display-name';name.maxLength=128;name.value=p.displayName;name.autocomplete='off';
+  const about=el('textarea','');about.id='profile-about';about.maxLength=320;about.rows=4;about.value=p.about;
+  const status=el('p','hint');status.id='profile-status';status.setAttribute('role','status');
+  const submit=el('button','primary profile-save','Сохранить профиль');submit.type='submit';
+  form.append(el('label','','Отображаемое имя',name),el('p','hint','До 64 символов. Пустое имя вернёт @username.'),
+    el('label','','О себе',about),el('p','hint','До 160 символов.'),status,submit);
+  form.onsubmit=async e=>{
+    e.preventDefault();if(busy||!alive()||submit.disabled)return;
+    const displayName=name.value.trim().normalize('NFC'),bio=about.value.trim().normalize('NFC'),problem=profileFieldError(displayName,bio);
+    if(problem){status.textContent=problem;return;}
+    busy=true;submit.disabled=name.disabled=about.disabled=file.disabled=upload.disabled=remove.disabled=true;modal.setAttribute('aria-busy','true');lockClose(true);
+    try {
+      const {profile}=await api('action',{action:'profile.update',displayName,about:bio});
+      if(!alive())return;
+      if(!validProfile(profile)||profile.userId!==uid)throw new Error('Некорректный ответ профиля.');
+      p=selfProfile=profile;name.value=p.displayName;about.value=p.about;identityName.textContent=profileName(p);navigation();
+      if(!encoded)repaint();status.textContent='Профиль сохранён.';
+    }catch(e){if(alive()){if(e.status===401)return signOut();status.textContent=socialError(e);}}
+    finally {busy=false;if(alive())lockClose(false);modal.removeAttribute('aria-busy');if(alive()){submit.disabled=name.disabled=about.disabled=file.disabled=false;upload.disabled=!encoded;remove.disabled=!p.hasAvatar;}}
+  };
+  const identityName=el('strong','',profileName(p));
+  root.replaceChildren(el('div','profile-hero',preview,el('div','profile-identity',identityName,
+    el('small','','@'+p.username),el('p','hint','Имя пользователя неизменно.'))),
+    el('section','profile-avatar-settings',el('label','','Фото профиля',file),el('p','hint','JPEG или PNG, до 4 МБ. Обрезка по центру, 128 × 128; метаданные удаляются.'),
+      avatarStatus,el('div','social-actions',upload,remove)),form);
+}
+function showContactProfile(s,peer) {
+  if(!currentSocial(s)||!validId(peer.userId))return;
+  const root=el('div','profile-editor',el('p','loading','Загрузка…'));
+  dialog('Профиль',root);s.profilePeer={id:peer.userId,root,relation:peer.relation};
+  const alive=()=>currentSocial(s)&&root.isConnected&&modal.open;
+  void (async()=>{
+    try {
+      const {profile:p}=await api('profiles/'+peer.userId);
+      if(!alive())return;
+      if(!validProfile(p)||p.userId!==peer.userId)throw new Error('Некорректный профиль.');
+      root.replaceChildren(el('div','profile-hero',profileAvatar(p),el('div','profile-identity',el('strong','',profileName(p)),el('small','','@'+p.username))),
+        p.about?el('p','profile-about',p.about):el('p','hint','Нет описания.'));
+    }catch(e){if(alive()){if(e.status===401)return signOut();root.replaceChildren(el('p','error',socialError(e)));}}
+  })();
+}
+
+
+function currentSocial(s){return social===s&&user?.id===s.accountId;}
+function currentDM(d){return d&&currentSocial(d.social)&&d.social.dm===d;}
+function closeDM(s) {
+  const d=s?.dm;if(!d)return;
+  s.dm=null;clearTimeout(d.timer);d.controller?.abort();d.sendController?.abort();
+  if(history.state?.taktDm)history.replaceState(null,'');
+  d.messages.clear();d.input.value='';d.attempt=null;d.peerProfile=null;d.log.replaceChildren();
+  content.classList.remove('chat','dm-chat');
+}
+function closeSocial() {
+  const s=social;if(!s)return;
+  social=null;closeDM(s);clearTimeout(s.timer);s.controller?.abort();s.lookupController?.abort();
+  s.contacts=[];s.conversations=[];s.lookup=null;s.root?.replaceChildren();
+  content.classList.remove('social-view');
+}
+function validContact(c) {return validProfile(c)&&contactRelations.has(c.relation)&&c.relation!=='none';}
+function validLookup(c) {return c&&validId(c.userId)&&validHandle(c.username)&&contactRelations.has(c.relation);}
+function validConversation(c) {
+  return validLookup(c)&&typeof c.canSend==='boolean'&&typeof c.hasMessages==='boolean'&&
+    Number.isSafeInteger(c.lastMessageId)&&c.lastMessageId>=0&&Number.isSafeInteger(c.updatedAt)&&c.updatedAt>=0&&c.updatedAt<8640000000000&&
+    (!c.canSend||c.relation==='friend')&&c.hasMessages===(c.lastMessageId>0);
+}
+const relationName={none:'Нет связи',incoming:'Входящий запрос',outgoing:'Исходящий запрос',friend:'Друг',blocked:'Заблокирован'};
+function showFriends() {
+  if(!user)return;
+  if(modal.open)modal.close();
+  closeSocial();revision++;closeChat();voiceView=null;media.setViewVisible(false);
+  drawer.close();content.classList.remove('voice-room','chat');
+  content.classList.add('social-view');
+  const s={accountId:user.id,contacts:[],conversations:[],lookup:null,dm:null,timer:null,controller:null,lookupController:null,
+    loaded:false,busy:false,hash:null,retryAt:0};
+  social=s;
+  const root=el('section','social-shell');s.root=root;
+  const status=el('p','hint social-status','Загрузка друзей…');status.id='friends-status';status.setAttribute('role','status');s.status=status;
+  const refresh=button('Обновить друзей',()=>refreshSocial(s,true),'icon-button friends-refresh','refresh');s.refresh=refresh;
+  const list=el('div','social-lists');s.list=list;
+  const form=el('form','friend-lookup-form');
+  const query=el('input','');query.id='friend-username';query.placeholder='@username';query.autocomplete='off';query.autocapitalize='none';query.spellcheck=false;query.maxLength=33;query.required=true;
+  const find=el('button','primary friend-lookup','Найти');find.type='submit';
+  const found=el('div','friend-lookup-result');found.id='friend-lookup-result';found.setAttribute('aria-live','polite');s.found=found;
+  form.append(el('label','','Добавить друга по точному @username',query),el('div','friend-lookup-actions',find));
+  form.onsubmit=e=>{e.preventDefault();void lookupFriend(s,query,find);};
+  query.oninput=()=>{s.lookup=null;s.lookupController?.abort();found.replaceChildren();};
+  root.append(el('div','line social-heading',el('div','',el('small','eyebrow','ВАШИ КОНТАКТЫ'),el('h1','','Друзья и сообщения')),refresh),
+    el('p','scope','Ищите друзей по точному имени пользователя. Личное сообщение можно отправить только после взаимного принятия запроса.'),
+    el('section','social-card friend-add-card',el('h2','','Новый друг'),form,found),status,list);
+  content.replaceChildren(root);content.focus({preventScroll:true});navigation();
+  void refreshSocial(s,true);
+}
+async function lookupFriend(s,input,find) {
+  if(!currentSocial(s)||s.dm||s.lookupController||s.busy)return;
+  const name=input.value.trim().replace(/^@/,'');
+  if(!validHandle(name)){s.found.replaceChildren(el('p','error','Введите точное имя: 3–32 латинские буквы, цифры или _.'));return;}
+  const controller=new AbortController();s.lookupController=controller;
+  s.lookup=null;s.found.replaceChildren(el('p','hint','Поиск…'));find.disabled=true;
+  try {
+    const {contact}=await api('contacts/lookup',{username:input.value.trim()},controller.signal);
+    if(!currentSocial(s)||controller.signal.aborted||s.dm)return;
+    if(!validLookup(contact)||contact.userId===s.accountId)throw new Error('Пользователь недоступен.');
+    s.lookup=contact;renderLookup(s);
+  }catch(e){if(currentSocial(s)&&!controller.signal.aborted&&!s.dm){
+    if(e.status===401)return signOut('Сессия истекла. Войдите снова.');
+    s.found.replaceChildren(el('p','error',e.status===404?'Пользователь не найден или недоступен.':socialError(e)));
+  }}finally {if(s.lookupController===controller)s.lookupController=null;find.disabled=false;}
+}
+function personRow(peer) {
+  const body=el('div','social-person-label',el('strong','',profileName(peer)),el('small','','@'+peer.username));
+  if(peer.about)body.append(el('p','social-bio',peer.about));
+  return el('div','social-person',profileAvatar(peer),body);
+}
+function contactActionButton(s,c,label,action,style='',confirmation='') {
+  return button(label,()=>{
+    const data=['contact.request','contact.block'].includes(action)?{username:c.username}:{userId:c.userId};
+    if(confirmation)confirmSocialAction(s,label,confirmation,action,data);
+    else void mutateContact(s,action,data);
+  },style);
+}
+function contactActions(s,c,{lookup=false}={}) {
+  const actions=el('div','social-actions');
+  const add=(...args)=>actions.append(contactActionButton(s,c,...args));
+  if(c.relation==='none')add('Отправить запрос','contact.request','primary friend-request');
+  if(c.relation==='incoming'){add('Принять','contact.accept','primary contact-accept');add('Отклонить','contact.decline','contact-decline');}
+  if(c.relation==='outgoing')add('Отменить запрос','contact.cancel','contact-cancel');
+  if(c.relation==='friend'){
+    actions.append(button('Написать',()=>showDM(s,c),'primary dm-open','send'));
+    if(!lookup)actions.append(button('Профиль',()=>showContactProfile(s,c),'contact-profile'));
+    add('Удалить из друзей','contact.remove','warning contact-remove','Переписка сохранится, но новые сообщения будут недоступны до нового взаимного запроса.');
+  }
+  if(c.relation==='blocked')add('Разблокировать','contact.unblock','contact-unblock');
+  else add('Заблокировать','contact.block','warning contact-block','Запросы и новые личные сообщения между вами будут недоступны. Старая переписка сохранится только для участников.');
+  return actions;
+}
+function renderLookup(s) {
+  if(!currentSocial(s)||!s.lookup||s.dm)return;
+  // Only the minimal exact lookup result; richer profile is separately scoped.
+  const c=s.lookup;
+  s.found.replaceChildren(el('div','social-lookup-card',personRow(c),el('p','hint',relationName[c.relation]),contactActions(s,c,{lookup:true})));
+}
+function confirmSocialAction(s,label,description,action,data) {
+  if(!currentSocial(s)||s.busy)return;
+  const status=el('p','error');status.setAttribute('role','alert');
+  const cancel=button('Отмена',()=>modal.close());
+  const confirm=button(label,async()=>{
+    if(!currentSocial(s)||s.busy)return;
+    confirm.disabled=cancel.disabled=true;modal.setAttribute('aria-busy','true');
+    try {if(await mutateContact(s,action,data,status))modal.close();}
+    finally {modal.removeAttribute('aria-busy');confirm.disabled=cancel.disabled=false;}
+  },'danger social-confirm');
+  dialog(label,el('p','description',description),status,el('div','actions',cancel,confirm));cancel.focus();
+}
+async function mutateContact(s,action,data,status=s.status) {
+  if(!currentSocial(s)||s.busy)return false;
+  s.busy=true;status.textContent='Выполнение…';
+  try {
+    const result=await api('action',{action,...data});
+    if(!currentSocial(s))return false;
+    if(result.ok!==true)throw new Error('Не удалось подтвердить действие.');
+    // Never keep richer stale profile details after a relationship mutation.
+    s.lookup=null;s.found.replaceChildren();s.hash=null;s.contacts=[];s.conversations=[];s.list.replaceChildren();
+    s.status.textContent='Готово. Обновление списка…';
+    s.controller?.abort();
+    return true;
+  }catch(e){if(currentSocial(s)){
+    if(e.status===401){signOut('Сессия истекла. Войдите снова.');return false;}
+    status.textContent=socialError(e);
+  }return false;}finally {s.busy=false;if(currentSocial(s)&&!s.dm)void refreshSocial(s,true);}
+}
+function renderFriendLists(s) {
+  if(!currentSocial(s)||s.dm)return;
+  const groups=[['friend','Мои друзья'],['incoming','Входящие запросы'],['outgoing','Исходящие запросы'],['blocked','Заблокированные']];
+  const nodes=[];
+  for(const [relation,label] of groups) {
+    const contacts=s.contacts.filter(c=>c.relation===relation);
+    const section=el('section','social-card contacts-group',el('h2','',label+' · '+contacts.length));
+    section.dataset.relation=relation;
+    if(!contacts.length)section.append(empty(relation==='friend'?'Пока нет друзей.':'Список пуст.'));
+    for(const c of contacts){
+      const item=el('article','contact-card',personRow(c),contactActions(s,c));
+      item.dataset.contactId=String(c.userId);item.dataset.relation=relation;section.append(item);
+    }
+    nodes.push(section);
+  }
+  const conv=el('section','social-card conversations-group',el('h2','','Личные сообщения · '+s.conversations.length));
+  if(!s.conversations.length)conv.append(empty('Нет переписок.'));
+  for(const c of s.conversations){
+    const p=s.contacts.find(x=>x.userId===c.userId&&x.relation==='friend')||c;
+    const caption=c.hasMessages?'Последнее сообщение · '+date(c.updatedAt):'Новая переписка';
+    const entry=button(el('div','social-conversation-info',personRow(p),el('small','',caption+(c.canSend?'':' · Только чтение'))),
+      ()=>showDM(s,p),'dm-conversation');
+    entry.dataset.peerId=String(c.userId);conv.append(entry);
+  }
+  s.list.replaceChildren(conv,...nodes);
+}
+function scheduleSocial(s,delay=10000) {
+  clearTimeout(s.timer);
+  if(currentSocial(s)&&!s.dm&&!document.hidden)s.timer=setTimeout(()=>refreshSocial(s),Math.max(delay,s.retryAt-Date.now()));
+}
+async function refreshSocial(s,explicit=false) {
+  if(!currentSocial(s)||s.dm||document.hidden||s.busy)return;
+  if(s.controller){if(explicit&&s.controller.signal.aborted)scheduleSocial(s,250);return;}
+  if(Date.now()<s.retryAt)return scheduleSocial(s,0);
+  clearTimeout(s.timer);
+  const controller=new AbortController();s.controller=controller;s.refresh.disabled=true;
+  try {
+    const [{contacts},{conversations}]=await Promise.all([api('contacts',null,controller.signal),api('dms',null,controller.signal)]);
+    if(!currentSocial(s)||controller.signal.aborted||s.dm)return;
+    if(!Array.isArray(contacts)||contacts.length>200||!contacts.every(validContact)||new Set(contacts.map(p=>p.userId)).size!==contacts.length||
+      !Array.isArray(conversations)||conversations.length>300||!conversations.every(validConversation)||new Set(conversations.map(p=>p.userId)).size!==conversations.length)
+      throw new Error('Не удалось проверить список контактов.');
+    const hash=JSON.stringify([contacts,conversations]);
+    s.contacts=contacts;s.conversations=conversations;
+    if(s.hash!==hash){s.hash=hash;renderFriendLists(s);}
+    if(s.lookup){const p=contacts.find(c=>c.userId===s.lookup.userId);if((p?.relation||'none')!==s.lookup.relation){s.lookup=null;s.found.replaceChildren();}}
+    if(s.profilePeer?.root.isConnected&&modal.open&&(contacts.find(c=>c.userId===s.profilePeer.id)?.relation||'none')!==s.profilePeer.relation){modal.close();s.profilePeer=null;}
+    s.loaded=true;s.retryAt=0;s.status.textContent='Контакты обновлены.';
+  }catch(e){
+    if(!currentSocial(s)||controller.signal.aborted||s.dm)return;
+    if(e.status===401)return signOut('Сессия истекла. Войдите снова.');
+    s.contacts=[];s.conversations=[];s.lookup=null;s.found.replaceChildren();s.list.replaceChildren();s.hash=null;
+    if(s.profilePeer?.root.isConnected&&modal.open){modal.close();s.profilePeer=null;}
+    s.status.textContent=e.status===404?'На этом сервере пока нет раздела друзей.':socialError(e);
+    s.retryAt=Date.now()+1000*(e.status===429?Math.max(60,e.retryAfter||0):30);
+  }finally {
+    if(s.controller===controller)s.controller=null;
+    if(currentSocial(s)&&!s.dm){s.refresh.disabled=false;scheduleSocial(s,controller.signal.aborted?0:10000);}
+  }
+}
+
+
+function showDM(s,peer) {
+  if(!currentSocial(s)||!validLookup(peer)||peer.userId===s.accountId)return;
+  if(peer.relation!=='friend'&&!s.conversations.some(c=>c.userId===peer.userId))return;
+  closeDM(s);clearTimeout(s.timer);s.controller?.abort();s.lookupController?.abort();
+  const d={social:s,peerId:peer.userId,peerName:peer.username,peerProfile:validProfile(peer)?peer:null,
+    messages:new Map(),loaded:false,canSend:false,hasOlder:false,denied:false,timer:null,controller:null,
+    sendController:null,sending:false,attempt:null,blockedAttempt:false,lastPoll:0,retryAt:0,failures:0};
+  s.dm=d;s.lookup=null;s.contacts=[];s.conversations=[];s.list.replaceChildren();s.found.replaceChildren();
+  if(!history.state?.taktDm)history.pushState({taktDm:true},'');
+  const back=button('К друзьям',()=>showFriends(),'chat-back dm-back');
+  const refresh=button('Обновить переписку',()=>refreshDM(d),'icon-button dm-refresh','refresh');d.refresh=refresh;
+  const title=el('div','chat-title dm-title',profileAvatar(d.peerProfile||peer),el('div','',el('small','eyebrow','ЛИЧНЫЕ СООБЩЕНИЯ'),el('h1','room-title',profileName(d.peerProfile||peer)),el('small','dm-handle','@'+peer.username)));
+  d.title=title;
+  const log=el('div','chat-log dm-log');log.id='dm-log';log.tabIndex=0;log.setAttribute('role','log');log.setAttribute('aria-live','polite');
+  const older=button('Загрузить предыдущие',()=>refreshDM(d,true),'dm-older');older.hidden=true;d.older=older;
+  const entries=el('div','dm-entries',empty('Загрузка сообщений…'));d.entries=entries;d.log=log;
+  log.append(older,entries);
+  const status=el('p','hint chat-poll-status dm-status','Проверка доступа…');status.id='dm-status';status.setAttribute('role','status');d.status=status;
+  const form=el('form','chat-form dm-form');d.form=form;
+  const input=el('textarea','');input.id='dm-message';input.rows=2;input.maxLength=1000;input.placeholder='Сообщение для @'+peer.username;input.autocomplete='off';d.input=input;
+  const label=el('label','','Личное сообщение');label.htmlFor=input.id;
+  const count=el('p','hint');count.id='dm-count';d.count=count;
+  const send=el('button','primary send-message dm-send',el('span','send-label','Отправить'),icon('send'));send.type='submit';d.send=send;
+  const sendStatus=el('p','hint chat-send-status');sendStatus.id='dm-send-status';sendStatus.setAttribute('role','status');d.sendStatus=sendStatus;
+  input.setAttribute('aria-describedby','dm-count dm-send-status dm-status');
+  form.append(label,el('div','composer',input,send),el('div','chat-actions',count,sendStatus));
+  form.onsubmit=e=>{e.preventDefault();void sendDM(d);};
+  input.oninput=()=>{if(d.attempt&&d.attempt.text!==input.value){d.attempt=null;d.blockedAttempt=false;sendStatus.textContent='';}syncDMForm(d);};
+  input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&!e.isComposing){e.preventDefault();if(!send.disabled)form.requestSubmit();}};
+  content.classList.remove('social-view');content.classList.add('chat','dm-chat');
+  content.replaceChildren(el('div','line chat-heading',title,el('div','chat-header-actions',back,refresh)),
+    el('div','chat-privacy',icon('shield'),el('p','','Только участники переписки могут её читать. TLS защищает передачу; сообщения хранятся на сервере, это не сквозное шифрование.')),
+    log,status,form);
+  syncDMForm(d);
+  content.focus({preventScroll:true});navigation();
+  void refreshDM(d);
+}
+function syncDMForm(d) {
+  if(!currentDM(d))return;
+  const text=d.input.value.replace(/\r\n/g,'\n'),problem=textError(text);
+  const enabled=d.canSend&&!document.hidden&&!d.denied;
+  d.input.disabled=!enabled||d.sending;
+  d.send.disabled=!enabled||d.sending||Boolean(problem)||d.blockedAttempt;
+  d.count.textContent=[...text].length+'/500'+(text&&problem?' · '+problem:'');
+  d.count.classList.toggle('invalid',Boolean(text&&problem));
+  d.input.setAttribute('aria-invalid',String(Boolean(text&&problem)));
+  const label=d.sending?'Отправляется…':d.attempt?.text===text?'Повторить отправку':'Отправить';
+  d.send.replaceChildren(el('span','send-label',label),icon('send'));
+  d.send.setAttribute('aria-label',label);d.send.title=label;
+  d.form.setAttribute('aria-busy',String(d.sending));
+}
+function safeDMMessage(d,m){return validMessage(m)&&[d.peerId,d.social.accountId].includes(m.senderId)&&validHandle(m.username);}
+function paintDM(d,forceBottom=false) {
+  if(!currentDM(d)||d.denied)return;
+  const atBottom=!d.loaded||d.log.scrollHeight-d.log.scrollTop-d.log.clientHeight<55;
+  const first=[...d.entries.children].find(n=>n.getBoundingClientRect().bottom>d.log.getBoundingClientRect().top);
+  const anchorId=first?.dataset.messageId,anchorTop=first?.getBoundingClientRect().top;
+  const ids=[...d.messages.keys()].sort((a,b)=>a-b),existing=new Map([...d.entries.children].map(n=>[Number(n.dataset.messageId),n]));
+  for(const [id,node] of existing)if(!d.messages.has(id))node.remove();
+  d.entries.querySelector('.empty')?.remove();
+  for(const id of ids){
+    if(existing.has(id))continue;
+    const m=d.messages.get(id),body=el('p','message-text',m.text);body.dir='auto';
+    const time=el('time','message-time',messageTime(m.createdAt));time.dateTime=new Date(m.createdAt*1000).toISOString();time.title=date(m.createdAt);
+    const item=el('article','message',avatar(m.username),el('div','message-content',el('div','message-meta',el('strong','','@'+m.username),time),body));
+    item.dataset.messageId=String(id);item.dataset.tone=item.querySelector('.avatar').dataset.tone;
+    if(m.senderId===d.social.accountId)item.classList.add('own');
+    const after=[...d.entries.children].find(n=>Number(n.dataset.messageId)>id);
+    d.entries.insertBefore(item,after||null);
+  }
+  if(!ids.length)d.entries.append(empty('Пока нет сообщений. Начните разговор.'));
+  d.older.hidden=!d.hasOlder||ids.length>=500;d.older.disabled=Boolean(d.controller);
+  if(forceBottom||atBottom)d.log.scrollTop=d.log.scrollHeight;
+  else if(anchorId){const anchor=[...d.entries.children].find(n=>n.dataset.messageId===anchorId);if(anchor)d.log.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;}
+  d.loaded=true;
+}
+function clearDMAccess(d,denied=false) {
+  if(!currentDM(d))return;
+  d.canSend=false;d.sendController?.abort();d.input.value='';d.attempt=null;d.blockedAttempt=false;d.sendStatus.replaceChildren();
+  // A nonfriend/history-only response may still grant access to old messages,
+  // not to their private current profile fields or avatar.
+  if(d.peerProfile){d.peerProfile=null;d.title.replaceChildren(avatar(d.peerName),
+    el('div','',el('small','eyebrow','ЛИЧНЫЕ СООБЩЕНИЯ'),el('h1','room-title','@'+d.peerName)));}
+  if(denied){
+    d.denied=true;clearTimeout(d.timer);d.controller?.abort();d.sendController?.abort();
+    d.messages.clear();d.entries.replaceChildren(empty('Переписка недоступна.'));d.older.hidden=true;
+    d.status.textContent='Доступ к переписке ограничен.';d.form.hidden=true;d.refresh.disabled=true;
+  }else d.sendStatus.textContent='Только чтение. Для новых сообщений нужен взаимный статус друзей.';
+  syncDMForm(d);
+}
+function scheduleDM(d,delay=5000) {
+  clearTimeout(d.timer);
+  if(currentDM(d)&&!d.denied&&!document.hidden)d.timer=setTimeout(()=>refreshDM(d),Math.max(delay,d.retryAt-Date.now(),d.lastPoll+2000-Date.now()));
+}
+async function refreshDM(d,older=false) {
+  if(!currentDM(d)||d.denied||document.hidden||d.controller)return;
+  if(Date.now()<d.retryAt)return scheduleDM(d,0);
+  if(!older&&Date.now()<d.lastPoll+2000)return scheduleDM(d,0);
+  const ids=[...d.messages.keys()].sort((a,b)=>a-b);
+  if(older&&(!ids.length||!d.hasOlder||ids.length>=500))return;
+  clearTimeout(d.timer);const controller=new AbortController();d.controller=controller;
+  if(!older)d.lastPoll=Date.now();
+  d.refresh.disabled=d.older.disabled=true;
+  try{
+    const path='dms/'+d.peerId+'/messages'+(older?'/before/'+ids[0]:'');
+    const data=await api(path,null,controller.signal);
+    if(!currentDM(d)||controller.signal.aborted||document.hidden)return;
+    if(data.peerId!==d.peerId||typeof data.canSend!=='boolean'||typeof data.hasMore!=='boolean'||!Array.isArray(data.messages)||data.messages.length>50||
+      !data.messages.every((m,i,a)=>safeDMMessage(d,m)&&(!i||a[i-1].id<m.id)&&(!older||m.id<ids[0])))throw new Error('Не удалось проверить историю сообщений.');
+    if(!d.loaded||older)d.hasOlder=data.hasMore;
+    else if(data.hasMore&&d.messages.size<=50)d.hasOlder=true;
+    for(const m of data.messages)d.messages.set(m.id,m);
+    // Keep at most 500 rendered messages. Explicit earlier pages can reach
+    // older history again after opening the conversation afresh.
+    const merged=[...d.messages.keys()].sort((a,b)=>a-b);
+    if(merged.length>500){
+      const drop=merged.slice(0,merged.length-500);
+      for(const id of drop)d.messages.delete(id);
+      d.hasOlder=true;
+    }
+    d.canSend=data.canSend;d.failures=0;d.retryAt=0;
+    if(!data.canSend)clearDMAccess(d);
+    else if(d.sendStatus.textContent.startsWith('Только чтение.'))d.sendStatus.replaceChildren();
+    paintDM(d);
+    d.status.textContent=(data.canSend?'Переписка обновлена.':'Только чтение: сейчас вы не друзья.')+
+      (d.messages.size>=500&&d.hasOlder?' Показано до 500 сообщений за один просмотр.':'');
+    syncDMForm(d);
+  }catch(e){
+    if(!currentDM(d)||controller.signal.aborted)return;
+    if(e.status===401)return signOut('Сессия истекла. Войдите снова.');
+    if(e.status===403||e.status===404)return clearDMAccess(d,true);
+    d.canSend=false;syncDMForm(d);
+    const wait=e.status===429?Math.max(60,e.retryAfter||0):Math.min(30,5*2**Math.min(3,d.failures++));
+    d.retryAt=Date.now()+wait*1000;d.status.textContent='Не удалось проверить доступ. Повтор через '+wait+' сек.';
+  }finally {
+    if(d.controller===controller)d.controller=null;
+    if(currentDM(d)&&!d.denied){d.refresh.disabled=d.older.disabled=false;scheduleDM(d,controller.signal.aborted?0:5000);}
+  }
+}
+async function sendDM(d) {
+  if(!currentDM(d)||d.denied||!d.canSend||d.sending||document.hidden||d.blockedAttempt)return;
+  const text=d.input.value.replace(/\r\n/g,'\n');
+  if(textError(text))return;
+  if(d.attempt?.text!==text)d.attempt={text,nonce:[...crypto.getRandomValues(new Uint8Array(16))].map(n=>n.toString(16).padStart(2,'0')).join('')};
+  const attempt=d.attempt,controller=new AbortController();d.sendController=controller;d.sending=true;d.sendStatus.replaceChildren();syncDMForm(d);
+  try{
+    const result=await api('action',{action:'dm.send',userId:d.peerId,text,clientNonce:attempt.nonce},controller.signal);
+    if(!currentDM(d)||d.denied||controller.signal.aborted)return;
+    if(result.peerId!==d.peerId||!safeDMMessage(d,result.message)||result.message.senderId!==d.social.accountId||result.message.text!==text)throw new Error('Не удалось подтвердить отправку.');
+    d.attempt=null;d.input.value='';d.sendStatus.textContent='Сообщение сохранено сервером.';
+    d.messages.set(result.message.id,result.message);
+    if(d.messages.size>500){d.messages.delete(Math.min(...d.messages.keys()));d.hasOlder=true;}
+    paintDM(d,true);d.controller?.abort();scheduleDM(d,0);
+  }catch(e){
+    if(!currentDM(d)||d.denied||controller.signal.aborted)return;
+    if(e.status===401)return signOut('Сессия истекла. Войдите снова.');
+    if(e.status===403||e.status===404){clearDMAccess(d);d.status.textContent='Отправка недоступна. Проверяем доступ…';d.controller?.abort();scheduleDM(d,0);return;}
+    if(e.status===409&&['dm_full','nonce_conflict','message_expired'].includes(e.code)){
+      d.blockedAttempt=true;d.sendStatus.textContent=e.code==='dm_full'?'Лимит хранения личных сообщений достигнут; старые сообщения сохранены.':socialError(e);
+    }else if([400,413,415].includes(e.status)){d.attempt=null;d.sendStatus.textContent=socialError(e);}
+    else d.sendStatus.textContent=socialError(e)+' Повторите ту же отправку, чтобы исключить дублирование.';
+  }finally {
+    d.sending=false;if(d.sendController===controller)d.sendController=null;
+    if(currentDM(d))syncDMForm(d);
+  }
+}
+document.addEventListener('visibilitychange',()=>{
+  const s=social;if(!s)return;
+  if(document.hidden){
+    clearTimeout(s.timer);s.controller?.abort();s.lookupController?.abort();
+    if(s.dm){clearTimeout(s.dm.timer);s.dm.controller?.abort();s.dm.canSend=false;syncDMForm(s.dm);}
+  }else if(s.dm) {s.dm.lastPoll=0;void refreshDM(s.dm);}
+  else void refreshSocial(s,true);
+});
+window.addEventListener('popstate',()=>{if(social?.dm)showFriends();});
 
 // Room lookup is a session-local view of verified memberships and room
 // metadata already loaded through the normal selected-community API.
@@ -551,6 +1144,7 @@ async function selectRoomSearch(s,entry) {
 }
 function openVoicePreview(c,ch) {
   if(ch.kind!=='voice'||!memberCommunities([c]).length||!c.members.some(m=>m.id===user.id))return;
+  closeSocial();
   const call=voice.snapshot(),video=media.snapshot().target;
   if(call&&(call.communityId!==c.id||call.channelId!==ch.id))voice.leave();
   if(video&&(video.communityId!==c.id||video.channelId!==ch.id))media.disconnect();
@@ -605,7 +1199,7 @@ function navigation() {
   const previousMenu=nav.querySelector('.channel-scroll'),priorKey=previousMenu?.dataset.communityKey,priorScroll=previousMenu?.scrollTop||0;
   const rail = el('div','server-rail',
     railButton('Сообщества',() => load(selected,'channels'),icon('wave'),'rail-home'),
-    el('div','rail-divider'));
+    railButton('Друзья и личные сообщения',showFriends,icon('people'),'rail-friends'),el('div','rail-divider'));
   rail.setAttribute('role','group');
   rail.setAttribute('aria-label','Список сообществ');
   for (const c of communities) {
@@ -617,11 +1211,13 @@ function navigation() {
     railButton('Вступить по коду',join,icon('link'),'rail-add'));
 
   const c = currentCommunity?.id === selected && !administration() ? currentCommunity : null;
-  const title = administration() ? 'Администрирование' : c?.name || communities.find(x => x.id === selected)?.name || 'Сообщества';
+  const title = social ? 'Друзья и сообщения' : administration() ? 'Администрирование' : c?.name || communities.find(x => x.id === selected)?.name || 'Сообщества';
   const pane = el('div','channel-pane');
   const headingName=el('h2','room-title',title);headingName.title=title;
   pane.append(el('div','community-heading',headingName),
-    el('div','room-search-bar',button('Комнаты / поиск',showRoomSearch,'room-search-trigger','search')));
+    el('div','room-search-bar',button('Комнаты / поиск',showRoomSearch,'room-search-trigger','search')),
+    el('div','friends-nav-wrap',button('Друзья и сообщения',showFriends,'nav-item friends-nav','people')));
+  if(social) pane.querySelector('.friends-nav').setAttribute('aria-current','page');
   const menu = el('div','channel-scroll');
   menu.setAttribute('role','group');
   menu.setAttribute('aria-label','Каналы и настройки');
@@ -701,7 +1297,7 @@ function navigation() {
   pane.append(menu);
   nav.replaceChildren(rail,pane);
   if(menu.dataset.communityKey===priorKey)menu.scrollTop=priorScroll;
-  renderRoster(c);
+  renderRoster(social?null:c);
   const account = byId('account');
   account.replaceChildren();
   if (user.isOwner) {
@@ -709,8 +1305,8 @@ function navigation() {
     if (administration()) admin.setAttribute('aria-current','page');
     account.append(admin);
   }
-  const profile = button(textBlock(user.username,'Учётная запись'),accountDialog,'nav-item profile-button');
-  profile.prepend(avatar(user.username));
+  const profile = button(textBlock(profileName(selfProfile||user),'@'+user.username),accountDialog,'nav-item profile-button');
+  profile.prepend(profileAvatar(selfProfile||user));
   profile.append(icon('settings'));
   account.append(profile);
   renderPersistentVoice();
@@ -720,6 +1316,7 @@ function navigation() {
 const administration = () => user.isOwner && ['users','audit'].includes(section);
 
 async function load(id = selected, tab = section,roomId=null) {
+  closeSocial();
   const ticket = ++revision;
   const call=voice.snapshot();
   if(call && (id!==call.communityId||tab==='users'||tab==='audit'))voice.leave();
@@ -943,6 +1540,7 @@ function renderPersistentVoice() {
 }
 function openVoice(c,ch) {
   if(ch.kind!=='voice'||!c.members.some(m=>m.id===user.id))return;
+  closeSocial();
   closeChat();drawer.close();currentCommunity=c;
   voiceView={communityId:c.id,channelId:ch.id,name:ch.name};
   media.setViewVisible(true);
@@ -968,7 +1566,7 @@ function revealMediaRoom() {
   if(!target||!c||target.communityId!==c.id)return;
   const ch=c.channels.find(ch=>ch.id===target.channelId&&ch.kind==='voice');
   if(!ch)return;
-  closeChat();drawer.close();voiceView={communityId:c.id,channelId:ch.id,name:ch.name};
+  closeSocial();closeChat();drawer.close();voiceView={communityId:c.id,channelId:ch.id,name:ch.name};
   media.setViewVisible(true);renderVoiceRoom();
 }
 const mediaName=k=>k==='screen'?'Экран':'Камера';
@@ -1485,6 +2083,7 @@ function syncDraft(s) {
 function openChat(c,ch) {
   voiceView=null;media.setViewVisible(false);content.classList.remove('voice-room');
   if (ch.kind !== 'text' || !c.members.some(m => m.id === user.id)) return;
+  closeSocial();
   if (activeChat?.communityId === c.id && activeChat.channelId === ch.id && !activeChat.denied) {
     drawer.close();
     return;
