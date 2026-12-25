@@ -56,13 +56,17 @@ async function start(t) {
   }
   const ticket=async(a,cid,chid,web=false,status=200,headers={},purpose='media')=>
     (await call(path(cid,chid,web,true,purpose),{},a?.cookie,status,headers)).data;
-  async function connect(cid,chid,token,{web=false,cookie,status=101,headers={},purpose='media'}={}) {
+  async function connect(cid,chid,token,{web=false,cookie,status=101,headers={},purpose='media',fetchMetadata=true,protocolHeaders,omitOrigin=false}={}) {
     const p=purpose==='media'?protocol:'takt.voice.pcmu.v1';
     const ws=new WebSocket(base.replace('https:','wss:')+path(cid,chid,web,false,purpose),
       web?[p,(purpose==='media'?prefix:'takt.voice.ticket.')+token]:[p],
       {ca:tls.cert,minVersion:'TLSv1.3',followRedirects:false,handshakeTimeout:5000,
-        headers:{Origin:base,...(web?{...(cookie?{Cookie:cookie}:{}),'Sec-Fetch-Site':'same-origin'}:
-          {Authorization:(purpose==='media'?'TaktMedia ':'TaktVoice ')+token,'X-Takt':'1'}),...headers}});
+        headers:{Origin:base,...(web?{...(cookie?{Cookie:cookie}:{}),...(fetchMetadata?{'Sec-Fetch-Site':'same-origin'}:{})}:
+          {Authorization:(purpose==='media'?'TaktMedia ':'TaktVoice ')+token,'X-Takt':'1'}),...headers},
+        ...((protocolHeaders||omitOrigin)?{finishRequest(req){
+          if(protocolHeaders)req.setHeader('Sec-WebSocket-Protocol',protocolHeaders);
+          if(omitOrigin)req.removeHeader('Origin');req.end();
+        }}:{})});
     sockets.push(ws);
     let closed=null,chosen;const events=[],frames=[];
     ws.on('upgrade',res=>{chosen=res.headers['sec-websocket-protocol'];});
@@ -254,4 +258,68 @@ test('media rate limiter drops excess frames rather than queuing them; pending a
   await f.act(f.admin,'user.revoke',{userId:b.data.user.id});
   assert.deepEqual(await B.closed(),{code:1008,reason:'session'});
   await A.read(m=>m.type==='control.revoked'&&m.grantId===grant.grantId);
+});
+
+// Safari-style opening handshake: WebKit can omit Fetch Metadata for
+// WebSocket requests. A genuine TLS origin and cookie are still obligatory.
+// A representative user-agent is NOT an authentication exception; this is
+// a synthetic HTTP/WSS regression, not an on-device Safari test.
+test('browser voice and media accept absent optional Fetch Metadata, never absent origin or session', {timeout:30000},async t=>{
+  const f=await start(t), a=await f.user('iphone_fixture'), b=await f.user('other_session');
+  const {cid,voice:[one]}=await f.group(a,[b]);
+  const ua='Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1';
+  const safari={'User-Agent':ua};
+  const connected=[];
+  for(const purpose of ['voice','media']){
+    // Same-origin HTTPS ticket issuance without optional Fetch Metadata.
+    const issue=async()=> (await f.ticket(a,cid,one,true,200,safari,purpose)).ticket;
+    const options={web:true,cookie:a.cookie,purpose,fetchMetadata:false,headers:safari};
+    const connect=(token,more={})=>f.connect(cid,one,token,{...options,...more});
+    await f.ticket(a,cid,one,true,403,{...safari,Origin:'null'},purpose);
+    await f.ticket(a,cid,one,true,403,{...safari,'Sec-Fetch-Site':'cross-site'},purpose);
+    await f.ticket(a,cid,one,true,401,{...safari,Cookie:b.cookie+'; '+b.cookie},purpose);
+    const valid=await issue();
+    for(const headers of [
+      {Origin:'null'},
+      {Origin:'https://other.invalid'},
+      {Origin:['https://other.invalid','null']},
+      {Host:'other.invalid'},
+      {'Sec-Fetch-Site':'none'},
+      {'Sec-Fetch-Site':'same-site'},
+      {'Sec-Fetch-Site':'cross-site'},
+      {'Sec-Fetch-Site':['same-origin','cross-site']},
+    ]) await connect(valid,{status:403,headers:{...safari,...headers}});
+    await connect(valid,{status:403,omitOrigin:true});
+    // Wrong origin/host cannot consume a ticket created in the real origin.
+    const first=await connect(valid);
+    assert.equal(first.ready.selfId,a.data.user.id);
+    first.ws.close();assert.equal((await first.closed()).code,1005);
+    await connect(valid,{status:401});
+    const unauthenticated=await issue();
+    await connect(unauthenticated,{status:401,cookie:undefined});
+    await connect(unauthenticated,{status:401}); // single use even on failure
+    const wrong=await issue();
+    await connect(wrong,{status:401,cookie:b.cookie});
+    await connect(wrong,{status:401});
+    const duplicate=await issue();
+    await connect(duplicate,{status:401,cookie:a.cookie+'; '+a.cookie});
+    await connect(duplicate,{status:401});
+    const malformed=await issue();
+    const p=purpose==='media'?'takt.media.jpeg.v1':'takt.voice.pcmu.v1';
+    const offer='takt.'+purpose+'.ticket.'+malformed;
+    await connect(malformed,{status:400,protocolHeaders:[p,offer,offer]});
+    await connect(malformed,{status:401});
+    const stale=await issue();f.advance(16);
+    await connect(stale,{status:401});
+    const fresh=await issue();
+    // Both purpose-specific connections may coexist for the same account;
+    // exact host and origin, unique cookie and canonical protocol are enough.
+    const peer=await connect(fresh);
+    assert.equal(peer.ready.selfId,a.data.user.id);
+    assert.equal(peer.ready.codec,purpose==='voice'?'pcmu8k40':'jpeg1');
+    await connect(fresh,{status:401});
+    connected.push(peer);
+  }
+  await f.call('/api/logout',{},a.cookie);
+  for(const peer of connected)assert.deepEqual(await peer.closed(),{code:1008,reason:'session'});
 });
