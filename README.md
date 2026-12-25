@@ -15,8 +15,10 @@ Sign in to GitHub with access to this private repository before downloading. Use
 
 ## Choose how to connect
 
-- **Community text chat on Windows and Android** requires the HTTPS address of a Takt Accounts server. Ask your pilot organizer for the address and a community invitation. Sign in or register, join with the invitation, then open a text channel. The app shows the latest 50 messages. TLS protects messages in transit. The server stores readable text.
+- **Community text chat on Windows and Android:** the new clients select the Takt Accounts pilot at `https://92.5.16.202` by default. Sign in or register with your username and password; no server address is needed for the default. Ask your pilot organizer for a community invitation, join, then open a text channel. The app shows the latest 50 messages. TLS protects messages in transit. The server stores readable text.
 - **Private rooms on Windows** work without an account. Both people need compatible builds. For Internet mode, the host enters the relay address and organizer key, creates a room, and shares only the invitation. The guest pastes the invitation and joins. For a local connection, select a shared LAN or VPN address instead.
+
+Use **Other server** (`Другой сервер`) on the sign-in screen for a separate trusted HTTPS Accounts server, or **Takt server** (`Сервер Takt`) to switch back. The default works when the pilot Accounts service is running. Both release clients verify the server certificate and identity; do not use plaintext HTTP or bypass certificate errors. For private tests, use separate test credentials.
 
 The Accounts address and the relay address serve different purposes. A relay alone cannot provide Android chat. Group voice, screen sharing and remote control are not available in the current pilot.
 
@@ -48,7 +50,7 @@ Open [android/](android/) as a Gradle project. Use JDK 17, Gradle 8.9 and Androi
 
 ### Servers and tests
 
-The Accounts service uses Node.js 24.15 or later, SQLite and Argon2id. The owner is initialized interactively. Registration cannot create a global owner. The service listens on loopback by default. For a phone test, use USB forwarding or explicitly select a private network address with a matching certificate.
+The Accounts service uses Node.js 24.15 or later, SQLite and Argon2id. The owner is initialized interactively. Registration cannot create a global owner. The service listens on loopback by default. Public mode is explicit and separate from the private relay: see the [public HTTPS pilot guide](deploy/ACCOUNTS-PUBLIC.md). For a private phone test, select **Other server** and use USB forwarding or explicitly select a private network address with a matching certificate.
 
 ```sh
 node --test accounts/*.test.mjs integration/*.test.mjs

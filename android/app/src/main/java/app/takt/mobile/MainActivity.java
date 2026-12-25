@@ -78,7 +78,7 @@ public final class MainActivity extends Activity {
         b.setMinHeight(px(48));
         b.setBackground(shape(primary ? MINT : CARD));
         b.setPadding(px(14), px(10), px(14), px(10));
-        b.setOnClickListener(v -> action.run());
+        if (action != null) b.setOnClickListener(v -> action.run());
         return b;
     }
     private EditText field(String hint, int type) {
@@ -145,23 +145,22 @@ public final class MainActivity extends Activity {
         status.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
     }
     private void login(String reason) {
-        String previous = api == null ? "" : api.origin;
+        String previous = api == null ? Protocol.DEFAULT_ORIGIN : api.origin;
         api = null;
         group = channel = userId = 0;
         username = "";
         screen("Вход в Takt",null,null);
-        add(page,label("Адрес сервиса аккаунтов",15,MUTED,true),18,false);
-        EditText host = field("https://127.0.0.1:8443",InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        EditText host = field("HTTPS-адрес сервера",InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         host.setText(previous);
+        host.setVisibility(previous.equals(Protocol.DEFAULT_ORIGIN) ? View.GONE : View.VISIBLE);
         add(page,host,8,false);
-        add(page,label("Используйте доверенный адрес HTTPS. Для подключения по USB нужен настроенный туннель.",14,MUTED,false),8,false);
         EditText user = field("Имя пользователя",InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         EditText pass = field("Пароль",InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         add(page,user,22,false);
         add(page,pass,10,false);
         add(page,label("Имя — 3–32 латинских буквы, цифры или _. Пароль — 15–128 символов.",14,MUTED,false),8,false);
         for (boolean register : new boolean[]{false,true}) {
-            add(page,button(register ? "Создать аккаунт" : "Войти",!register,() -> {
+            add(page,button(register ? "Зарегистрироваться" : "Войти",!register,() -> {
                 if (busy) return;
                 String name = user.getText().toString().trim();
                 String password = pass.getText().toString();
@@ -169,7 +168,7 @@ public final class MainActivity extends Activity {
                         || password.codePointCount(0,password.length()) > 128) {
                     note("Проверьте имя и длину пароля."); return;
                 }
-                try { api = new Api(host.getText().toString()); }
+                try { api = new Api(host.getVisibility() == View.VISIBLE ? host.getText().toString() : Protocol.DEFAULT_ORIGIN); }
                 catch (IllegalArgumentException e) { note("Укажите HTTPS-адрес без пути и параметров."); return; }
                 pass.setText("");
                 host.setText(api.origin);
@@ -181,6 +180,20 @@ public final class MainActivity extends Activity {
                 }, () -> {host.setEnabled(true); user.setEnabled(true); pass.setEnabled(true);});
             }),register ? 10 : 22,false);
         }
+        Button change = button(previous.equals(Protocol.DEFAULT_ORIGIN) ? "Другой сервер" : "Сервер Takt",false,null);
+        change.setOnClickListener(v -> {
+            if (busy) return;
+            boolean custom = host.getVisibility() != View.VISIBLE;
+            pass.setText("");
+            host.setText(Protocol.DEFAULT_ORIGIN);
+            host.setVisibility(custom ? View.VISIBLE : View.GONE);
+            change.setText(custom ? "Сервер Takt" : "Другой сервер");
+            note(custom ? "Укажите HTTPS-адрес доверенного сервера." : "");
+            if (custom) { host.requestFocus(); host.selectAll(); }
+            else user.requestFocus();
+            scroll.post(() -> scroll.scrollTo(0,0));
+        });
+        add(page,change,24,false);
         note(reason);
     }
     private void logout() {

@@ -5,6 +5,7 @@ use crate::{account_json::{self, Json}, wide};
 use std::{ffi::c_void, net::Ipv4Addr, ptr::{null, null_mut}};
 
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+pub const DEFAULT_ORIGIN: &str = "https://92.5.16.202";
 const MAX_ID: u64 = (1u64 << 53) - 1;
 type Internet = *mut c_void;
 
@@ -99,7 +100,7 @@ pub enum Error {
 impl Error {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Origin => "Укажите адрес HTTPS без пути, например https://127.0.0.1:8443.",
+            Self::Origin => "Укажите HTTPS-адрес без пути или выберите сервер Takt.",
             Self::InvalidUsername => "Имя: 3–32 латинских буквы, цифры или знак подчёркивания.",
             Self::InvalidPassword => "Пароль: от 15 до 128 символов, без управляющих знаков.",
             Self::Transport => "Нет безопасного HTTPS-соединения. Проверьте адрес, TLS 1.3 и доверие сертификату.",
@@ -446,6 +447,10 @@ mod tests {
     #[test]
     fn origin_is_canonical_and_cannot_inject_headers() {
         assert_eq!(Origin::parse("https://EXAMPLE.test:443/").unwrap().text(), "https://example.test");
+        let default = Origin::parse(DEFAULT_ORIGIN).unwrap();
+        assert_eq!(default.port, 443);
+        assert_eq!(default.text(), DEFAULT_ORIGIN);
+        assert_eq!(Origin::parse("https://92.5.16.202:443/").unwrap().text(), DEFAULT_ORIGIN);
         assert_eq!(Origin::parse("https://127.0.0.1:8443").unwrap().text(), "https://127.0.0.1:8443");
         for bad in ["http://localhost", "https://user@localhost", "https://localhost/path", "https://localhost:0",
             "https://localhost?query", "https://localhost#x", "https://127.1", "https://1234", "https://a.12", "https://0x7f000001", "https://0x", "https://a.0X1",

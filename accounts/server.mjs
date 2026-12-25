@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { X509Certificate } from 'node:crypto';
-import { isIPv4 } from 'node:net';
+import { BlockList, isIPv4 } from 'node:net';
 import { isAbsolute } from 'node:path';
 import { Writable } from 'node:stream';
 import { createInterface } from 'node:readline/promises';
@@ -9,9 +9,26 @@ import { accountServer, openAccounts } from './service.mjs';
 import { RequestError } from './identity.mjs';
 
 const usage = 'Нужны TAKT_ACCOUNTS_DB и команда init-owner <имя> или serve. Подробности в deploy/ACCOUNTS.md.';
-// No name resolution or wildcard fallback. LAN access needs an explicit
-// single RFC 1918 address and an IP SAN matching that address.
+// Exclude private, shared, local, documentation, benchmark and reserved networks.
+const nonPublic = new BlockList();
+for (const cidr of [
+  '0.0.0.0/8','10.0.0.0/8','100.64.0.0/10','127.0.0.0/8','169.254.0.0/16',
+  '172.16.0.0/12','192.0.0.0/24','192.0.2.0/24','192.88.99.0/24','192.168.0.0/16',
+  '198.18.0.0/15','198.51.100.0/24','203.0.113.0/24','224.0.0.0/4','240.0.0.0/4',
+]) {
+  const [network, prefix] = cidr.split('/');
+  nonPublic.addSubnet(network, Number(prefix));
+}
+
 export function listenConfig(env) {
+  const publicIp = env.TAKT_ACCOUNTS_PUBLIC_IPV4;
+  if (publicIp !== undefined) {
+    if (!isIPv4(publicIp) || nonPublic.check(publicIp)) throw new Error('Invalid public IPv4');
+    if (env.TAKT_ACCOUNTS_LAN_IPV4 !== undefined) throw new Error('Conflicting listen modes');
+    if ((env.TAKT_ACCOUNTS_PORT ?? '443') !== '443') throw new Error('Invalid public port');
+    // Behind cloud NAT the public address is not assigned to a local interface.
+    return {host:'0.0.0.0', port:443, origin:'https://' + publicIp};
+  }
   const portText = env.TAKT_ACCOUNTS_PORT ?? '8443';
   const port = Number(portText);
   if (!/^[1-9][0-9]{3,4}$/.test(portText) || port < 1024 || port > 65535) {
@@ -78,7 +95,7 @@ async function main() {
     if (initialize) return await setup(store,args[1]);
     const {host, port, origin} = config;
     const cert = readFileSync(process.env.TAKT_ACCOUNTS_CERT);
-    checkCertificate(cert,host);
+    checkCertificate(cert,new URL(origin).hostname);
     const server = accountServer(store, {
       key:readFileSync(process.env.TAKT_ACCOUNTS_KEY),
       cert, origin,
@@ -86,7 +103,7 @@ async function main() {
     server.listen(port,host);
     await once(server,'listening');
     running = true;
-    console.log((host === '127.0.0.1' ? 'Локальная панель Takt  ' : 'Панель Takt в локальной сети  ') + origin);
+    console.log('Takt Accounts  ' + origin);
     const stop = () => {
       server.close(() => store.close());
       server.closeAllConnections();

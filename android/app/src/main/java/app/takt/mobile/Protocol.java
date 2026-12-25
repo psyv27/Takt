@@ -6,6 +6,7 @@ import java.security.SecureRandom;
 import java.util.Locale;
 
 final class Protocol {
+    static final String DEFAULT_ORIGIN = "https://92.5.16.202";
     private static final SecureRandom RANDOM = new SecureRandom();
 
     static String origin(String input) {

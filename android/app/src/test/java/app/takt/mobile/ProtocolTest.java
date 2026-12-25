@@ -6,6 +6,8 @@ import static org.junit.Assert.*;
 public class ProtocolTest {
     @Test public void acceptsCanonicalOriginsOnly() {
         assertEquals("https://127.0.0.1:8443",Protocol.origin("https://127.0.0.1:8443/"));
+        assertEquals(Protocol.DEFAULT_ORIGIN,Protocol.origin(Protocol.DEFAULT_ORIGIN));
+        assertEquals(Protocol.DEFAULT_ORIGIN,Protocol.origin("https://92.5.16.202:443/"));
         assertEquals("https://takt.example",Protocol.origin("https://TAKT.example:443"));
         for (String value : new String[]{"http://localhost","https://a@b","https://host/path",
                 "https://host?x","https://host#x","https://host:65536","https://host:0",

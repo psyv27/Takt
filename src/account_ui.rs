@@ -40,6 +40,8 @@ const CHAT_BACK: i32 = 131;
 const CHAT_REFRESH: i32 = 132;
 const CHAT_NOTE: i32 = 133;
 const CHAT_NEW: i32 = 134;
+const SWITCH_SERVER: i32 = 135;
+const DEFAULT_SERVER: i32 = 136;
 const BG: u32 = 0x0028241b;
 const FIELD: u32 = 0x00392b29;
 const FG: u32 = 0x00fbf0f2;
@@ -207,7 +209,7 @@ fn history_text(messages:&[Message])->String {
 struct Panel {
     w: H, font: H,
     commands: Sender<Operation>, replies: Receiver<Reply>,
-    pending: bool, user: Option<Actor>, groups: Vec<Community>, selected: Option<u64>, can_manage: bool,
+    custom_server: bool, pending: bool, user: Option<Actor>, groups: Vec<Community>, selected: Option<u64>, can_manage: bool,
     channels: Vec<Channel>, selected_channel: Option<usize>, is_member: bool,
     chat: Option<Chat>, retry: Option<RetryDraft>,
 }
@@ -220,20 +222,22 @@ impl Panel {
         let (tx, replies) = mpsc::channel();
         std::thread::Builder::new().name("takt-accounts".into()).spawn(move || worker(ops, tx)).ok()?;
         let font = CreateFontW(-px(15), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
-        text(w,font,0,"Адрес сервиса аккаунтов (HTTPS, TLS 1.3)",18,12,594,22);
-        entry(w,font,SERVER,"",false,300,18,35,594);
+        text(w,font,0,"Сервер аккаунтов",18,12,594,22);
+        text(w,font,DEFAULT_SERVER,"Takt",18,39,394,22);
+        entry(w,font,SERVER,accounts::DEFAULT_ORIGIN,false,300,18,35,394);
+        button(w,font,SWITCH_SERVER,"Другой сервер",422,35,190);
         text(w,font,USER_LABEL,"Имя аккаунта",18,75,281,22);
         text(w,font,PASSWORD_LABEL,"Пароль (15–128 символов)",315,75,297,22);
         entry(w,font,USER,"",false,32,18,99,281);
         entry(w,font,PASSWORD,"",true,256,315,99,297);
         text(w,font,ACTOR,"",18,79,594,45);
         button(w,font,LOGIN,"Войти",18,137,143);
-        button(w,font,REGISTER,"Регистрация",170,137,143);
+        button(w,font,REGISTER,"Зарегистрироваться",170,137,205);
         button(w,font,LOGOUT,"Выйти",18,137,113);
         button(w,font,LOGOUT_ALL,"Выйти везде",140,137,142);
         button(w,font,REFRESH,"Обновить",291,137,143);
         button(w,font,FORGET,"Забыть локально",443,137,169);
-        text(w,font,STATUS,"Введите адрес сервиса. Личные комнаты работают и без аккаунта.",18,177,594,52);
+        text(w,font,STATUS,"Введите имя и пароль. Личные комнаты работают и без аккаунта.",18,177,594,52);
         text(w,font,GROUP_LABEL,"Сообщества",18,235,281,22);
         text(w,font,CHANNEL_LABEL,"Каналы",315,235,297,22);
         text(w,font,ROLE,"",315,258,139,22);
@@ -255,7 +259,7 @@ impl Panel {
         button(w,font,CHAT_REFRESH,"Обновить чат",178,474,183);
         button(w,font,CHAT_NEW,"Очистить черновик",370,474,242);
         text(w,font,CHAT_NOTE,"Чат сообщества: TLS, не E2EE. Сервер может читать сообщения. Показано до 50 последних сообщений.",18,505,594,34);
-        let state = Self { w, font, commands, replies, pending:false, user:None, groups:Vec::new(), selected:None, can_manage:false,
+        let state = Self { w, font, commands, replies, custom_server:false, pending:false, user:None, groups:Vec::new(), selected:None, can_manage:false,
             channels:Vec::new(),selected_channel:None,is_member:false,chat:None,retry:None };
         state.enable_controls();
         Some(state)
@@ -276,6 +280,10 @@ impl Panel {
     unsafe fn enable_controls(&self) {
         let signed = self.user.is_some();
         let chatting=signed && self.chat.is_some();
+        self.show(SERVER,self.custom_server);
+        self.show(DEFAULT_SERVER,!self.custom_server);
+        self.show(SWITCH_SERVER,!signed);
+        self.enable(SWITCH_SERVER,!signed && !self.pending);
         for id in [USER,PASSWORD,USER_LABEL,PASSWORD_LABEL,LOGIN,REGISTER] { self.show(id,!signed); }
         for id in [ACTOR,LOGOUT,LOGOUT_ALL,REFRESH,FORGET] { self.show(id,signed); }
         for id in [SERVER,USER,PASSWORD,LOGIN,REGISTER] { self.enable(id,!signed && !self.pending); }
@@ -395,10 +403,21 @@ impl Panel {
         }
         if code != 0 { return; }
         match id {
+            SWITCH_SERVER if self.user.is_none() => {
+                self.custom_server = !self.custom_server;
+                self.clear_edit(PASSWORD);
+                self.set(SERVER,accounts::DEFAULT_ORIGIN);
+                self.set(SWITCH_SERVER,if self.custom_server { "Сервер Takt" } else { "Другой сервер" });
+                self.enable_controls();
+                self.status(if self.custom_server { "Укажите HTTPS-адрес доверенного сервера." } else { "Введите имя и пароль." });
+                SetFocus(self.child(if self.custom_server { SERVER } else { USER }));
+                if self.custom_server { SendMessageW(self.child(SERVER),0xb1,0,-1); }
+            }
             LOGIN | REGISTER if self.user.is_none() => {
                 let password = Secret(self.read(PASSWORD));
                 self.clear_edit(PASSWORD);
-                let origin = match Origin::parse(&self.read(SERVER)) {
+                let address = if self.custom_server { self.read(SERVER) } else { accounts::DEFAULT_ORIGIN.to_owned() };
+                let origin = match Origin::parse(&address) {
                     Ok(o) => o, Err(e) => { self.status(e.message()); return; }
                 };
                 self.set(SERVER,origin.text());
@@ -637,7 +656,7 @@ pub unsafe fn open(owner: H) {
     dark_bar(w);
     if let Some(state)=Panel::new(w) {
         PANEL.with(|p| *p.borrow_mut()=Some(state));
-        ShowWindow(w,1); SetFocus(GetDlgItem(w,SERVER));
+        ShowWindow(w,1); SetFocus(GetDlgItem(w,USER));
     } else {
         MessageBoxW(w,wide("Не удалось запустить службу аккаунтов.").as_ptr(),wide("Takt").as_ptr(),16);
         DestroyWindow(w);
@@ -686,6 +705,81 @@ mod chat_tests {
         for op in [Operation::Messages(key),Operation::SendMessage{key,text:"x".into(),nonce:"ab".repeat(16)}] {
             assert_eq!(op.chat_request().unwrap().key,key);
             assert!(matches!(perform(&mut session,op),Err(Error::Session)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod review_default_login_smoke {
+    use super::*;
+    #[link(name = "user32")]
+    extern "system" { fn GetWindowLongW(w: H, index: i32) -> i32; }
+    unsafe fn shows(p: &Panel, id: i32) -> bool {
+        GetWindowLongW(p.child(id), -16) & 0x10000000 != 0
+    }
+    #[test]
+    fn fresh_panel_defaults_login_register_and_switch_clears_password() {
+        unsafe {
+            // Real Win32 controls initialized by the production Panel constructor,
+            // in an invisible parent. Capture operations instead of contacting
+            // any service (including the production default or custom host).
+            let w = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Takt review").as_ptr(),
+                0, 0, 0, 630, 542, 0, 0, GetModuleHandleW(null()), 0);
+            assert_ne!(w, 0);
+            let mut p = Panel::new(w).expect("fresh native account panel");
+            let (mock_tx, mock_rx) = mpsc::channel();
+            p.commands = mock_tx;
+            assert!(!p.custom_server);
+            assert!(!shows(&p, SERVER));
+            assert!(shows(&p, DEFAULT_SERVER) && shows(&p, SWITCH_SERVER));
+            assert!(shows(&p, LOGIN) && shows(&p, REGISTER));
+            assert_eq!(p.read(SERVER), accounts::DEFAULT_ORIGIN);
+            assert_eq!(p.read(DEFAULT_SERVER), "Takt");
+            assert!(p.read(USER).is_empty() && p.read(PASSWORD).is_empty());
+            p.set(USER, "isolated_review");
+            p.set(PASSWORD, "dummy password for no-network review");
+            p.command(LOGIN, 0);
+            assert!(p.read(PASSWORD).is_empty());
+            match mock_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
+                Operation::Login {origin, username, register, ..} => {
+                    assert_eq!(origin.text(), accounts::DEFAULT_ORIGIN);
+                    assert_eq!(username, "isolated_review");
+                    assert!(!register);
+                }
+                _ => panic!("expected login"),
+            }
+            KillTimer(w,TIMER);
+            p.pending = false;
+            p.enable_controls();
+            p.set(PASSWORD, "discard me");
+            p.command(SWITCH_SERVER, 0);
+            assert!(p.custom_server && shows(&p, SERVER) && !shows(&p, DEFAULT_SERVER));
+            assert!(p.read(PASSWORD).is_empty());
+            p.set(SERVER, "http://127.0.0.1:8443");
+            p.set(PASSWORD, "dummy");
+            p.command(REGISTER, 0);
+            assert!(mock_rx.try_recv().is_err());
+            assert!(!p.pending && p.read(PASSWORD).is_empty());
+            p.set(SERVER, "https://127.0.0.1:8443/");
+            p.set(PASSWORD, "dummy password for no-network review");
+            p.command(REGISTER, 0);
+            match mock_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
+                Operation::Login {origin, username, register, ..} => {
+                    assert_eq!(origin.text(), "https://127.0.0.1:8443");
+                    assert_eq!(username, "isolated_review");
+                    assert!(register);
+                }
+                _ => panic!("expected registration"),
+            }
+            KillTimer(w,TIMER);
+            p.pending = false;
+            p.enable_controls();
+            p.set(PASSWORD, "discard again");
+            p.command(SWITCH_SERVER, 0);
+            assert!(!p.custom_server && !shows(&p, SERVER) && shows(&p, DEFAULT_SERVER));
+            assert_eq!(p.read(SERVER), accounts::DEFAULT_ORIGIN);
+            assert!(p.read(PASSWORD).is_empty());
+            DestroyWindow(w);
         }
     }
 }
