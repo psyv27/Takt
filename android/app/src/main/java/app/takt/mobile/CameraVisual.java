@@ -5,7 +5,6 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.ImageFormat;
 import android.graphics.Matrix;
 import android.hardware.camera2.*;
@@ -47,7 +46,7 @@ final class CameraVisual implements VisualCapture {
     private final VisualEncode.Adaptive encoder;
     private int[] argb;
     private volatile boolean closed;
-    private long lastFrame;
+    private long lastFrame,lastImage;
     CameraVisual(Context context,String cameraId,int w,int h,int fps,int displayRotation,Sink sink){
         this(context,cameraId,w,h,fps,displayRotation,VisualProfile.LEGACY,sink);
     }
@@ -106,6 +105,7 @@ final class CameraVisual implements VisualCapture {
                                     b.set(CaptureRequest.CONTROL_AE_MODE,CaptureRequest.CONTROL_AE_MODE_ON);
                                     b.set(CaptureRequest.FLASH_MODE,CaptureRequest.FLASH_MODE_OFF);
                                     request=b.build();session.setRepeatingRequest(request,null,worker);
+                                    lastImage=android.os.SystemClock.elapsedRealtime();worker.postDelayed(watchdog,2000);
                                 }catch(Exception e){fail();}
                             }
                             @Override public void onConfigureFailed(CameraCaptureSession s){s.close();fail();}
@@ -118,26 +118,45 @@ final class CameraVisual implements VisualCapture {
             });
         }catch(Exception e){fail();}
     }
+    private final Runnable watchdog=new Runnable(){
+        @Override public void run(){
+            if(closed)return;
+            if(android.os.SystemClock.elapsedRealtime()-lastImage>5000){fail();return;}
+            worker.postDelayed(this,2000);
+        }
+    };
     private static int limit(int n){return Math.max(0,Math.min(255,n));}
-    // Respect camera plane row/pixel stride and bounds before reading.
-    private static int at(Image.Plane p,ByteBuffer b,int x,int y){
-        long i=(long)b.position()+(long)y*p.getRowStride()+(long)x*p.getPixelStride();
-        if(i<0||i>=b.limit())throw new IllegalArgumentException("plane");
-        return b.get((int)i)&255;
+    // Respect the camera-reported crop, row and pixel strides, including
+    // interleaved chroma and a truncated last row. Check before allocation.
+    private static final class PlaneBytes {
+        final ByteBuffer b;final int base,row,pixel;
+        PlaneBytes(Image.Plane plane,int lastX,int lastY){
+            b=plane.getBuffer();base=b.position();row=plane.getRowStride();pixel=plane.getPixelStride();
+            if(row<=0||pixel<=0||lastX<0||lastY<0||(long)lastX*pixel>=row||
+                    (long)base+(long)lastY*row+(long)lastX*pixel>=b.limit())throw new IllegalArgumentException("plane");
+        }
+        int at(int x,int y){return b.get(base+y*row+x*pixel)&255;}
     }
     private void read(ImageReader source,int angle){
         try(Image image=source.acquireLatestImage()){
             if(image==null||closed)return;
-            long n=android.os.SystemClock.elapsedRealtime();if(n-lastFrame<(1000+fps-1)/fps)return;
+            long n=android.os.SystemClock.elapsedRealtime();lastImage=n;
+            if(n-lastFrame<(1000+fps-1)/fps)return;
             lastFrame=n; // Bound processing even when congestion drops the frame.
-            int w=image.getWidth(),h=image.getHeight();
+            int fullW=image.getWidth(),fullH=image.getHeight();
+            android.graphics.Rect crop=image.getCropRect();
+            if(crop.left<0||crop.top<0||crop.right>fullW||crop.bottom>fullH)return;
+            int w=crop.width(),h=crop.height();
             if(w<=0||h<=0||(long)w*h>1280L*960||argb==null||argb.length<(long)w*h)return;
             Image.Plane[] planes=image.getPlanes();if(planes.length!=3)return;
-            ByteBuffer yb=planes[0].getBuffer(),ub=planes[1].getBuffer(),vb=planes[2].getBuffer();
+            PlaneBytes yb=new PlaneBytes(planes[0],crop.right-1,crop.bottom-1);
+            PlaneBytes ub=new PlaneBytes(planes[1],(crop.right-1)/2,(crop.bottom-1)/2);
+            PlaneBytes vb=new PlaneBytes(planes[2],(crop.right-1)/2,(crop.bottom-1)/2);
             // Integer limited-range YUV→RGB. Reuse the only full-size scratch.
             for(int row=0;row<h;row++)for(int col=0;col<w;col++){
-                int y=Math.max(0,at(planes[0],yb,col,row)-16)*298;
-                int u=at(planes[1],ub,col/2,row/2)-128,v=at(planes[2],vb,col/2,row/2)-128;
+                int x=crop.left+col,yPos=crop.top+row;
+                int y=Math.max(0,yb.at(x,yPos)-16)*298;
+                int u=ub.at(x/2,yPos/2)-128,v=vb.at(x/2,yPos/2)-128;
                 argb[row*w+col]=0xff000000|limit((y+409*v+128)>>8)<<16|limit((y-100*u-208*v+128)>>8)<<8|limit((y+516*u+128)>>8);
             }
             if(closed)return;

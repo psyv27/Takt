@@ -121,7 +121,7 @@ public final class AndroidQualitySmoke {
      waitFor("legacy visibility",()->movie[2].streams().stream().anyMatch(s->s.id==compat));
      movie[2].watch(compat);waitFor("legacy watch",()->movie[2].watched()==compat);
      check(movie[0].frame(compat,frame(640,360,1)),"legacy send");
-     final boolean[] seen={false};waitFor("legacy receive",()->{VisualImage.Frame f=movie[2].takeFrame();if(f!=null){seen[0]=true;return true;}return false;});
+     final boolean[] seen={false};waitFor("legacy receive",()->{if(seen[0])return true;VisualImage.Frame f=movie[2].takeFrame();if(f!=null){seen[0]=true;return true;}return false;});
      check(seen[0]&&failures.isEmpty(),"legacy profile delivery");
      System.out.println("PASS v2/v1 native tickets, explicit muted joins, HD waveform, legacy frequency conversion, changing 720p screen, v1 enhanced isolation, legacy viewing, stop");
    }finally{

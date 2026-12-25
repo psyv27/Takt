@@ -54,6 +54,10 @@ public class QualityTest {
         mix.localLevel(2,100,true);mix.offer(audio(3,tone),4);assertFalse(mix.mix(out,5));
         short[] high=new short[1920];Arrays.fill(high,(short)1234);VoiceWire.downsample(high,out);
         for(short v:out)assertEquals(1234,v);
+        for(int i=0;i<high.length;i++)high[i]=(short)(6000*Math.sin(2*Math.PI*11000*i/48000));
+        VoiceWire.downsample(high,out);double aliased=0;
+        for(short v:out)aliased+=(double)v*v;
+        assertTrue(Math.sqrt(aliased/out.length)<1000);
     }
     @Test public void qualityProfileCapsAndVersionedRoster() {
         assertTrue(VisualProfile.MOTION.allows("camera",960,540,12));

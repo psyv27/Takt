@@ -68,13 +68,28 @@ final class VoiceWire {
         for(short v:pcm) b.put((byte)encode(v));
         return b.array();
     }
-    // Device rates are integer multiples of the negotiated wire rate. Box
-    // averaging limits aliasing when a hardware route uses a higher rate.
+    // A bounded windowed-sinc low-pass for device fallback rates. No history
+    // crosses a frame/mute boundary; direct-rate capture is untouched.
+    private static double[] kernel(int ratio){
+        double[] taps=new double[23];double cutoff=.45/ratio,total=0;
+        for(int i=0;i<taps.length;i++){
+            int x=i-11;double v=x==0?2*cutoff:Math.sin(2*Math.PI*cutoff*x)/(Math.PI*x);
+            taps[i]=v*(.54-.46*Math.cos(2*Math.PI*i/22));total+=taps[i];
+        }
+        for(int i=0;i<taps.length;i++)taps[i]/=total;return taps;
+    }
+    private static final double[] FIR2=kernel(2),FIR3=kernel(3),FIR6=kernel(6);
     static void downsample(short[] raw,short[] out) {
         if(out.length==0||raw.length<out.length||raw.length%out.length!=0)throw new IllegalArgumentException();
         int step=raw.length/out.length;
         if(step==1){System.arraycopy(raw,0,out,0,out.length);return;}
-        for(int i=0;i<out.length;i++){int sum=0;for(int j=0;j<step;j++)sum+=raw[i*step+j];out[i]=(short)(sum/step);}
+        double[] taps=step==2?FIR2:step==3?FIR3:step==6?FIR6:null;
+        if(taps==null)throw new IllegalArgumentException("rate");
+        for(int i=0;i<out.length;i++){
+            double sum=0;int center=i*step;
+            for(int j=0;j<taps.length;j++)sum+=raw[Math.max(0,Math.min(raw.length-1,center+j-11))]*taps[j];
+            out[i]=(short)Math.max(-32768,Math.min(32767,Math.round(sum)));
+        }
     }
     static final class Mixer {
         private static final class Frame {

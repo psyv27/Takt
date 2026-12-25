@@ -43,7 +43,7 @@ final class VoiceSession extends WebSocketListener {
     private final Devices audio;
     private final WebSocket.Factory sockets;
     private final short[] in,out;
-    private long selfStream,sequence,lastRx,lastPlay,micSince;
+    private long selfStream,sequence,lastRx,lastPlay,micSince,lastCapture;
     private boolean joined,closed,wanted,ack,pending;
     private String warning="";
     private WebSocket socket;
@@ -107,7 +107,8 @@ final class VoiceSession extends WebSocketListener {
             } else if(type.equals("roster") && joined) {
                 roster=VoiceWire.roster(j,self,selfStream); mixer.update(roster);
                 for(VoiceWire.Peer p:roster) if(p.id==self) {
-                    ack=p.mic;
+                    boolean before=ack;ack=p.mic;
+                    if(ack&&!before)lastCapture=TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
                     if(ack==wanted) pending=false;
                 }
                 events.changed();
@@ -174,12 +175,23 @@ final class VoiceSession extends WebSocketListener {
                 mic(false);warning="Аудиомаршрут изменился. Включите микрофон вручную.";events.changed();
             }
             if(mixer.mix(out,now)){audio.play(out);lastPlay=now;}
-            else if(now-lastPlay>200)audio.stopPlayback();
+            else if(lastPlay>0&&now-lastPlay<=200){
+                // Play explicit silence for short jitter gaps; never replay a
+                // previous speech frame or reopen the mic.
+                java.util.Arrays.fill(out,(short)0);audio.play(out);
+            }else audio.stopPlayback();
         }catch(RuntimeException e){end("playback");return;}
         finally{publishRoutes();}
         if(closed || !wanted || !ack){audio.stopCapture();publishRoutes();return;}
         try{
-            if(!audio.capture(in))return;
+            if(!audio.capture(in)){
+                if(lastCapture>0&&now-lastCapture>3500){
+                    audio.stopCapture();mic(false);
+                    warning="Микрофон не передаёт звук. Проверьте устройство и включите его снова.";events.changed();
+                }
+                return;
+            }
+            lastCapture=now;
             if(sequence>VoiceWire.U32){end("limit");return;}
             long seq=sequence++;
             if(socket.queueSize()>5+in.length)return;
