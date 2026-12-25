@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import secrets
+import sys
 import shutil
 import subprocess
 import tempfile
@@ -52,9 +53,10 @@ def run():
         classes = d / "classes"
         classes.mkdir()
         compiler = [shutil.which("javac")] if shutil.which("javac") else ["java", "-m", "jdk.compiler/com.sun.tools.javac.Main"]
-        sources = [JAVA_SRC / f"{s}.java" for s in ("Api", "Protocol", "VoiceWire", "VoiceAudio", "VoiceSession", "VoiceNavigation", "VoiceSettings", "VoiceRoute", "AndroidVoiceDevices")]
+        sources = [JAVA_SRC / f"{s}.java" for s in ("Api", "Protocol", "VoiceWire", "VoiceAudio", "VoiceSession", "VoiceNavigation", "VoiceSettings", "VoiceRoute", "AndroidVoiceDevices", "MediaSession", "VisualImage")]
+        fixture = "AndroidMediaSmoke" if "--media" in sys.argv else "AndroidVoiceSmoke"
         subprocess.run(compiler + ["-source", "17", "-target", "17", "-encoding", "UTF-8",
-                       "-cp", cp, "-d", str(classes)] + list(map(str, sources)) + [str(HERE / "AndroidVoiceSmoke.java")],
+                       "-cp", cp, "-d", str(classes)] + list(map(str, sources)) + [str(HERE / (fixture+".java"))],
                        check=True, timeout=60)
         env = dict(os.environ, TAKT_SMOKE_STORE_PASS=secrets.token_urlsafe(24))
         server = subprocess.Popen(["node", str(HERE / "fixture.mjs"), str(d)], cwd=ROOT)
@@ -73,7 +75,7 @@ def run():
             # Desktop JDK normally filters Origin; Android's Accounts client explicitly sends it.
             subprocess.run(["java", "-Dsun.net.http.allowRestrictedHeaders=true",
                           "-Djavax.net.ssl.trustStore=" + str(store), "-cp", str(classes) + os.pathsep + cp,
-                          "app.takt.mobile.AndroidVoiceSmoke", origin], env=env, check=True, timeout=45)
+                          "app.takt.mobile."+fixture, origin], env=env, check=True, timeout=45)
         finally:
             server.terminate()
             try:
@@ -84,4 +86,6 @@ def run():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] not in ([], ["--media"]):
+        raise SystemExit("usage: run.py [--media]")
     run()
