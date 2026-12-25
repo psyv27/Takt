@@ -97,6 +97,20 @@ sealed class Target : Form {
             Write-Host 'CI fixture: actual guarded mouse/keyboard synthetic target verified on disposable runner.'
         }elseif($out -match 'DESKTOP_INPUT_UNAVAILABLE'){
             Write-Host 'CI fixture: hosted desktop eligibility unavailable; no injection attempted (mock and wire tests separate).'
+            # Exactly one bounded supported retry only when elevation is the
+            # diagnosed blocker and the disposable interactive desktop exists.
+            if($out -match 'DESKTOP_DIAG own.*elevation=Some\(1\).*linked available=false' -and
+               $out -match 'DESKTOP_DIAG target.*elevation=Some\(1\).*linked available=false' -and
+               $out -match 'DESKTOP_DIAG session_active=true.*input_default=true.*thread_default=true' -and
+               $out -match 'DESKTOP_DIAG process.*same_user=true.*protection_none=true.*foreground_exact=true.*single_monitor=true' -and
+               $out -match 'DESKTOP_DIAG window safe=true'){
+                if(!$target.HasExited){$target.Kill($true);$target.WaitForExit()}
+                $target.Dispose();$target=$null
+                $child.Dispose();$child=$null
+                if(Test-Path -LiteralPath $state){Remove-Item -LiteralPath $state -Force}
+                $partial=Join-Path $dir 'target.json.new';if(Test-Path -LiteralPath $partial){Remove-Item -LiteralPath $partial -Force}
+                & (Join-Path $PSScriptRoot 'verify-desktop-input-standard-ci.ps1') -FixtureDir $dir -TargetTitle $title -Repo $repo -CargoExe $cargo
+            }
         }else{throw 'Actual input result marker absent; do not claim a verification'}
     }finally{Pop-Location}
 }finally{
