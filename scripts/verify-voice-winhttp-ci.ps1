@@ -107,7 +107,7 @@ try {
     $env:TAKT_VOICE_TEST_PASSWORD_A=$state.a.password
     $env:TAKT_VOICE_TEST_USER_B=$state.b.username
     $env:TAKT_VOICE_TEST_PASSWORD_B=$state.b.password
-    # Actual production WinHTTP client, trusted TLS, synthetic PCMU only.
+    # Actual production WinHTTP client, trusted TLS, synthetic PCMU and JPEG only.
     # Bound the child test so a native driver/socket cannot hold trust open.
     Write-Host 'CI fixture: local Accounts fixture ready; starting native WinHTTP voice and media tests.'
     $cargo=(Get-Command cargo.exe -ErrorAction Stop).Source

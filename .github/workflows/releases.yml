@@ -150,7 +150,7 @@ jobs:
             echo
             echo "Android 10+: open the APK to install. $(cat signing.txt)"
             echo
-            echo "Alpha build from $GITHUB_REF_NAME at $GITHUB_SHA. Community chat requires an Accounts server with a trusted HTTPS certificate. The server can access community text and live group voice; HTTPS/WSS is not end-to-end encryption."
+            echo "Alpha build from $GITHUB_REF_NAME at $GITHUB_SHA. Community chat requires an Accounts server with a trusted HTTPS certificate. The server can access community text, live group voice and visual frames; HTTPS/WSS is not end-to-end encryption. Camera and screen sharing are limited visual-media alpha features; consensual pointer guidance does not operate the host OS."
           } > notes.md
           if gh release view "$tag" --json isDraft --jq .isDraft > draft; then
             if grep -qx false draft; then exit 0; fi
