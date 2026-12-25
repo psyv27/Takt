@@ -42,7 +42,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
-      - run: node --check accounts/public/app.js && node --check accounts/public/sw.js
+      - run: npm ci --prefix accounts --ignore-scripts --omit=optional
+      - run: node --check accounts/public/app.js && node --check accounts/public/sw.js && node --check accounts/voice.mjs
       - run: node --test accounts/*.test.mjs integration/*.test.mjs
 
   android:
@@ -137,7 +138,7 @@ jobs:
             echo
             echo "Android 10+: open the APK to install. $(cat signing.txt)"
             echo
-            echo "Alpha build from $GITHUB_REF_NAME at $GITHUB_SHA. Community chat requires an Accounts server with a trusted HTTPS certificate. The server can read community messages."
+            echo "Alpha build from $GITHUB_REF_NAME at $GITHUB_SHA. Community chat requires an Accounts server with a trusted HTTPS certificate. The server can access community text and live group voice; HTTPS/WSS is not end-to-end encryption."
           } > notes.md
           if gh release view "$tag" --json isDraft --jq .isDraft > draft; then
             if grep -qx false draft; then exit 0; fi

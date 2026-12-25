@@ -214,8 +214,12 @@ export function openStore(path, communitySchema, messageSchema, now = () => Math
   }
   function authenticate(token, touch = true) {
     if (typeof token !== 'string' || !/^[a-zA-Z0-9_-]{43}$/.test(token)) fail(401, 'session');
+    return authenticateHash(digest(token),touch);
+  }
+  // Internal only: the media server stores session hashes, not login cookies.
+  function authenticateHash(key, touch = false) {
+    if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) fail(401, 'session');
     const at = now();
-    const key = digest(token);
     const row = db.prepare(`SELECT u.id,u.username,u.is_owner,s.last_seen FROM sessions s
       JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires>? AND s.last_seen>? AND u.disabled=0`)
       .get(key, at, at - idleLifetime);
@@ -288,7 +292,7 @@ export function openStore(path, communitySchema, messageSchema, now = () => Math
     return {ok:true};
   }
   return {
-    db, now, audit, ready, transaction, login, authenticate, limitAction, limitHistory, logout, admin, manage,
+    db, now, audit, ready, transaction, login, authenticate, authenticateHash, limitAction, limitHistory, logout, admin, manage,
     initialize: credentials => createAccount(credentials, true),
     register: (credentials, ip, previous) => createAccount(credentials, false, ip, previous),
     close: () => db.close(),

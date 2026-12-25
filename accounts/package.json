@@ -3,9 +3,14 @@
   "version": "0.1.0-dev",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24.15.0" },
+  "engines": {
+    "node": ">=24.15.0"
+  },
   "scripts": {
     "start": "node server.mjs serve",
     "test": "node --test *.test.mjs"
+  },
+  "dependencies": {
+    "ws": "8.23.4"
   }
 }

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { openStore, fail, fields, RequestError, sessionLifetime } from './identity.mjs';
 import { communitySchema, communities } from './communities.mjs';
 import { messageSchema, textMessages } from './messages.mjs';
+import { communityVoice, ticketPath } from './voice.mjs';
 
 export const openAccounts = (path, now) => openStore(path, communitySchema, messageSchema, now);
 const messages = {
@@ -22,6 +23,10 @@ const messages = {
   not_found: 'Запись недоступна.',
   limited: 'Слишком много попыток. Повторите через 15 минут.',
   busy: 'Сервис занят. Попробуйте чуть позже.',
+  voice_busy: 'Ваш аккаунт уже подключён к голосовому каналу.',
+  voice_full: 'Голосовой канал заполнен (не более восьми участников).',
+  voice_limited: 'Слишком много голосовых подключений. Повторите через минуту.',
+  voice_unavailable: 'Голосовой сервис заполнен или недоступен. Попробуйте позже.',
   invalid_invite: 'Приглашение недействительно или срок его действия истёк.',
   already_member: 'Вы уже состоите в этом сообществе.',
   limit_reached: 'Достигнут лимит. Удалите ненужные записи и повторите.',
@@ -76,6 +81,7 @@ export function accountServer(store, {key, cert, origin}) {
   if (url.protocol !== 'https:' || url.origin !== origin) throw new Error('Invalid HTTPS origin');
   const groups = communities(store.db, {fail, audit:store.audit, now:store.now});
   const chat = textMessages(store.db, {fail, now:store.now});
+  const voice = communityVoice(store, origin);
   const server = createServer({
     key, cert, minVersion:'TLSv1.3', maxHeaderSize: 8192, handshakeTimeout: 5000,
     headersTimeout: 8000, requestTimeout: 12000, connectionsCheckingInterval: 2000,
@@ -112,11 +118,14 @@ export function accountServer(store, {key, cert, origin}) {
       if (post && ['/api/register','/api/login'].includes(req.url)) {
         const fn = req.url === '/api/register' ? store.register : store.login;
         const session = await fn(data, req.socket.remoteAddress, token);
+        voice.revalidateAll(); // sign-in can replace/revoke an older session
         setSession(res, session.token);
         return json(res,200,{user:session.user});
       }
 
       const history = !post && /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/messages$/.exec(req.url);
+      const mediaTicket = post && ticketPath.exec(req.url);
+      if (mediaTicket) store.limitAction(token);
       if (post && req.url === '/api/action') store.limitAction(token, data.action === 'message.send');
       if (history) store.limitHistory(token);
       const result = store.transaction(() => {
@@ -130,6 +139,9 @@ export function accountServer(store, {key, cert, origin}) {
           if (history) return chat.history(actor, Number(history[1]), Number(history[2]));
           const match = /^\/api\/communities\/([1-9][0-9]{0,15})$/.exec(req.url);
           if (match) return groups.detail(actor, Number(match[1]));
+        } else if (mediaTicket) {
+          fields(data);
+          return voice.issue(actor,token,Number(mediaTicket[1]),Number(mediaTicket[2]));
         } else if (req.url === '/api/logout' || req.url === '/api/logout-all') {
           fields(data);
           store.logout(actor, token, req.url === '/api/logout-all');
@@ -143,6 +155,10 @@ export function accountServer(store, {key, cert, origin}) {
         }
         fail(404,'not_found');
       });
+      // Only committed mutations can evict media sessions. Run on this
+      // same turn before another WebSocket frame or response can be handled.
+      if (post && !mediaTicket && (['/api/logout','/api/logout-all'].includes(req.url) ||
+          (req.url === '/api/action' && data.action !== 'message.send'))) voice.revalidateAll();
       if (post && ['/api/logout','/api/logout-all'].includes(req.url)) setSession(res,null);
       json(res, 200, result);
     } catch (err) {
@@ -152,7 +168,7 @@ export function accountServer(store, {key, cert, origin}) {
       const code = known ? err.message : 'internal';
       if (!req.complete) res.setHeader('Connection','close');
       if (code === 'limited') res.setHeader('Retry-After','900');
-      if (['action_limited','message_limited','history_limited'].includes(code)) res.setHeader('Retry-After','60');
+      if (['action_limited','message_limited','history_limited','voice_limited'].includes(code)) res.setHeader('Retry-After','60');
       json(res, known ? err.status : 500, {error:code,message:messages[code]});
     }
   });
@@ -161,5 +177,6 @@ export function accountServer(store, {key, cert, origin}) {
   // Close idle connected sockets as well as timing out incomplete headers,
   // requests and handshakes. An idle peer must not hold a slot forever.
   server.setTimeout(15000);
+  voice.attach(server);
   return server;
 }

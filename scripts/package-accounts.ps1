@@ -1,5 +1,6 @@
 # Offline Accounts deployment archive. Does not include local DBs, secrets,
-# test fixtures, Git metadata, Node runtime or the unrelated relay/client files.
+# test fixtures, Git metadata, Node runtime or unrelated relay/client files.
+# Run npm ci --prefix accounts --ignore-scripts --omit=optional first.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
@@ -62,6 +63,26 @@ $allow = @(
     'accounts/identity.mjs',
     'accounts/messages.mjs',
     'accounts/package.json',
+    'accounts/package-lock.json',
+    'accounts/node_modules/ws/browser.js',
+    'accounts/node_modules/ws/index.js',
+    'accounts/node_modules/ws/LICENSE',
+    'accounts/node_modules/ws/package.json',
+    'accounts/node_modules/ws/README.md',
+    'accounts/node_modules/ws/wrapper.mjs',
+    'accounts/node_modules/ws/lib/buffer-util.js',
+    'accounts/node_modules/ws/lib/constants.js',
+    'accounts/node_modules/ws/lib/event-target.js',
+    'accounts/node_modules/ws/lib/extension.js',
+    'accounts/node_modules/ws/lib/limiter.js',
+    'accounts/node_modules/ws/lib/permessage-deflate.js',
+    'accounts/node_modules/ws/lib/receiver.js',
+    'accounts/node_modules/ws/lib/sender.js',
+    'accounts/node_modules/ws/lib/stream.js',
+    'accounts/node_modules/ws/lib/subprotocol.js',
+    'accounts/node_modules/ws/lib/validation.js',
+    'accounts/node_modules/ws/lib/websocket-server.js',
+    'accounts/node_modules/ws/lib/websocket.js',
     'accounts/public/app.js',
     'accounts/public/index.html',
     'accounts/public/manifest.webmanifest',
@@ -71,11 +92,24 @@ $allow = @(
     'accounts/public/takt-512.png',
     'accounts/server.mjs',
     'accounts/service.mjs',
+    'accounts/voice.mjs',
     'deploy/ACCOUNTS.md',
     'deploy/ANDROID.md',
     'deploy/backup-accounts.sh',
     'deploy/takt-accounts.service'
 )
+
+# Refuse packaging stale or unpinned dependency trees. npm ci verifies the
+# registry tarball integrity against package-lock.json before packaging.
+$package = Get-Content -LiteralPath (Join-Path $repo 'accounts/package.json') -Raw | ConvertFrom-Json
+$lock = Get-Content -LiteralPath (Join-Path $repo 'accounts/package-lock.json') -Raw | ConvertFrom-Json -AsHashtable
+$installed = Get-Content -LiteralPath (Join-Path $repo 'accounts/node_modules/ws/package.json') -Raw | ConvertFrom-Json
+$locked = $lock.packages['node_modules/ws']
+if ($package.dependencies.ws -cne $locked.version -or $installed.version -cne $locked.version -or
+    $locked.integrity -notmatch '^sha512-[A-Za-z0-9+/]+={0,2}$' -or
+    $locked.resolved -cne ("https://registry.npmjs.org/ws/-/ws-" + $locked.version + ".tgz")) {
+    throw 'Run npm ci --prefix accounts --ignore-scripts --omit=optional from the pinned lockfile.'
+}
 
 $baseName = "Takt-Accounts-$Release.zip"
 $zipPath = Join-Path $out $baseName

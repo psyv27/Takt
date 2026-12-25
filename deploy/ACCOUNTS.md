@@ -51,8 +51,10 @@ sudo ss -ltnp
 из официального дистрибутива Node.js, с проверкой подписи манифеста выпуска и
 SHA-256 архива против этого манифеста. Не исполнять скачанный `curl | sh`.
 Установить проверенные файлы Node в `/opt/takt-accounts/node/` (владелец root, без
-права записи сервисом). Внешних npm-зависимостей у Accounts нет; `npm install` на
-сервере не требуется. Для резервных копий нужен системный CLI `sqlite3`.
+права записи сервисом). Групповой голос использует библиотеку `ws`, закреплённую
+в `accounts/package-lock.json`. Сборка устанавливает её проверенные файлы из lockfile;
+на сервере `npm install` не требуется. Не подключать публичный сервер до проверки
+стендовой сборки с несколькими клиентами. Для резервных копий нужен CLI `sqlite3`.
 
 ```sh
 /opt/takt-accounts/node/bin/node --version
@@ -63,6 +65,8 @@ SHA-256 архива против этого манифеста. Не испол
 кандидат, который будет отправлен (из корня репозитория):
 
 ```sh
+npm ci --prefix accounts --ignore-scripts --omit=optional
+npm audit --prefix accounts --omit=dev --audit-level=moderate
 node --test accounts/*.test.mjs integration/*.test.mjs
 node --check accounts/public/app.js
 node --check accounts/public/sw.js
@@ -75,7 +79,14 @@ node --check accounts/public/sw.js
 ```sh
 release=accounts-pilot-001 # заменить уникальным идентификатором проверенной сборки
 tar -czf "$release.tar.gz" -C accounts \
-  server.mjs service.mjs identity.mjs communities.mjs messages.mjs package.json \
+  server.mjs service.mjs identity.mjs communities.mjs messages.mjs voice.mjs package.json package-lock.json \
+  node_modules/ws/browser.js node_modules/ws/index.js node_modules/ws/LICENSE \
+  node_modules/ws/package.json node_modules/ws/README.md node_modules/ws/wrapper.mjs \
+  node_modules/ws/lib/buffer-util.js node_modules/ws/lib/constants.js node_modules/ws/lib/event-target.js \
+  node_modules/ws/lib/extension.js node_modules/ws/lib/limiter.js node_modules/ws/lib/permessage-deflate.js \
+  node_modules/ws/lib/receiver.js node_modules/ws/lib/sender.js node_modules/ws/lib/stream.js \
+  node_modules/ws/lib/subprotocol.js node_modules/ws/lib/validation.js node_modules/ws/lib/websocket-server.js \
+  node_modules/ws/lib/websocket.js \
   public/index.html public/style.css public/app.js public/manifest.webmanifest \
   public/sw.js public/takt-192.png public/takt-512.png
 sha256sum "$release.tar.gz"
@@ -104,8 +115,10 @@ stage="$HOME/accounts-pilot-stage" # указать фактический ра�
 release=accounts-pilot-001
 dest="/opt/takt-accounts/releases/$release"
 sudo mkdir -m 0755 "$dest" # новый, не существующий каталог
-sudo install -d -m 0755 "$dest/public"
-sudo install -o root -g root -m 0644 "$stage"/{server,service,identity,communities,messages}.mjs "$stage/package.json" "$dest/"
+sudo install -d -m 0755 "$dest/public" "$dest/node_modules/ws/lib"
+sudo install -o root -g root -m 0644 "$stage"/{server,service,identity,communities,messages,voice}.mjs "$stage"/{package.json,package-lock.json} "$dest/"
+sudo install -o root -g root -m 0644 "$stage/node_modules/ws/"{browser.js,index.js,LICENSE,package.json,README.md,wrapper.mjs} "$dest/node_modules/ws/"
+sudo install -o root -g root -m 0644 "$stage/node_modules/ws/lib/"{buffer-util.js,constants.js,event-target.js,extension.js,limiter.js,permessage-deflate.js,receiver.js,sender.js,stream.js,subprotocol.js,validation.js,websocket-server.js,websocket.js} "$dest/node_modules/ws/lib/"
 sudo install -o root -g root -m 0644 "$stage/public/"{index.html,style.css,app.js,manifest.webmanifest,sw.js,takt-192.png,takt-512.png} "$dest/public/"
 sudo ln -s "$dest" /opt/takt-accounts/current # только первая установка
 )
