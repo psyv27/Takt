@@ -127,3 +127,21 @@ test('an in-flight login cannot undo a revocation', async t=>{
   await assert.rejects(inFlight,bad(401));
   assert.throws(()=>s.authenticate(member.token),bad(401));
 });
+
+test('mutation limit is account-scoped across sessions and survives restart', async t=>{
+  const {s,reopen,advance}=isolated(t);
+  const owner=make('emil'), guest=make('guest');
+  await s.initialize(owner);
+  const root=await s.login(owner,peer);
+  const member=await s.register(guest,peer);
+  const second=await s.login(guest,peer);
+  for (let i=0;i<120;i++) s.limitAction(i % 2 ? member.token : second.token);
+  const again=reopen();
+  assert.throws(()=>again.limitAction(member.token),bad(429));
+  assert.throws(()=>again.limitAction(second.token),bad(429));
+  assert.throws(()=>again.limitAction('invalid'),bad(401));
+  assert.ok(again.authenticate(member.token)); // read access unaffected
+  again.limitAction(root.token); // unrelated account unaffected
+  advance(60);
+  again.limitAction(member.token);
+});

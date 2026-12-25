@@ -43,6 +43,7 @@ const VOICE: i32 = 23;
 const GAMING: i32 = 24;
 const RELAY_ADDR: i32 = 25;
 const HOST_KEY: i32 = 26;
+const ACCOUNTS: i32 = 27;
 // Allow pasted leading/trailing whitespace; validate exactly 64 hex characters.
 const HOST_KEY_LIMIT: usize = 128;
 const RELAY_LIMIT: usize = 300;
@@ -257,7 +258,7 @@ unsafe fn button(i: &Draw) {
     } else {
         (SOFT, WHITE)
     };
-    fill(d, i.rect, if id == GAMING { BASE } else { PANEL });
+    fill(d, i.rect, if matches!(id, GAMING | ACCOUNTS) { BASE } else { PANEL });
     round(d, i.rect, 8, bg);
     let f = SendMessageW(i.hwnd, 0x31, 0, 0) as H;
     if matches!(id, GENERAL | GAMES) {
@@ -422,6 +423,7 @@ impl Layout {
         let voice_y = top + section + 107;
         let (a, b, w, h) = match id {
             GAMING => (self.width - 219, 11, 204, 32),
+            ACCOUNTS => (self.width - 326, 11, 98, 32),
             NET => (x, top + 29, sw, 26),
             RELAY_ADDR => (x + 6, top + 81, sw - 12, 23),
             HOST_KEY => (x + 6, top + 131, sw - 12, 23),
@@ -578,6 +580,7 @@ impl App {
             (GAMES, "# игры", 1),
             (VOICE, "Войти в голос", 1),
             (GAMING, "", 1),
+            (ACCOUNTS, "Аккаунт", 1),
         ] {
             a.control(id, s, a.layout.slot(id, false), fi);
         }
@@ -699,7 +702,7 @@ impl App {
         self.invalidate();
     }
     unsafe fn position(&self) {
-        for id in NET..=HOST_KEY {
+        for id in NET..=ACCOUNTS {
             let r = self.layout.slot(id, self.mode == Mode::Connected);
             MoveWindow(
                 self.child(id),
@@ -738,6 +741,7 @@ impl App {
         }
         self.show(LEAVE, !idle);
         self.show(GAMING, true);
+        self.show(ACCOUNTS, true);
         self.show(LOG, !self.selected().history.is_empty());
         self.show(CLEAR, !self.selected().history.is_empty());
         self.enable(NET, idle);
@@ -999,6 +1003,7 @@ impl App {
             return;
         }
         match id {
+            ACCOUNTS => crate::account_ui::open(self.w),
             NET if self.mode == Mode::Idle => self.select_ip(),
             CREATE if self.mode == Mode::Idle => {
                 let result = match self.hosting {
@@ -1132,7 +1137,7 @@ impl App {
                 status,
                 150,
                 11,
-                l.width - 389,
+                l.width - 488,
                 32,
                 if linked { MINT } else { SUB },
                 0,
@@ -1575,6 +1580,15 @@ pub fn run() {
         SetFocus(GetDlgItem(w, CREATE));
         let mut m: Msg = zeroed();
         while GetMessageW(&mut m, 0, 0, 0) > 0 {
+            // The native account window has its own tab order; do not route
+            // its keyboard input to the private-room controls.
+            if crate::account_ui::owns_message(m.hwnd) {
+                if !crate::account_ui::dialog_message(&mut m) {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+                continue;
+            }
             if m.id == 0x100 {
                 let focus = GetFocus();
                 if m.w == 9 {

@@ -191,6 +191,32 @@ test('suspension invalidates outstanding invitations even after account reactiva
   assert.throws(() => accept(guest, pending.code), expired);
 });
 
+test('stale invitations cannot outlive the issuer privilege or revive after promotion', t => {
+  const { db, create, invite, accept, detail, perform } = fixture(t);
+  const communityId = create();
+  accept(mod, invite(communityId).code);
+  const scope = { communityId, userId: mod.id };
+  perform(owner, 'member.role', { ...scope, role: 'moderator' });
+  const pending = Array.from({ length: 50 }, () => invite(communityId, mod));
+  // Simulate legacy or repaired membership records with stale invitation rows.
+  db.prepare("UPDATE community_members SET role='member' WHERE community_id=? AND user_id=?")
+    .run(communityId, mod.id);
+  assert.deepEqual(detail(owner, communityId).invites, []);
+  assert.throws(() => accept(guest, pending[0].code), expired);
+  // Even a full quota of stale invitations cannot block new valid ones.
+  const fresh = invite(communityId);
+  assert.equal(detail(owner, communityId).invites.length, 1);
+  assert.throws(() => accept(guest, pending[0].code), expired);
+
+  perform(owner, 'member.role', { ...scope, role: 'moderator' });
+  const old = invite(communityId, mod);
+  db.prepare("UPDATE community_members SET role='member' WHERE community_id=? AND user_id=?")
+    .run(communityId, mod.id);
+  perform(owner, 'member.role', { ...scope, role: 'moderator' });
+  assert.throws(() => accept(guest, old.code), expired);
+  accept(guest, fresh.code);
+});
+
 test('failed audit rolls back both membership and invitation consumption', t => {
   const { db, create, invite, accept, list } = fixture(t);
   const pending = invite(create());

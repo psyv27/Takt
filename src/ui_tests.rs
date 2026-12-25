@@ -31,7 +31,7 @@ unsafe fn render(name: &str) {
         let bmp = CreateCompatibleBitmap(dc, x, y);
         let old = SelectObject(mem, bmp);
         app.paint(mem, false);
-        for id in NET..=HOST_KEY {
+        for id in NET..=ACCOUNTS {
             let ctrl = app.child(id);
             if GetWindowLongW(ctrl, -16) & 0x10000000 == 0 {
                 continue;
@@ -278,7 +278,7 @@ fn controls_fit_each_responsive_layout() {
         (1650, 920),
     ] {
         let l = Layout::new(w, h);
-        for id in NET..=HOST_KEY {
+        for id in NET..=ACCOUNTS {
           for connected in [true, false] {
             let r = l.slot(id, connected);
             assert!(
@@ -296,6 +296,7 @@ fn controls_fit_each_responsive_layout() {
         assert!(l.slot(GATE, true).bottom < l.slot(LEAVE, true).top);
         assert!(l.slot(LOG, true).bottom < l.slot(INPUT, true).top);
         assert!(l.slot(INPUT, true).right < l.slot(SEND, true).left);
+        assert!(l.slot(ACCOUNTS,true).right < l.slot(GAMING,true).left);
     }
 }
 

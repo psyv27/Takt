@@ -5,6 +5,8 @@ import { communitySchema, communities } from './communities.mjs';
 
 export const openAccounts = (path, now) => openStore(path, communitySchema, now);
 const messages = {
+  owner_setup: 'Сначала необходимо настроить владельца сервера.',
+  action_limited: 'Слишком много действий. Повторите через минуту.',
   invalid_request: 'Проверьте данные запроса.',
   invalid_username: 'Используйте 3–32 латинские буквы, цифры или знак подчёркивания.',
   invalid_password: 'Пароль должен содержать от 15 до 128 символов без переносов строк и управляющих знаков.',
@@ -104,6 +106,7 @@ export function accountServer(store, {key, cert, origin}) {
         return json(res,200,{user:session.user});
       }
 
+      if (post && req.url === '/api/action') store.limitAction(token);
       const result = store.transaction(() => {
         const actor = store.authenticate(token);
         if (!post) {
@@ -133,10 +136,14 @@ export function accountServer(store, {key, cert, origin}) {
       const code = known ? err.message : 'internal';
       if (!req.complete) res.setHeader('Connection','close');
       if (code === 'limited') res.setHeader('Retry-After','900');
+      if (code === 'action_limited') res.setHeader('Retry-After','60');
       json(res, known ? err.status : 500, {error:code,message:messages[code]});
     }
   });
   server.maxConnections = 100;
   server.maxRequestsPerSocket = 100;
+  // Close idle connected sockets as well as timing out incomplete headers,
+  // requests and handshakes. An idle peer must not hold a slot forever.
+  server.setTimeout(15000);
   return server;
 }

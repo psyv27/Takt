@@ -8,6 +8,8 @@
 *.css text eol=lf
 *.json text eol=lf
 *.ps1 text eol=lf
+*.sh text eol=lf
+*.service text eol=lf
 Cargo.lock text eol=lf
 .gitattributes text eol=lf
 .gitignore text eol=lf

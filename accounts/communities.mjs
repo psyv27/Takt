@@ -108,8 +108,10 @@ export function communities(db, { fail, audit, now }) {
       members: rows(`SELECT u.id, u.username, m.role FROM community_members m
         JOIN users u ON u.id = m.user_id WHERE m.community_id = ? ORDER BY u.id`, id),
       invites: moderate ? rows(`SELECT i.id, i.expires_at AS expiresAt FROM community_invites i
-        JOIN users u ON u.id = i.issuer_id WHERE i.community_id = ? AND i.expires_at > ?
-        AND u.disabled = 0 ORDER BY i.id`, id, now()) : [],
+        JOIN users u ON u.id = i.issuer_id
+        LEFT JOIN community_members issuer ON issuer.community_id = i.community_id AND issuer.user_id = i.issuer_id
+        WHERE i.community_id = ? AND i.expires_at > ? AND u.disabled = 0
+        AND (u.is_owner = 1 OR issuer.role IN ('owner', 'moderator')) ORDER BY i.id`, id, now()) : [],
     };
   }
 
@@ -142,7 +144,9 @@ export function communities(db, { fail, audit, now }) {
       if (typeof data.code !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(data.code)) invalidInvite();
       const invite = one(`SELECT i.id, i.community_id FROM community_invites i
         JOIN users u ON u.id = i.issuer_id
-        WHERE i.code_hash = ? AND i.expires_at > ? AND u.disabled = 0`, digest(data.code), now());
+        LEFT JOIN community_members issuer ON issuer.community_id = i.community_id AND issuer.user_id = i.issuer_id
+        WHERE i.code_hash = ? AND i.expires_at > ? AND u.disabled = 0
+        AND (u.is_owner = 1 OR issuer.role IN ('owner', 'moderator'))`, digest(data.code), now());
       if (!invite) invalidInvite();
       const id = invite.community_id;
       if (one('SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ?', id, actor.id)) {
@@ -183,7 +187,14 @@ export function communities(db, { fail, audit, now }) {
         break;
       case 'invite.create': {
         const time = now();
-        run('DELETE FROM community_invites WHERE community_id = ? AND expires_at <= ?', id, time);
+        // Expired or no longer authorized codes may not occupy the invitation
+        // quota (even if an old database has stale invitation rows).
+        run(`DELETE FROM community_invites WHERE community_id = ? AND (expires_at <= ? OR NOT EXISTS (
+          SELECT 1 FROM users u LEFT JOIN community_members issuer
+          ON issuer.community_id = community_invites.community_id AND issuer.user_id = u.id
+          WHERE u.id = community_invites.issuer_id AND u.disabled = 0
+          AND (u.is_owner = 1 OR issuer.role IN ('owner', 'moderator'))
+        ))`, id, time);
         checkLimit('SELECT count(*) AS n FROM community_invites WHERE community_id = ?', id, 50);
         result.code = randomBytes(32).toString('base64url');
         result.expiresAt = time + inviteLifetime;
@@ -206,7 +217,9 @@ export function communities(db, { fail, audit, now }) {
         } else {
           run('UPDATE community_members SET role = ? WHERE community_id = ? AND user_id = ?', data.role, id, userId);
         }
-        if (member.role === 'moderator' && data.role !== 'moderator') {
+        // On privilege transitions, including a later promotion, discard
+        // any prior codes rather than silently resurrecting stale ones.
+        if (action === 'member.remove' || member.role !== data.role) {
           run('DELETE FROM community_invites WHERE community_id = ? AND issuer_id = ?', id, userId);
         }
         target += ':' + userId;

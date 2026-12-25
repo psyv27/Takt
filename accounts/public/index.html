@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Takt · Учётная запись</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <defs>
+      <symbol id="wave" viewBox="0 0 36 36">
+        <path d="M4 15v6m7-12v18m7-23v28m7-22v16m7-12v8" stroke-width="4.4"/>
+      </symbol>
+      <symbol id="hash" viewBox="0 0 24 24"><path d="M10 3 6 21M18 3l-4 18M4 9h17M3 15h17"/></symbol>
+      <symbol id="sound" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3zM16 8q4 4 0 8M19 5q7 7 0 14"/></symbol>
+      <symbol id="people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 20a7 6 0 0 1 14 0M16 5a3.5 3.5 0 0 1 0 6.5M18 15q4 1 4 5"/></symbol>
+      <symbol id="link" viewBox="0 0 24 24"><path d="m9 15 6-6m-4.5-.2 4-4a3.5 3.5 0 0 1 5 5l-4 4m-2 1.4-4 4a3.5 3.5 0 0 1-5-5l4-4"/></symbol>
+      <symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 6-8 11-8-5-8-11V5zM9 12l2 2 4-5"/></symbol>
+      <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+      <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+      <symbol id="edit" viewBox="0 0 24 24"><path d="m4 15 12-12 5 5-12 12-6 1zM13 6l5 5"/></symbol>
+      <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></symbol>
+      <symbol id="logout" viewBox="0 0 24 24"><path d="M11 4H4v16h7M9 12h12m-5-5 5 5-5 5"/></symbol>
+      <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 10a8.2 8.2 0 1 0-.8 6M20 4v6h-6"/></symbol>
+      <symbol id="menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+      <symbol id="copy" viewBox="0 0 24 24"><rect width="12" height="13" x="9" y="8" rx="2"/><path d="M5 16H3V3h12v1"/></symbol>
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+      <symbol id="key" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></symbol>
+      <symbol id="eye" viewBox="0 0 24 24"><path d="M2 12Q12-3 22 12 12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="hide" viewBox="0 0 24 24"><path d="M3 3l18 18M8 6q8-4 14 6l-3 4M5 8l-3 4q6 10 14 6"/></symbol>
+    </defs>
+  </svg>
+  <main id="start" class="center">
+    <div class="loading" role="status">Загрузка Takt…</div>
+    <noscript>Чтобы открыть панель, включите JavaScript.</noscript>
+  </main>
+  <main id="auth" class="center" hidden>
+    <div class="auth-card">
+      <div class="cover">
+        <div class="brand"><svg class="icon"><use href="#wave"/></svg>Takt</div>
+        <svg class="art" viewBox="0 0 400 276" aria-hidden="true">
+          <defs>
+            <linearGradient id="tile" x2="1" y2="1">
+              <stop stop-color="#caffee"/><stop offset="1" stop-color="#4dd6b9"/>
+            </linearGradient>
+            <linearGradient id="slate" x2="1" y2="1">
+              <stop stop-color="#455a60"/><stop offset="1" stop-color="#243337"/>
+            </linearGradient>
+          </defs>
+          <g fill="none" stroke="#96f5da" stroke-opacity=".23">
+            <ellipse cx="200" cy="139" rx="195" ry="73" transform="rotate(-19 200 139)"/>
+            <ellipse cx="200" cy="139" rx="180" ry="84" transform="rotate(24 200 139)" stroke-dasharray="4 6"/>
+            <circle cx="200" cy="139" r="117" stroke-opacity=".12"/>
+          </g>
+          <g fill="#90efd8">
+            <circle cx="36" cy="151" r="4"/><circle cx="298" cy="205" r="3"/><circle cx="155" cy="31" r="2"/>
+            <path d="m345 101 3 10 10 3-10 3-3 10-3-10-10-3 10-3ZM128 216l2 7 7 2-7 2-2 7-2-7-7-2 7-2Z"/>
+          </g>
+          <g stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7">
+            <g transform="translate(53 59) rotate(-13 34 34)">
+              <rect y="5" width="68" height="68" rx="19" fill="#192226"/>
+              <rect width="68" height="68" rx="19" fill="url(#slate)" stroke="#62837f" stroke-width="1"/>
+              <use href="#hash" x="15" y="15" width="38" height="38" fill="none" stroke="#b0f6e7"/>
+            </g>
+            <g transform="translate(272 151) rotate(14 38 38)">
+              <rect y="6" width="76" height="76" rx="22" fill="#192226"/>
+              <rect width="76" height="76" rx="22" fill="url(#slate)" stroke="#62837f" stroke-width="1"/>
+              <use href="#people" x="17" y="17" width="42" height="42" fill="none" stroke="#b0f6e7"/>
+            </g>
+            <g transform="translate(135 72) rotate(-9 65 65)">
+              <rect y="9" width="130" height="130" rx="38" fill="#359881"/>
+              <rect width="130" height="130" rx="38" fill="url(#tile)" stroke="#c7ffed"/>
+              <use href="#wave" x="25" y="25" width="80" height="80" fill="none" stroke="#153931"/>
+            </g>
+          </g>
+        </svg>
+        <div class="intro">
+          <h2>Ваши сообщества</h2>
+          <p>Управляйте каналами, приглашениями и&nbsp;правами участников в одном месте.</p>
+        </div>
+      </div>
+      <form id="credentials" method="post">
+        <h1 id="auth-title">Вход в Takt</h1>
+        <label for="username">Имя пользователя</label>
+        <div class="field">
+          <span aria-hidden="true">@</span>
+          <input id="username" autocomplete="username" required pattern="[a-zA-Z0-9_]{3,32}" maxlength="32" autocapitalize="none" spellcheck="false" title="От 3 до 32 символов, латинские буквы, цифры и знак подчёркивания">
+        </div>
+        <p id="username-help" class="hint" hidden>3–32 символа. Латинские буквы, цифры и знак подчёркивания.</p>
+        <label for="password">Пароль</label>
+        <div class="field">
+          <svg class="icon"><use href="#key"/></svg>
+          <input id="password" type="password" autocomplete="current-password" required>
+          <button type="button" id="reveal" class="icon-button" aria-label="Показать пароль"><svg class="icon"><use href="#eye"/></svg></button>
+        </div>
+        <p id="password-help" class="hint" hidden>От 15 до 128 символов.</p>
+        <p class="error" id="auth-error" role="alert"></p>
+        <button class="primary" id="submit-auth"><span>Войти</span><svg class="icon"><use href="#arrow"/></svg></button>
+        <div class="switch"><span>Нет аккаунта?</span> <button class="flat" type="button" id="switch-auth">Зарегистрироваться</button></div>
+      </form>
+    </div>
+  </main>
+  <div id="panel" hidden>
+    <header class="mobile">
+      <button class="icon-button" id="open-menu" aria-label="Открыть меню"><svg class="icon"><use href="#menu"/></svg></button>
+      <div class="brand"><svg class="icon"><use href="#wave"/></svg>Takt</div>
+    </header>
+    <aside id="sidebar">
+      <div class="brand"><svg class="icon"><use href="#wave"/></svg>Takt
+        <button class="icon-button close-menu" id="close-menu" aria-label="Закрыть меню"><svg class="icon"><use href="#close"/></svg></button>
+      </div>
+      <nav id="navigation" aria-label="Сообщества"></nav>
+      <div id="account"></div>
+    </aside>
+    <main id="content" tabindex="-1"></main>
+  </div>
+  <dialog id="drawer" aria-label="Меню"></dialog>
+  <dialog id="modal" aria-labelledby="modal-title"></dialog>
+  <div id="notice" role="status"></div>
+</body>
+</html>

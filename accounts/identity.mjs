@@ -17,6 +17,8 @@ export function fields(data, ...expected) {
 }
 export const sessionLifetime = 12 * 3600;
 const idleLifetime = 30 * 60;
+const actionWindow = 60;
+const actionsPerWindow = 120;
 const digest = text => createHash('sha256').update(text).digest('hex');
 const hash = promisify(argon2);
 const profile = 'argon2id-v19-m32768-t3-p1';
@@ -132,21 +134,22 @@ export function openStore(path, communitySchema, now = () => Math.floor(Date.now
       busy--;
     }
   }
+  function consumeBuckets(buckets) {
+    const at = now();
+    db.prepare('DELETE FROM attempts WHERE expires<=?').run(at);
+    for (const [key, max, seconds] of buckets) {
+      const row = db.prepare(`INSERT INTO attempts(bucket,expires,hits) VALUES(?,?,1)
+        ON CONFLICT(bucket) DO UPDATE SET hits=min(hits+1,?) RETURNING hits`)
+        .get(digest(key), at + seconds, max + 1);
+      if (row.hits > max) return false;
+    }
+    return true;
+  }
   function limit(buckets) {
     // A capacity refusal is not a login attempt. No await occurs between this
     // check and reserving an Argon2 slot on this process's event loop.
     if (busy >= 2) fail(503, 'busy');
-    const at = now();
-    const allowed = transaction(() => {
-      db.prepare('DELETE FROM attempts WHERE expires<=?').run(at);
-      for (const [key, max, seconds] of buckets) {
-        const row = db.prepare(`INSERT INTO attempts(bucket,expires,hits) VALUES(?,?,1)
-          ON CONFLICT(bucket) DO UPDATE SET hits=hits+1 RETURNING hits`)
-          .get(digest(key), at + seconds);
-        if (row.hits > max) return false;
-      }
-      return true;
-    });
+    const allowed = transaction(() => consumeBuckets(buckets));
     if (!allowed) fail(429, 'limited');
   }
   function issue(id, previous) {
@@ -201,7 +204,7 @@ export function openStore(path, communitySchema, now = () => Math.floor(Date.now
       return issue(row.id, previous);
     });
   }
-  function authenticate(token) {
+  function authenticate(token, touch = true) {
     if (typeof token !== 'string' || !/^[a-zA-Z0-9_-]{43}$/.test(token)) fail(401, 'session');
     const at = now();
     const key = digest(token);
@@ -209,8 +212,20 @@ export function openStore(path, communitySchema, now = () => Math.floor(Date.now
       JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires>? AND s.last_seen>? AND u.disabled=0`)
       .get(key, at, at - idleLifetime);
     if (!row) fail(401, 'session');
-    if (row.last_seen < at) db.prepare('UPDATE sessions SET last_seen=? WHERE token_hash=?').run(at,key);
+    if (touch && row.last_seen < at) db.prepare('UPDATE sessions SET last_seen=? WHERE token_hash=?').run(at,key);
     return asActor(row);
+  }
+  function limitAction(token) {
+    // Charge authenticated mutation attempts, including rejected actions, in
+    // a separate commit so a failed operation cannot roll back its quota.
+    // The mutation then re-authenticates in its own transaction: revocation
+    // between these transactions can never grant access. Reads and logout are
+    // deliberately not throttled by the mutation budget.
+    const allowed = transaction(() => {
+      const actor = authenticate(token, false);
+      return consumeBuckets([['action-user:' + actor.id, actionsPerWindow, actionWindow]]);
+    });
+    if (!allowed) fail(429, 'action_limited');
   }
   function revoke(id) {
     db.prepare('UPDATE users SET generation=generation+1 WHERE id=?').run(id);
@@ -242,19 +257,21 @@ export function openStore(path, communitySchema, now = () => Math.floor(Date.now
     const {userId, disabled} = data;
     if (!Number.isSafeInteger(userId) || userId < 1 ||
         (disable && typeof disabled !== 'boolean')) fail(400, 'invalid_request');
-    const user = db.prepare('SELECT is_owner FROM users WHERE id=?').get(userId);
+    const user = db.prepare('SELECT is_owner,disabled FROM users WHERE id=?').get(userId);
     if (!user) fail(404, 'not_found');
     if (user.is_owner) fail(403, 'forbidden');
     if (disable) {
       db.prepare('UPDATE users SET disabled=? WHERE id=?').run(+disabled,userId);
-      if (disabled) groups.revokeIssued(userId);
+      // Also clear stale codes on reactivation, so a prior disabled account
+      // cannot regain an invitation that should have been invalidated.
+      if (disabled || user.disabled) groups.revokeIssued(userId);
     }
     revoke(userId);
     audit(actor.id, disable && !disabled ? 'user.enable' : action, userId);
     return {ok:true};
   }
   return {
-    db, now, audit, ready, transaction, login, authenticate, logout, admin, manage,
+    db, now, audit, ready, transaction, login, authenticate, limitAction, logout, admin, manage,
     initialize: credentials => createAccount(credentials, true),
     register: (credentials, ip, previous) => createAccount(credentials, false, ip, previous),
     close: () => db.close(),
