@@ -24,7 +24,8 @@ async function until(fn,label,timeout=12000) {
   do {const result=await fn();if(result)return result;await delay(40);}while(Date.now()<end);
   throw new Error('Timed out: '+label);
 }
-test('real Chromium web voice: two native peers, permission/mute, gains, devices, text navigation and teardown',
+for(const mobileEntry of [false,true]) test(
+ `real Chromium ${mobileEntry?'fresh mobile touch':'desktop'} web voice: native peers, permission/mute, gains, devices, text navigation and teardown`,
  {skip:!browser,timeout:120000},async()=>{
   assert.ok(existsSync(browser));
   const tempRoot=realpathSync(tmpdir());
@@ -136,23 +137,33 @@ test('real Chromium web voice: two native peers, permission/mute, gains, devices
     const has=(selector,text)=>when('document.querySelector('+JSON.stringify(selector)+')?.textContent.includes('+JSON.stringify(text)+')','visible '+selector);
     const fill=(selector,value)=>evaluate('(()=>{const e=document.querySelector('+JSON.stringify(selector)+');e.value='+JSON.stringify(value)+';e.dispatchEvent(new Event("input",{bubbles:true}));})()');
     const click=selector=>evaluate('document.querySelector('+JSON.stringify(selector)+').click()');
+    let touchEntry=mobileEntry;
     async function gesture(selector) {
       const point=await evaluate('(()=>{const el=document.querySelector('+JSON.stringify(selector)+');if(!el||el.disabled)return null;el.scrollIntoView({block:"nearest"});const r=el.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})()');
       assert.ok(point,'gesture target missing or disabled: '+selector);
-      await send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
-      await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+      if(touchEntry){
+        await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+      }else{
+        await send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+        await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+      }
     }
     async function capture(name) {
-      if(!screenshots)return;
+      if(!screenshots||mobileEntry)return;
       await delay(160);
       const data=await send('Page.captureScreenshot',{format:'png',fromSurface:true});
       writeFileSync(join(screenshots,name),Buffer.from(data.data,'base64'));
     }
     const micSelector='.voice-room-controls button[aria-label="Включить микрофон"]';
     await send('Runtime.enable');await send('Page.enable');
+    if(mobileEntry){
+      await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:2,mobile:true});
+      await send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    }
     await when('Boolean(document.querySelector("#auth")&&!document.querySelector("#auth").hidden)','login page');
     await fill('#username',web.username);await fill('#password',web.password);
-    await click('#submit-auth');
+    if(mobileEntry)await gesture('#submit-auth');else await click('#submit-auth');
     await has('#content','Свои · голосовой тест');
     // Actual browser APIs, with one deliberate denied permission and Chromium's
     // generated (never physical) audio stream for subsequent user gestures.
@@ -181,7 +192,13 @@ test('real Chromium web voice: two native peers, permission/mute, gains, devices
         return s;
       };
     })()`);
-    await gesture('button.voice-link');
+    if(mobileEntry){
+      await gesture('#content .open-chat');
+      await when('Boolean(document.querySelector("#chat-message"))','fresh mobile chat');
+      await gesture('#open-menu');
+      await when('document.querySelector("#drawer").open','mobile drawer');
+      await gesture('#drawer button.voice-link');
+    }else await gesture('button.voice-link');
     await when('voice.snapshot()?.phase==="ready"&&voice.snapshot().participants.length===3&&media.snapshot().phase==="ready"','three-way real browser join');
     assert.equal(await evaluate('window.__gumCalls'),0,'join must not ask for microphone');
     assert.equal(await evaluate('voice.snapshot().micOn'),false);
@@ -210,6 +227,11 @@ test('real Chromium web voice: two native peers, permission/mute, gains, devices
       for(let i=0;i<count;i++){const packet=Buffer.alloc(325,byte);packet[0]=1;packet.writeUInt32BE(peer.seq++,1);peer.socket.send(packet);await delay(40);}
     }
     await Promise.all([pulse(p1),pulse(p2),until(async()=>await peak()>.03,'actual browser playback signal',4000)]);
+    if(mobileEntry){
+      touchEntry=false;
+      await send('Emulation.setTouchEmulationEnabled',{enabled:false});
+      await send('Emulation.setDeviceMetricsOverride',{width:1536,height:1024,deviceScaleFactor:1,mobile:false});
+    }
     const p1id=a.data.user.id,p2id=b.data.user.id;
     // Change the visible slider; a local zero gain must not affect a remote
     // mic state or the other participant's playback.
