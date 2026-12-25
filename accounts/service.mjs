@@ -168,9 +168,16 @@ export function accountServer(store, {key, cert, origin}) {
           const match = /^\/api\/communities\/([1-9][0-9]{0,15})$/.exec(req.url);
           if (match) return groups.detail(actor, Number(match[1]));
         } else if (voiceTicket || mediaTicket) {
-          fields(data);
+          // Empty body is the original v1 contract; only an explicit, exact
+          // {version:2} opts into the newer wire. Ticket binds this choice.
+          let version=1;
+          if(Object.keys(data).length!==0){
+            fields(data,'version');
+            if(data.version!==2)fail(400,'invalid_request');
+            version=2;
+          }
           const match=mediaTicket || voiceTicket;
-          return (mediaTicket?media:voice).issue(actor,token,Number(match[1]),Number(match[2]),webTicket?'web':'native');
+          return (mediaTicket?media:voice).issue(actor,token,Number(match[1]),Number(match[2]),webTicket?'web':'native',version);
         } else if (req.url === '/api/logout' || req.url === '/api/logout-all') {
           fields(data);
           store.logout(actor, token, req.url === '/api/logout-all');

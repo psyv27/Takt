@@ -54,10 +54,10 @@ async function start(t) {
     const d=(await call('/api/communities/'+cid,undefined,a.cookie)).data;
     return {cid,voice:d.channels.filter(c=>c.kind==='voice').map(c=>c.id),text:d.channels.find(c=>c.kind==='text').id};
   }
-  const ticket=async(a,cid,chid,web=false,status=200,headers={},purpose='media')=>
-    (await call(path(cid,chid,web,true,purpose),{},a?.cookie,status,headers)).data;
-  async function connect(cid,chid,token,{web=false,cookie,status=101,headers={},purpose='media',fetchMetadata=true,protocolHeaders,omitOrigin=false}={}) {
-    const p=purpose==='media'?protocol:'takt.voice.pcmu.v1';
+  const ticket=async(a,cid,chid,web=false,status=200,headers={},purpose='media',version=1)=>
+    (await call(path(cid,chid,web,true,purpose),version===1?{}:{version},a?.cookie,status,headers)).data;
+  async function connect(cid,chid,token,{web=false,cookie,status=101,headers={},purpose='media',fetchMetadata=true,protocolHeaders,omitOrigin=false,version=1}={}) {
+    const p=purpose==='media'?(version===2?'takt.media.jpeg.v2':protocol):(version===2?'takt.voice.pcmu16.v2':'takt.voice.pcmu.v1');
     const ws=new WebSocket(base.replace('https:','wss:')+path(cid,chid,web,false,purpose),
       web?[p,(purpose==='media'?prefix:'takt.voice.ticket.')+token]:[p],
       {ca:tls.cert,minVersion:'TLSv1.3',followRedirects:false,handshakeTimeout:5000,
@@ -86,7 +86,7 @@ async function start(t) {
     assert.equal(result,status,'WSS status');if(result!==101)return;
     assert.equal(chosen,p);assert.equal(ws.protocol,p);assert.equal(ws.extensions,'');
     const read=fn=>wait(()=>{const i=events.findIndex(fn);return i<0?undefined:events.splice(i,1)[0];},'Control missing');
-    const ready=await read(m=>m.type==='ready');
+    const ready=await read(m=>m.type==='ready');assert.equal(ready.version,version);
     return {ws,ready,events,frames,read,closed:()=>wait(()=>closed,'Close missing'),
       send:body=>ws.send(JSON.stringify(body)),
       frame:(streamId,seq,jpeg=JPEG)=>{
@@ -94,10 +94,10 @@ async function start(t) {
       },
       image:()=>wait(()=>frames.shift(),'Image missing')};
   }
-  async function join(a,cid,chid,web=false){
-    const grant=await ticket(a,cid,chid,web);assert.equal(grant.expiresIn,15);
-    assert.match(grant.ticket,/^[A-Za-z0-9_-]{43}$/);
-    return connect(cid,chid,grant.ticket,{web,cookie:web?a.cookie:undefined});
+  async function join(a,cid,chid,web=false,version=1,purpose='media'){
+    const grant=await ticket(a,cid,chid,web,200,{},purpose,version);assert.equal(grant.expiresIn,15);
+    assert.match(grant.ticket,/^[A-Za-z0-9_-]{43}$/);assert.equal(grant.version,version===2?2:undefined);
+    return connect(cid,chid,grant.ticket,{web,cookie:web?a.cookie:undefined,version,purpose});
   }
   return {store,admin,call,user,act,group,ticket,connect,join,advance:s=>{clock+=s;}};
 }
@@ -322,4 +322,157 @@ test('browser voice and media accept absent optional Fetch Metadata, never absen
   }
   await f.call('/api/logout',{},a.cookie);
   for(const peer of connected)assert.deepEqual(await peer.closed(),{code:1008,reason:'session'});
+});
+
+
+// Test the negotiated version at the actual TLS API and WSS entry points.
+test('quality tickets are purpose, version, transport, session and room bound; legacy response is exact',{timeout:30000},async t=>{
+  const f=await start(t),a=await f.user('quality_alice'),b=await f.user('quality_boris');
+  const {cid,voice:[one,two]}=await f.group(a,[b],1);
+  for(const purpose of ['voice','media']){
+    const route=path(cid,one,true,true,purpose);
+    for(const data of [{version:1},{version:3},{version:'2'},{version:2,extra:true}])
+      assert.equal((await f.call(route,data,a.cookie,400)).data.error,'invalid_request');
+    const old=await f.ticket(a,cid,one,true,200,{},purpose);
+    assert.deepEqual(Object.keys(old).sort(),['expiresIn','ticket']);
+    const web={web:true,purpose,cookie:a.cookie,version:2};
+    await f.connect(cid,one,old.ticket,{...web,status:401});
+    await f.connect(cid,one,old.ticket,{...web,version:1,status:401});
+    const issue=async()=>{const x=await f.ticket(a,cid,one,true,200,{},purpose,2);
+      assert.deepEqual(Object.keys(x).sort(),['expiresIn','ticket','version']);assert.equal(x.version,2);
+      assert.equal(x.expiresIn,15);return x.ticket;};
+    const downgrade=await issue();
+    await f.connect(cid,one,downgrade,{...web,version:1,status:401});
+    await f.connect(cid,one,downgrade,{...web,status:401});
+    const other=await issue();
+    await f.connect(cid,one,other,{...web,cookie:b.cookie,status:401});
+    await f.connect(cid,one,other,{...web,status:401});
+    const target=await issue();
+    await f.connect(cid,two,target,{...web,status:401});
+    await f.connect(cid,one,target,{...web,status:401});
+    const wrongTransport=await issue();
+    await f.connect(cid,one,wrongTransport,{purpose,version:2,status:401});
+    await f.connect(cid,one,wrongTransport,{...web,status:401});
+    const expired=await issue();f.advance(16);
+    await f.connect(cid,one,expired,{...web,status:401});
+    const live=await issue();
+    await f.connect(cid,one,live,{...web,headers:{Origin:'https://else.invalid'},status:403});
+    const peer=await f.connect(cid,one,live,web);
+    assert.equal(peer.ready.version,2);
+    assert.equal(peer.ready.codec,purpose==='voice'?'pcmu16k40':'jpeg2');
+    await f.connect(cid,one,live,{...web,status:401});
+    peer.ws.close(1000);assert.equal((await peer.closed()).code,1000);
+  }
+});
+
+const decodeMu=byte=>{
+  const code=255-byte, sign=code&128?-1:1;
+  return sign*((132+8*(code&15))*2**((code>>4)&7)-132);
+};
+const encodeMu=pcm=>{
+  // Independent inverse-table nearest quantization for synthetic tones.
+  let best=255,dist=Infinity;
+  for(let b=0;b<256;b++){
+    const next=Math.abs(decodeMu(b)-pcm);
+    if(next<dist){best=b;dist=next;}
+  }
+  return best;
+};
+const tone=(hz,count,rate)=>Buffer.from(Array.from({length:count},(_,i)=>encodeMu(12000*Math.sin(2*Math.PI*hz*i/rate))));
+const rms=bytes=>Math.sqrt(bytes.reduce((s,b)=>s+decodeMu(b)**2,0)/bytes.length);
+const voiceFrame=(seq,samples)=>{
+  const b=Buffer.alloc(5+samples.length);b[0]=1;b.writeUInt32BE(seq,1);samples.copy(b,5);return b;
+};
+async function voiceImage(dest,owner,seq,size){
+  const packet=await dest.image();
+  assert.equal(packet.length,17+size);assert.equal(packet[0],2);
+  assert.equal(packet.readBigUInt64BE(1),BigInt(owner.ready.selfId));
+  assert.equal(packet.readUInt32BE(9),owner.ready.selfStreamId);
+  assert.equal(packet.readUInt32BE(13),seq);return packet.subarray(17);
+}
+test('mixed 16k/8k voice: byte-exact same-version, interpolation and high-band anti-alias, no wrong-sized frame',{timeout:30000},async t=>{
+  const f=await start(t),a=await f.user('legacy_one'),b=await f.user('wide_two'),c=await f.user('wide_three'),d=await f.user('legacy_four');
+  const {cid,voice:[one]}=await f.group(a,[b,c,d]);
+  const A=await f.join(a,cid,one,false,1,'voice'),B=await f.join(b,cid,one,true,2,'voice'),
+        C=await f.join(c,cid,one,false,2,'voice'),D=await f.join(d,cid,one,true,1,'voice');
+  assert.equal(A.ready.codec,'pcmu8k40');assert.equal(B.ready.codec,'pcmu16k40');
+  for(const sender of [A,B]){
+    sender.send({type:'mic',enabled:true});
+    await sender.read(m=>m.type==='roster'&&m.participants.some(p=>p.userId===sender.ready.selfId&&p.mic));
+  }
+  const low=tone(1000,640,16000),high=tone(6000,640,16000);
+  B.ws.send(voiceFrame(0,low));
+  const [l1,l2,l3]=await Promise.all([voiceImage(A,B,0,320),voiceImage(C,B,0,640),voiceImage(D,B,0,320)]);
+  assert.deepEqual(l2,low);assert.deepEqual(l1,l3);assert(rms(l1.subarray(20,-20))>6000);
+  B.ws.send(voiceFrame(1,high));
+  const [h1,h2,h3]=await Promise.all([voiceImage(A,B,1,320),voiceImage(C,B,1,640),voiceImage(D,B,1,320)]);
+  assert.deepEqual(h2,high);assert.deepEqual(h1,h3);
+  assert(rms(h1.subarray(20,-20))<0.15*rms(l1.subarray(20,-20)),'6kHz must be attenuated before 8kHz decimation');
+  const narrow=tone(1000,320,8000);A.ws.send(voiceFrame(0,narrow));
+  const [up1,up2,unchanged]=await Promise.all([voiceImage(B,A,0,640),voiceImage(C,A,0,640),voiceImage(D,A,0,320)]);
+  assert.deepEqual(unchanged,narrow);assert.deepEqual(up1,up2);
+  assert.deepEqual(Buffer.from(up1.filter((_,i)=>i%2===0)),narrow);
+  // A validly authenticated peer cannot smuggle framing of another version.
+  A.ws.send(voiceFrame(1,low));assert.equal((await A.closed()).reason,'protocol');
+  B.ws.send(voiceFrame(2,narrow));assert.equal((await B.closed()).reason,'protocol');
+  await noImage(C,D);
+});
+
+
+test('media v2 profiles have explicit limits, old roster and payload isolation, consent and legacy compatibility',{timeout:30000},async t=>{
+  const f=await start(t),a=await f.user('quality_owner'),b=await f.user('old_viewer'),c=await f.user('new_viewer');
+  const {cid,voice:[one]}=await f.group(a,[b,c]);
+  const A=await f.join(a,cid,one,true,2),B=await f.join(b,cid,one),C=await f.join(c,cid,one,false,2);
+  assert.equal(A.ready.codec,'jpeg2');assert.equal(B.ready.codec,'jpeg1');
+  const camera={type:'start',kind:'camera',width:48,height:32,fps:5,controlCapable:false};
+  for(const invalid of [camera,{...camera,profile:'__proto__'},{...camera,profile:'legacy',fps:6},
+      {...camera,profile:'screen'},{...camera,profile:'motion',fps:13},
+      {...camera,profile:'motion',width:961,height:540}]){
+    A.send(invalid);await A.read(m=>m.type==='error'&&m.code==='invalid_request');
+  }
+  B.send({...camera,profile:'motion'});await B.read(m=>m.type==='error'&&m.code==='invalid_request');
+  const source={type:'start',kind:'screen',width:48,height:32,fps:8,controlCapable:true,profile:'screen'};
+  A.send({...source,width:1281,height:720});await A.read(m=>m.type==='error'&&m.code==='invalid_request');
+  A.send({...source,width:1280,height:721});await A.read(m=>m.type==='error'&&m.code==='invalid_request');
+  A.send(source);const started=await beginAck(A);const id=started.streamId;
+  assert.equal(started.profile,'screen');assert.equal(started.fps,8);
+  const visible=await C.read(m=>m.type==='roster'&&m.streams.some(s=>s.streamId===id));
+  assert.equal(visible.streams.find(s=>s.streamId===id).profile,'screen');
+  B.send({type:'watch',streamId:id,enabled:true});
+  await B.read(m=>m.type==='error'&&m.code==='not_found');
+  B.send({type:'control.request',streamId:id});
+  await B.read(m=>m.type==='error'&&m.code==='not_found');
+  assert(B.events.filter(m=>m.type==='roster').every(m=>m.streams.every(s=>s.streamId!==id)));
+  await watch(C,id);A.frame(id,0);imageMatches(await C.image(),A,id,0);await noImage(B);
+  const grant=await ask(C,A,id);
+  C.send({type:'input',streamId:id,grantId:grant.grantId,seq:0,x:123,y:456});
+  await A.read(m=>m.type==='input'&&m.controllerId===C.ready.selfId&&m.x===123&&m.y===456);
+  A.send({type:'stop',streamId:id});await A.read(m=>m.type==='stopped'&&m.streamId===id);
+  await C.read(m=>m.type==='control.revoked'&&m.grantId===grant.grantId);
+  C.send({type:'input',streamId:id,grantId:grant.grantId,seq:1,x:100,y:200});
+  await noEvent(A,m=>m.type==='input'&&m.seq===1);
+  // An explicit legacy profile is visible and byte-compatible in both
+  // generations; the old client must never see the extra profile field.
+  A.send({...camera,profile:'legacy'});const legacy=await beginAck(A);
+  assert.equal(legacy.profile,'legacy');
+  const bRow=(await B.read(m=>m.type==='roster'&&m.streams.some(s=>s.streamId===legacy.streamId))).streams.find(s=>s.streamId===legacy.streamId);
+  const cRow=(await C.read(m=>m.type==='roster'&&m.streams.some(s=>s.streamId===legacy.streamId))).streams.find(s=>s.streamId===legacy.streamId);
+  assert(!Object.hasOwn(bRow,'profile'));assert.equal(cRow.profile,'legacy');
+  assert.deepEqual({...bRow,profile:'legacy'},cRow);
+  await watch(B,legacy.streamId);await watch(C,legacy.streamId);
+  A.frame(legacy.streamId,0);
+  imageMatches(await B.image(),A,legacy.streamId,0);imageMatches(await C.image(),A,legacy.streamId,0);
+  // v2 transport cannot bypass the chosen legacy stream's frame cap.
+  A.frame(legacy.streamId,1,Buffer.alloc(49153));
+  assert.deepEqual(await A.closed(),{code:1009,reason:'protocol'});
+  await noImage(B,C);
+  // A source published by an unmodified v1 client is represented as
+  // legacy in the v2 roster without altering the old started response.
+  B.send(camera);const old=await beginAck(B);assert(!Object.hasOwn(old,'profile'));
+  const oldRow=(await C.read(m=>m.type==='roster'&&m.streams.some(s=>s.streamId===old.streamId))).streams.find(s=>s.streamId===old.streamId);
+  assert.equal(oldRow.profile,'legacy');
+  await watch(C,old.streamId);B.frame(old.streamId,0);imageMatches(await C.image(),B,old.streamId,0);
+  await f.call('/api/logout',{},b.cookie);
+  assert.deepEqual(await B.closed(),{code:1008,reason:'session'});
+  await C.read(m=>m.type==='roster'&&m.streams.length===0);
 });

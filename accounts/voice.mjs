@@ -6,11 +6,16 @@ import { performance } from 'node:perf_hooks';
 import { WebSocketServer, WebSocket } from 'ws';
 import { fail, RequestError } from './identity.mjs';
 
-const protocol = 'takt.voice.pcmu.v1';
+const voiceProtocols = new Map([[1,'takt.voice.pcmu.v1'],[2,'takt.voice.pcmu16.v2']]);
+const protocolVersion = value => value===voiceProtocols.get(1)?1:value===voiceProtocols.get(2)?2:0;
+const sampleBytes = version => version===2?640:320;
 const browserProtocolPrefix = 'takt.voice.ticket.';
 const maxRoom = 8, maxPeers = 16, maxTickets = 64, maxRateUsers = 512;
 const ticketLifetime = 15, ticketRateWindow = 60, ticketRateMax = 10;
 const maxPayload = 4096, audioHigh = 8192, controlHigh = 16384;
+// Two full eight-person rooms: 16*7*25*(657+4) = 1,850,800 B/s.
+// Reserve full voice capacity; visual traffic has its own lower ceiling.
+const audioEgressBytes = 1875000, audioEgressBurst = 128*1024;
 const sessionPattern = /^[A-Za-z0-9_-]{43}$/;
 const voicePath = /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/voice$/;
 export const ticketPath = /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/voice-ticket$/;
@@ -21,12 +26,12 @@ const validId = id => Number.isSafeInteger(id) && id > 0;
 const roomKey = (cid, chid) => cid + ':' + chid;
 const u32 = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
 const bucket = (burst, rate) => ({tokens:burst, burst, rate, at:performance.now()});
-function take(b) {
+function take(b,amount=1) {
   const now = performance.now();
   b.tokens = Math.min(b.burst, b.tokens + Math.max(0, now-b.at) * b.rate / 1000);
   b.at = now;
-  if (b.tokens < 1) return false;
-  b.tokens--;
+  if (b.tokens < amount) return false;
+  b.tokens-=amount;
   return true;
 }
 export function singleVoiceHeader(req, name) {
@@ -56,10 +61,48 @@ function browserToken(offer) {
   return sessionPattern.test(token) ? token : undefined;
 }
 const trimOws = value => value.replace(/^[ \t]+|[ \t]+$/g,'');
-function exactBrowserOffers(offers) {
-  if (typeof offers !== 'string') return false;
+function browserOfferVersion(offers) {
+  if (typeof offers !== 'string') return 0;
   const entries = offers.split(',').map(trimOws);
-  return entries.length===2 && entries[0]===protocol && Boolean(browserToken(entries[1]));
+  return entries.length===2 && browserToken(entries[1]) ? protocolVersion(entries[0]) : 0;
+}
+
+// G.711 waveform conversion only for mixed-version rooms. Same-version
+// payloads are byte-exact. No sample history, assembly or replay queue.
+const pcmuDecode = Int16Array.from({length:256},(_,byte)=>{
+  const u=(~byte)&255, magnitude=(((u&15)<<3)+132)<<((u>>4)&7);
+  return (u&128)?132-magnitude:magnitude-132;
+});
+function pcmuEncode(sample) {
+  let value=Math.round(sample);
+  const sign=value<0?128:0;
+  value=Math.min(Math.abs(value),32635)+132;
+  let exponent=7;
+  for(let mask=0x4000;exponent>0&&!(value&mask);mask>>=1)exponent--;
+  return (~(sign|(exponent<<4)|((value>>(exponent+3))&15)))&255;
+}
+// 23-tap Hamming-windowed low-pass (3.4kHz at 16kHz). A bounded
+// per-packet edge clamp excludes previous speaker/mute/stream history.
+const lowPass = Float64Array.from({length:23},(_,i)=>{
+  const x=i-11, cutoff=3400/16000;
+  return (x===0?2*cutoff:Math.sin(2*Math.PI*cutoff*x)/(Math.PI*x))*(0.54-0.46*Math.cos(2*Math.PI*i/22));
+});
+const gain=lowPass.reduce((a,b)=>a+b,0);
+for(let i=0;i<lowPass.length;i++)lowPass[i]/=gain;
+function convertPcmu(input,version,out) {
+  if(version===1) {
+    for(let i=0;i<320;i++) {
+      out[2*i]=input[i];
+      out[2*i+1]=pcmuEncode((pcmuDecode[input[i]]+pcmuDecode[input[Math.min(i+1,319)]])/2);
+    }
+  } else {
+    const samples=Int16Array.from(input,b=>pcmuDecode[b]);
+    for(let i=0;i<320;i++) {
+      let sum=0;
+      for(let j=0;j<23;j++)sum+=samples[Math.max(0,Math.min(639,2*i+j-11))]*lowPass[j];
+      out[i]=pcmuEncode(sum);
+    }
+  }
 }
 function sameSession(cookie, record) {
   return typeof cookie === 'string' && timingSafeEqual(
@@ -89,6 +132,7 @@ export function communityVoice(store, origin) {
   const rooms = new Map(); // verified communityId:channelId -> Set(peer)
   const tickets = new Map(); // ticket SHA-256 -> session hash and exact target
   const rates = new Map();
+  const egress=bucket(audioEgressBurst,audioEgressBytes);
   let nextStream = 1, stopped = false, timer;
   const wss = new WebSocketServer({
     noServer:true, clientTracking:false, autoPong:false, perMessageDeflate:false, maxPayload,
@@ -96,8 +140,8 @@ export function communityVoice(store, origin) {
       // ws receives the ordered, parsed protocol set; select only the
       // canonical identifier, NEVER echo the admission token.
       const offers=[...protocols];
-      return offers[0]===protocol &&
-        (offers.length===1 || (offers.length===2 && browserToken(offers[1]))) ? protocol : false;
+      return protocolVersion(offers[0]) &&
+        (offers.length===1 || (offers.length===2 && browserToken(offers[1]))) ? offers[0] : false;
     },
   });
 
@@ -125,10 +169,10 @@ export function communityVoice(store, origin) {
     for (const [k,v] of tickets) if (expired(v)) tickets.delete(k);
     for (const [id,v] of rates) if (at >= v.until) rates.delete(id);
   }
-  function issue(actor, token, cid, chid, transport='native') {
+  function issue(actor, token, cid, chid, transport='native', version=1) {
     // API caller authenticated actor within the current SQLite transaction.
     if (!store.db.isTransaction) throw new Error('Voice ticket needs a transaction');
-    if (transport !== 'native' && transport !== 'web') fail(400,'invalid_request');
+    if ((transport !== 'native' && transport !== 'web') || !voiceProtocols.has(version)) fail(400,'invalid_request');
     authorize(actor, cid, chid);
     const key = roomKey(cid, chid);
     capacity(actor.id,key);
@@ -147,10 +191,10 @@ export function communityVoice(store, origin) {
     if (tickets.size >= maxTickets) fail(503, 'voice_unavailable');
     const ticket = randomBytes(32).toString('base64url');
     tickets.set(hash(ticket), {
-      sessionHash:hash(token), userId:actor.id, cid, chid, key, transport,
+      sessionHash:hash(token), userId:actor.id, cid, chid, key, transport, version,
       expiresAt:store.now()+ticketLifetime, deadline:at+ticketLifetime*1000,
     });
-    return {ticket,expiresIn:ticketLifetime};
+    return {ticket,expiresIn:ticketLifetime,...(version===2?{version:2}:{})};
   }
   function validateRecord(record, touch = false) {
     const actor = store.authenticateHash(record.sessionHash,touch);
@@ -248,26 +292,34 @@ export function communityVoice(store, origin) {
     publish(peer.key);
   }
   function audio(peer,data) {
-    if (data.length !== 325 || data[0] !== 1) return evict(peer,1008,'protocol');
+    if (data.length !== 5+sampleBytes(peer.version) || data[0] !== 1) return evict(peer,1008,'protocol');
     if (!take(peer.audio)) return evict(peer,1008,'limited');
     const seq = data.readUInt32BE(1);
     if (seq <= peer.lastSeq) return evict(peer,1008,'protocol');
     peer.lastSeq = seq;
     if (!peer.mic) return; // no speech while muted, even from a modified client
-    const out = Buffer.allocUnsafe(337);
-    out[0] = 2;
-    out.writeBigUInt64BE(BigInt(peer.userId),1);
-    out.writeUInt32BE(peer.streamId,9);
-    out.writeUInt32BE(seq,13);
-    data.copy(out,17,5);
-    for (const dest of rooms.get(peer.key) ?? []) {
-      if (dest === peer) continue;
-      if (dest.ws.bufferedAmount > controlHigh) {
-        evict(dest,1008,'slow',true);
-      } else if (dest.ws.bufferedAmount + out.length <= audioHigh && !send(dest,out,true)) {
-        evict(dest,1008,'slow',true);
-      }
-      // Drop audio when the socket queue reaches audioHigh. No replay queue.
+    // At most two allocations and one conversion per input frame.
+    const packets=new Map(), input=data.subarray(5);
+    function packet(version) {
+      if(packets.has(version))return packets.get(version);
+      const out=Buffer.allocUnsafe(17+sampleBytes(version));
+      out[0]=2;out.writeBigUInt64BE(BigInt(peer.userId),1);
+      out.writeUInt32BE(peer.streamId,9);out.writeUInt32BE(seq,13);
+      if(version===peer.version)input.copy(out,17);
+      else convertPcmu(input,peer.version,out.subarray(17));
+      packets.set(version,out);return out;
+    }
+    const destinations=[...(rooms.get(peer.key)??[])].filter(p=>p!==peer);
+    for(let n=0;n<destinations.length;n++) {
+      const dest=destinations[(n+seq%destinations.length)%destinations.length];
+      if(!current(peer))break;
+      if(!current(dest))continue;
+      if(dest.ws.bufferedAmount>controlHigh){evict(dest,1008,'slow',true);continue;}
+      const length=17+sampleBytes(dest.version);
+      // Fanout-accounted ceiling; never delay or queue speech. Normal
+      // full-capacity 25fps voice fits this budget; excess bursts drop.
+      if(dest.ws.bufferedAmount+length>audioHigh||!take(egress,length+4))continue;
+      if(!send(dest,packet(dest.version),true))evict(dest,1008,'slow',true);
     }
   }
   function attachPeer(ws, record, actor) {
@@ -308,8 +360,8 @@ export function communityVoice(store, origin) {
       if (detach(peer)) publish(peer.key);
     });
     const ready = JSON.stringify({
-      type:'ready',version:1,communityId:peer.cid,channelId:peer.chid,
-      selfId:peer.userId,selfStreamId:peer.streamId,codec:'pcmu8k40',
+      type:'ready',version:peer.version,communityId:peer.cid,channelId:peer.chid,
+      selfId:peer.userId,selfStreamId:peer.streamId,codec:peer.version===2?'pcmu16k40':'pcmu8k40',
       participants:participants(peer.key),
     });
     if (!send(peer,ready)) return evict(peer,1011,'internal',true);
@@ -333,11 +385,11 @@ export function communityVoice(store, origin) {
       if (!match) fail(404,'not_found');
       const cid = Number(match[1]), chid = Number(match[2]);
       if (!validId(cid) || !validId(chid)) fail(400,'invalid_request');
-      let record, exactOffers;
+      let record, offeredVersion;
       if (web) {
         const values = req.headersDistinct['sec-websocket-protocol'] ?? [];
         const offers = singleVoiceHeader(req,'sec-websocket-protocol');
-        exactOffers = exactBrowserOffers(offers);
+        offeredVersion = browserOfferVersion(offers);
         // Consume all identifiable credentials in a syntactically malformed
         // offer as well. A rejected/duplicate/reordered attempt cannot retry.
         // Header size is already capped by the HTTPS server.
@@ -347,9 +399,9 @@ export function communityVoice(store, origin) {
           const digest = hash(token);
           const pending = tickets.get(digest);
           tickets.delete(digest);
-          if (exactOffers) record=pending;
+          if (offeredVersion) record=pending;
         }
-        if (!exactOffers || req.headers.authorization !== undefined ||
+        if (!offeredVersion || req.headers.authorization !== undefined ||
             req.headers['x-takt'] !== undefined) fail(400,'invalid_request');
       } else {
         if (singleVoiceHeader(req,'x-takt') !== '1') fail(403,'forbidden');
@@ -359,16 +411,16 @@ export function communityVoice(store, origin) {
         const digest = hash(raw.slice(10));
         record = tickets.get(digest);
         tickets.delete(digest);
-        exactOffers=singleVoiceHeader(req,'sec-websocket-protocol') === protocol;
+        offeredVersion=protocolVersion(singleVoiceHeader(req,'sec-websocket-protocol'));
       }
       if (!record || expired(record) || record.cid !== cid || record.chid !== chid ||
-          record.transport !== (web?'web':'native')) fail(401,'session');
+          record.transport !== (web?'web':'native') || (offeredVersion && record.version!==offeredVersion)) fail(401,'session');
       // A second login of the same user is NOT the same session. Browser
       // admission requires this exact cookie's session hash, constant-time.
       if (web && !sameSession(browserSessionCookie(req),record)) fail(401,'session');
       if (record.revoked) fail(record.revoked==='session'?401:record.revoked==='not_found'?404:503, record.revoked==='internal'?'voice_unavailable':record.revoked);
       const wsKey = singleVoiceHeader(req,'sec-websocket-key');
-      if (!exactOffers ||
+      if (!offeredVersion ||
           singleVoiceHeader(req,'upgrade')?.toLowerCase() !== 'websocket' ||
           !singleVoiceHeader(req,'connection')?.toLowerCase().split(',').some(s=>s.trim()==='upgrade') ||
           singleVoiceHeader(req,'sec-websocket-version') !== '13' ||

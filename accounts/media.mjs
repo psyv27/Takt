@@ -6,12 +6,21 @@ import { performance } from 'node:perf_hooks';
 import { WebSocketServer, WebSocket } from 'ws';
 import { fail, RequestError } from './identity.mjs';
 
-const protocol = 'takt.media.jpeg.v1';
+const mediaProtocols=new Map([[1,'takt.media.jpeg.v1'],[2,'takt.media.jpeg.v2']]);
+const protocolVersion=value=>value===mediaProtocols.get(1)?1:value===mediaProtocols.get(2)?2:0;
 const browserProtocolPrefix = 'takt.media.ticket.';
 const maxRoom = 8, maxPeers = 16, maxTickets = 64, maxRateUsers = 512;
 const ticketLifetime = 15, ticketRateWindow = 60, ticketRateMax = 10;
-const maxFrame=49152, maxPayload=maxFrame+9, frameHigh=65536, controlHigh=98304;
-const maxStreams=2, sourceBytes=80*1024, aggregateBytes=1024*1024;
+// The v1 limits remain unchanged, including websocket parser maxPayload.
+const profiles=new Map([
+  ['legacy',{edge:960,area:518400,fps:5,maxFrame:49152,bytes:80*1024}],
+  ['motion',{edge:960,area:518400,fps:12,maxFrame:65536,bytes:160*1024}],
+  ['screen',{edge:1280,area:921600,fps:8,maxFrame:98304,bytes:160*1024}],
+]);
+const maxFrameFor=version=>version===2?98304:49152;
+const frameHighFor=peer=>peer.version===2?98331:65536;
+const controlHighFor=peer=>peer.version===2?114688:98304;
+const maxStreams=2, aggregateBytes=768*1024;
 const maxControl=1024;
 const sessionPattern = /^[A-Za-z0-9_-]{43}$/;
 const mediaPath = /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/media$/;
@@ -58,10 +67,10 @@ function browserToken(offer) {
   return sessionPattern.test(token) ? token : undefined;
 }
 const trimOws = value => value.replace(/^[ \t]+|[ \t]+$/g,'');
-function exactBrowserOffers(offers) {
-  if (typeof offers !== 'string') return false;
+function browserOfferVersion(offers) {
+  if (typeof offers !== 'string') return 0;
   const entries = offers.split(',').map(trimOws);
-  return entries.length===2 && entries[0]===protocol && Boolean(browserToken(entries[1]));
+  return entries.length===2 && browserToken(entries[1]) ? protocolVersion(entries[0]) : 0;
 }
 function sameSession(cookie, record) {
   return typeof cookie === 'string' && timingSafeEqual(
@@ -95,16 +104,17 @@ export function communityMedia(store, origin) {
   const publishing=new Set(), dirty=new Set();
   const egress=bucket(256*1024,aggregateBytes);
   let nextStream=1,nextRequest=1,nextGrant=1,stopped=false,timer;
-  const wss = new WebSocketServer({
-    noServer:true, clientTracking:false, autoPong:false, perMessageDeflate:false, maxPayload,
-    handleProtocols: protocols => {
-      // ws receives the ordered, parsed protocol set; select only the
-      // canonical identifier, NEVER echo the admission token.
+  const sockets=new Map([...mediaProtocols].map(([version,canonical])=>[version,new WebSocketServer({
+    noServer:true, clientTracking:false, autoPong:false, perMessageDeflate:false,
+    maxPayload:maxFrameFor(version)+9,
+    handleProtocols:protocols=>{
+      // Select only the exact ticket-bound canonical version, never the
+      // admission token. The v1 WS parser retains its lower payload cap.
       const offers=[...protocols];
-      return offers[0]===protocol &&
-        (offers.length===1 || (offers.length===2 && browserToken(offers[1]))) ? protocol : false;
+      return offers[0]===canonical &&
+        (offers.length===1 || (offers.length===2 && browserToken(offers[1]))) ? canonical : false;
     },
-  });
+  })]));
 
   // Global owner can administrate but cannot silently join a voice channel.
   // Match the established community text rule: actual enabled membership.
@@ -130,10 +140,10 @@ export function communityMedia(store, origin) {
     for (const [k,v] of tickets) if (expired(v)) tickets.delete(k);
     for (const [id,v] of rates) if (at >= v.until) rates.delete(id);
   }
-  function issue(actor, token, cid, chid, transport='native') {
+  function issue(actor, token, cid, chid, transport='native', version=1) {
     // API caller authenticated actor within the current SQLite transaction.
     if (!store.db.isTransaction) throw new Error('Media ticket needs a transaction');
-    if (transport !== 'native' && transport !== 'web') fail(400,'invalid_request');
+    if ((transport !== 'native' && transport !== 'web') || !mediaProtocols.has(version)) fail(400,'invalid_request');
     authorize(actor, cid, chid);
     const key = roomKey(cid, chid);
     capacity(actor.id,key);
@@ -152,10 +162,10 @@ export function communityMedia(store, origin) {
     if (tickets.size >= maxTickets) fail(503, 'media_unavailable');
     const ticket = randomBytes(32).toString('base64url');
     tickets.set(hash(ticket), {
-      sessionHash:hash(token), userId:actor.id, cid, chid, key, transport,
+      sessionHash:hash(token), userId:actor.id, cid, chid, key, transport, version,
       expiresAt:store.now()+ticketLifetime, deadline:at+ticketLifetime*1000,
     });
-    return {ticket,expiresIn:ticketLifetime};
+    return {ticket,expiresIn:ticketLifetime,...(version===2?{version:2}:{})};
   }
   function validateRecord(record, touch = false) {
     const actor = store.authenticateHash(record.sessionHash,touch);
@@ -166,11 +176,11 @@ export function communityMedia(store, origin) {
   // Sender dimensions are declared once per start, then verified against
   // actual SOF0. Only baseline single-scan JPEG without arbitrary metadata is
   // accepted; the server never decodes raster pixels or stores image bytes.
-  function dimensions(width,height) {
+  function dimensions(width,height,limits) {
     return Number.isInteger(width) && Number.isInteger(height) &&
-      width>0 && height>0 && width<=960 && height<=960 && width*height<=518400;
+      width>0 && height>0 && width<=limits.edge && height<=limits.edge && width*height<=limits.area;
   }
-  function jpeg(data,width,height) {
+  function jpeg(data,width,height,maxFrame) {
     if (data.length<32 || data.length>maxFrame || data[0]!==0xff || data[1]!==0xd8 ||
         data.at(-2)!==0xff || data.at(-1)!==0xd9) return false;
     let pos=2, ids=null, quant=false,huffman=false;
@@ -249,19 +259,23 @@ export function communityMedia(store, origin) {
   function nowDeadline(seconds) {
     return {expiresAt:store.now()+seconds,deadline:performance.now()+seconds*1000};
   }
-  function snapshot(key) {
-    const participants=[...(rooms.get(key)??[])].sort((a,b)=>a.userId-b.userId)
+  function visibleTo(peer,source) {
+    return source?.owner.key===peer.key&&(peer.version===2||source.profile==='legacy');
+  }
+  function snapshot(peer) {
+    const participants=[...(rooms.get(peer.key)??[])].sort((a,b)=>a.userId-b.userId)
       .map(p=>({userId:p.userId,username:p.username}));
-    const visible=[...streams.values()].filter(s=>s.owner.key===key)
+    const visible=[...streams.values()].filter(s=>visibleTo(peer,s))
       .sort((a,b)=>a.streamId-b.streamId)
       .map(s=>({streamId:s.streamId,ownerId:s.owner.userId,kind:s.kind,width:s.width,height:s.height,
-        fps:s.fps,controlCapable:s.controlCapable,controllerId:s.grant?.controller.userId??0}));
+        fps:s.fps,controlCapable:s.controlCapable,controllerId:s.grant?.controller.userId??0,
+        ...(peer.version===2?{profile:s.profile}:{})}));
     return {participants,streams:visible};
   }
   function current(peer){return active.get(peer.userId)===peer;}
   function send(peer,payload,binary=false) {
     if(!current(peer)||peer.ws.readyState!==WebSocket.OPEN||
-       peer.ws.bufferedAmount+Buffer.byteLength(payload)>controlHigh)return false;
+       peer.ws.bufferedAmount+Buffer.byteLength(payload)>controlHighFor(peer))return false;
     try {
       peer.ws.send(payload,{binary,compress:false},err=>{if(err)evict(peer,1011,'internal',true);});
       return true;
@@ -276,7 +290,7 @@ export function communityMedia(store, origin) {
   function error(peer,code){notice(peer,{type:'error',code});}
   function closeSocket(peer,code,reason,immediate=false) {
     if(peer.ws.readyState===WebSocket.CLOSED)return;
-    if(immediate||peer.ws.bufferedAmount>controlHigh){peer.ws.terminate();return;}
+    if(immediate||peer.ws.bufferedAmount>controlHighFor(peer)){peer.ws.terminate();return;}
     try{peer.ws.close(code,reason);}catch{peer.ws.terminate();}
     setTimeout(()=>{if(peer.ws.readyState!==WebSocket.CLOSED)peer.ws.terminate();},1000).unref();
   }
@@ -288,8 +302,11 @@ export function communityMedia(store, origin) {
         dirty.delete(key);
         const set=rooms.get(key);
         if(!set?.size)break;
-        const body=JSON.stringify({type:'roster',...snapshot(key)});
-        for(const peer of set) if(!send(peer,body)) evict(peer,1008,'slow',true);
+        const bodies=new Map();
+        for(const peer of set) {
+          if(!bodies.has(peer.version))bodies.set(peer.version,JSON.stringify({type:'roster',...snapshot(peer)}));
+          if(!send(peer,bodies.get(peer.version)))evict(peer,1008,'slow',true);
+        }
       }while(dirty.has(key));
     } finally {publishing.delete(key);dirty.delete(key);}
   }
@@ -345,12 +362,15 @@ export function communityMedia(store, origin) {
   }
   function target(peer,id) {
     const source=streams.get(id);
-    return source?.owner.key===peer.key?source:undefined;
+    return visibleTo(peer,source)?source:undefined;
   }
   function start(peer,body) {
-    if(!fields(body,'type','kind','width','height','fps','controlCapable')||
-       !['camera','screen'].includes(body.kind)||!dimensions(body.width,body.height)||
-       !Number.isInteger(body.fps)||body.fps<1||body.fps>5||
+    const v2=peer.version===2, profile=v2?body.profile:'legacy', limits=profiles.get(profile);
+    const keys=['type','kind','width','height','fps','controlCapable'];
+    if(v2)keys.push('profile');
+    if(!fields(body,...keys)||!limits||!['camera','screen'].includes(body.kind)||
+       (profile==='screen'&&body.kind!=='screen')||!dimensions(body.width,body.height,limits)||
+       !Number.isInteger(body.fps)||body.fps<1||body.fps>limits.fps||
        typeof body.controlCapable!=='boolean'||(body.kind!=='screen'&&body.controlCapable))
       return error(peer,'invalid_request');
     if(peer.source)return error(peer,'media_busy');
@@ -360,10 +380,12 @@ export function communityMedia(store, origin) {
        (body.kind==='screen'&&ownRoom.some(s=>s.kind==='screen')))return error(peer,'media_full');
     if(nextStream>0xffffffff)return error(peer,'media_unavailable');
     const source={owner:peer,streamId:nextStream++,kind:body.kind,width:body.width,height:body.height,
-      fps:body.fps,controlCapable:body.controlCapable,lastSeq:-1,
-      frames:bucket(2,body.fps),bytes:bucket(2*maxFrame,sourceBytes),pending:null,grant:null};
+      fps:body.fps,controlCapable:body.controlCapable,lastSeq:-1,profile,limits,
+      frames:bucket(2,body.fps),bytes:bucket(2*limits.maxFrame,limits.bytes),
+      egress:bucket(128*1024,aggregateBytes),deliveryCursor:0,pending:null,grant:null};
     peer.source=source;streams.set(source.streamId,source);
-    notice(peer,{type:'started',streamId:source.streamId,kind:source.kind,width:source.width,height:source.height,fps:source.fps});
+    notice(peer,{type:'started',streamId:source.streamId,kind:source.kind,width:source.width,height:source.height,fps:source.fps,
+      ...(v2?{profile}:{})});
     publish(peer.key);
   }
   function stop(peer,body) {
@@ -478,34 +500,45 @@ export function communityMedia(store, origin) {
   }
   function frame(peer,data) {
     if(!take(peer.ingress)||!take(peer.ingressBytes,data.length))return evict(peer,1008,'limited');
-    if(data.length<10||data.length>maxPayload||data[0]!==1)return evict(peer,1008,'protocol');
+    if(data.length<10||data.length>maxFrameFor(peer.version)+9||data[0]!==1)return evict(peer,1008,'protocol');
     const id=data.readUInt32BE(1),seq=data.readUInt32BE(5),source=peer.source;
     // Stale or foreign IDs cannot send a frame, even between stop/restart.
     if(!source||id!==source.streamId||seq<=source.lastSeq)return;
     source.lastSeq=seq;
-    if(!take(source.frames)||!take(source.bytes,data.length-9))return;
     const image=data.subarray(9);
-    if(!jpeg(image,source.width,source.height))return evict(peer,1008,'protocol');
-    const viewers=[...(rooms.get(peer.key)??[])].filter(p=>p!==peer&&p.watching.has(id));
+    if(image.length>source.limits.maxFrame)return evict(peer,1009,'protocol');
+    if(!take(source.frames)||!take(source.bytes,image.length))return;
+    if(!jpeg(image,source.width,source.height,source.limits.maxFrame))return evict(peer,1008,'protocol');
+    const viewers=[...(rooms.get(peer.key)??[])].filter(p=>p!==peer&&visibleTo(p,source)&&p.watching.has(id));
     if(!viewers.length)return;
     const out=Buffer.allocUnsafe(17+image.length);
     out[0]=2;out.writeBigUInt64BE(BigInt(peer.userId),1);out.writeUInt32BE(id,9);out.writeUInt32BE(seq,13);
     image.copy(out,17);
-    // Rotate ordering to avoid always preferring the same recipient if the
-    // aggregate forwarded-byte budget is fully consumed. No app frame queue.
+    // Share bandwidth fairly across active sources, then across viewers.
+    // Advance only after successful delivery: using sequence modulus would
+    // starve some viewers when periodic frames are consistently rate-dropped.
+    source.egress.rate=aggregateBytes/Math.max(1,streams.size);
+    const start=source.deliveryCursor%viewers.length;
     for(let n=0;n<viewers.length;n++) {
-      const dest=viewers[(n+seq%viewers.length)%viewers.length];
+      const i=(n+start)%viewers.length,dest=viewers[i];
       if(!current(peer)||streams.get(id)!==source)break;
-      if(!current(dest)||!dest.watching.has(id))continue;
-      if(dest.ws.bufferedAmount>controlHigh){evict(dest,1008,'slow',true);continue;}
-      if(dest.ws.bufferedAmount+out.length>frameHigh||!take(egress,out.length))continue;
+      if(!current(dest)||!visibleTo(dest,source)||!dest.watching.has(id))continue;
+      if(dest.ws.bufferedAmount>controlHighFor(dest)){evict(dest,1008,'slow',true);continue;}
+      const wireBytes=out.length+(out.length>65535?10:4);
+      if(dest.ws.bufferedAmount+wireBytes>frameHighFor(dest)||!take(source.egress,wireBytes))continue;
+      if(!take(egress,wireBytes)){
+        source.egress.tokens=Math.min(source.egress.burst,source.egress.tokens+wireBytes);
+        continue;
+      }
       if(!send(dest,out,true))evict(dest,1008,'slow',true);
+      else source.deliveryCursor=(i+1)%viewers.length;
     }
   }
   function attachPeer(ws,record,actor) {
     const peer={...record,ws,username:actor.username,source:null,watching:new Set(),
-      controls:bucket(12,6),pointerIngress:bucket(16,60),pointer:bucket(8,30),ingress:bucket(8,12),
-      ingressBytes:bucket(2*maxFrame,160*1024),ping:null,pingNumber:0,nextPing:performance.now()+10000};
+      controls:bucket(12,6),pointerIngress:bucket(16,60),pointer:bucket(8,30),ingress:bucket(8,record.version===2?16:12),
+      ingressBytes:bucket(2*maxFrameFor(record.version),record.version===2?200*1024:160*1024),
+      ping:null,pingNumber:0,nextPing:performance.now()+10000};
     active.set(peer.userId,peer);
     if(!rooms.has(peer.key))rooms.set(peer.key,new Set());
     rooms.get(peer.key).add(peer);
@@ -517,7 +550,7 @@ export function communityMedia(store, origin) {
     ws.on('ping',data=>{
       if(!current(peer))return;
       if(!take(peer.controls))return evict(peer,1008,'limited');
-      if(ws.bufferedAmount+data.length+2>controlHigh)return evict(peer,1008,'slow',true);
+      if(ws.bufferedAmount+data.length+2>controlHighFor(peer))return evict(peer,1008,'slow',true);
       try{ws.pong(data,false,err=>{if(err)evict(peer,1011,'internal',true);});}catch{evict(peer,1011,'internal',true);}
     });
     ws.on('pong',()=>{if(current(peer)&&!take(peer.controls))evict(peer,1008,'limited');});
@@ -528,8 +561,8 @@ export function communityMedia(store, origin) {
       publish(peer.key);
     });
     ws.on('close',()=>{if(detach(peer,'left'))publish(peer.key);});
-    if(!notice(peer,{type:'ready',version:1,communityId:peer.cid,channelId:peer.chid,
-      selfId:peer.userId,codec:'jpeg1',...snapshot(peer.key)}))return;
+    if(!notice(peer,{type:'ready',version:peer.version,communityId:peer.cid,channelId:peer.chid,
+      selfId:peer.userId,codec:peer.version===2?'jpeg2':'jpeg1',...snapshot(peer)}))return;
     publish(peer.key);
   }
   function upgrade(req,socket,head) {
@@ -550,11 +583,11 @@ export function communityMedia(store, origin) {
       if (!match) fail(404,'not_found');
       const cid = Number(match[1]), chid = Number(match[2]);
       if (!validId(cid) || !validId(chid)) fail(400,'invalid_request');
-      let record, exactOffers;
+      let record, offeredVersion;
       if (web) {
         const values = req.headersDistinct['sec-websocket-protocol'] ?? [];
         const offers = singleVoiceHeader(req,'sec-websocket-protocol');
-        exactOffers = exactBrowserOffers(offers);
+        offeredVersion = browserOfferVersion(offers);
         // Consume all identifiable credentials in a syntactically malformed
         // offer as well. A rejected/duplicate/reordered attempt cannot retry.
         // Header size is already capped by the HTTPS server.
@@ -564,9 +597,9 @@ export function communityMedia(store, origin) {
           const digest = hash(token);
           const pending = tickets.get(digest);
           tickets.delete(digest);
-          if (exactOffers) record=pending;
+          if (offeredVersion) record=pending;
         }
-        if (!exactOffers || req.headers.authorization !== undefined ||
+        if (!offeredVersion || req.headers.authorization !== undefined ||
             req.headers['x-takt'] !== undefined) fail(400,'invalid_request');
       } else {
         if (singleVoiceHeader(req,'x-takt') !== '1') fail(403,'forbidden');
@@ -576,16 +609,16 @@ export function communityMedia(store, origin) {
         const digest = hash(raw.slice(10));
         record = tickets.get(digest);
         tickets.delete(digest);
-        exactOffers=singleVoiceHeader(req,'sec-websocket-protocol') === protocol;
+        offeredVersion=protocolVersion(singleVoiceHeader(req,'sec-websocket-protocol'));
       }
       if (!record || expired(record) || record.cid !== cid || record.chid !== chid ||
-          record.transport !== (web?'web':'native')) fail(401,'session');
+          record.transport !== (web?'web':'native') || (offeredVersion && record.version!==offeredVersion)) fail(401,'session');
       // A second login of the same user is NOT the same session. Browser
       // admission requires this exact cookie's session hash, constant-time.
       if (web && !sameSession(browserSessionCookie(req),record)) fail(401,'session');
       if (record.revoked) fail(record.revoked==='session'?401:record.revoked==='not_found'?404:503, record.revoked==='internal'?'media_unavailable':record.revoked);
       const wsKey = singleVoiceHeader(req,'sec-websocket-key');
-      if (!exactOffers ||
+      if (!offeredVersion ||
           singleVoiceHeader(req,'upgrade')?.toLowerCase() !== 'websocket' ||
           !singleVoiceHeader(req,'connection')?.toLowerCase().split(',').some(s=>s.trim()==='upgrade') ||
           singleVoiceHeader(req,'sec-websocket-version') !== '13' ||
@@ -595,7 +628,7 @@ export function communityMedia(store, origin) {
       // on the same service loop, preserving the revocation ordering.
       const actor = store.transaction(() => validateRecord(record));
       capacity(actor.id,record.key);
-      wss.handleUpgrade(req,socket,head,ws=>attachPeer(ws,record,actor));
+      sockets.get(record.version).handleUpgrade(req,socket,head,ws=>attachPeer(ws,record,actor));
     } catch (error) {
       const known = error instanceof RequestError;
       rejectUpgrade(socket,known?error.status:500,known?error.message:'internal');
@@ -642,7 +675,7 @@ export function communityMedia(store, origin) {
     if(stopped)return;
     stopped=true;clearInterval(timer);tickets.clear();rates.clear();
     for(const peer of active.values())evict(peer,1000,'',true,false);
-    wss.close();
+    for(const wss of sockets.values())wss.close();
   }
   return {issue,matches,upgrade,startWatchdog,revalidateAll,shutdown};
 }
