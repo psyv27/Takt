@@ -22,4 +22,6 @@ Use a disposable loopback HTTPS service/test database, generated JPEG patterns a
 
 Before production, stage the exact account-server archive next to the existing release on the free VM; verify rollback with a synthetic database and compare every manifest hash.
 
+Web camera/screen capture uses an explicitly authorized live, muted inline video preview, bounded JPEG encoding and transport counters. Viewers must explicitly choose to watch a stream. A brief explicit pending permission chooser can retain only inactive sessions for up to eight seconds; no hidden capture, playback or frame rendering is allowed. A grant returned while hidden is discarded and must be repeated explicitly. Actual Chromium mobile-touch and real WebKit-engine tests use animated synthetic streams and native-protocol peers to verify advancing preview time and distinct decoded JPEG frames, not merely a connected status.
+
 Physical camera and screen sharing, actual device permissions/rotation/background service behavior, game capture, network quality, and device-specific audio/video performance remain separate user acceptance checks. Don't change the existing database, relay, VM resources or public routes beyond the reviewed compatible Accounts upgrade.
