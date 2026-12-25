@@ -42,6 +42,7 @@ public final class MainActivity extends Activity {
     private EditText compose;
     private TextView status, screenHeading;
     private Button currentRail;
+    private TextView currentRailName;
     private Button send;
     private Api api;
     private boolean busy, visible, sending, ready, blocked;
@@ -221,7 +222,7 @@ public final class MainActivity extends Activity {
         busy=sending=ready=blocked=false;
         lastId=failures=displayedMessages=0;
         draft.clear();main.removeCallbacks(poll);
-        compose=null;messages=null;joinVoice=null;voiceRoster=null;currentRail=null;voiceRows.clear();
+        compose=null;messages=null;joinVoice=null;voiceRoster=null;currentRail=null;currentRailName=null;voiceRows.clear();
         root.removeAllViews();
         boolean catalog=group!=0 && channel==0 && shownVoice==0;
         LinearLayout top=box(LinearLayout.HORIZONTAL);
@@ -233,9 +234,9 @@ public final class MainActivity extends Activity {
         LinearLayout names=box(LinearLayout.VERTICAL);
         String eyebrow=group!=0 && !catalog?groupName:"TAKT";
         TextView brand=label(eyebrow,11,LAVENDER,true);
-        brand.setSingleLine(true);brand.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        brand.setSingleLine(true);brand.setEllipsize(android.text.TextUtils.TruncateAt.END);brand.setTooltipText(eyebrow);
         brand.setLetterSpacing(.05f);add(names,brand,0,false);
-        TextView heading=label(title,20,WHITE,true);heading.setMaxLines(2);
+        TextView heading=label(title,20,WHITE,true);heading.setMaxLines(3);heading.setTooltipText(title);heading.setContentDescription(title);
         heading.setEllipsize(android.text.TextUtils.TruncateAt.END);add(names,heading,2,false);screenHeading=heading;
         add(top,names,10,true);
         if(group!=0){
@@ -286,8 +287,13 @@ public final class MainActivity extends Activity {
         Button b=button(initials,id==group,()->channels(id,name));
         b.setContentDescription("Сообщество "+name+(id==group?", выбрано":""));b.setSelected(id==group);
         b.setTextSize(19);padded(b,0,0);buttonSurface(b,id==group?ACCENT:SELECT,14);
-        if(id==group)currentRail=b;
+        TextView caption=label(name,10,id==group?LAVENDER:MUTED,id==group);
+        caption.setGravity(Gravity.CENTER);caption.setMaxLines(2);caption.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        caption.setOnClickListener(v->channels(id,name));
+        if(id==group){currentRail=b;currentRailName=caption;}
         LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(px(48),px(48));p.topMargin=px(8);rail.addView(b,p);
+        LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-1,-2);cp.topMargin=px(2);rail.addView(caption,cp);
     }
     private void dismissDialog(){if(dialog!=null){dialog.dismiss();dialog=null;}}
     private AlertDialog showDialog(AlertDialog.Builder builder){
@@ -382,6 +388,100 @@ public final class MainActivity extends Activity {
         showDialog(new AlertDialog.Builder(this).setTitle("Ваш профиль").setView(content)
                 .setNeutralButton("Выйти",(d,i)->logout()).setPositiveButton("Закрыть",null));
     }
+    private static final class CatalogPane {
+        final EditText input;final Button clear;final TextView counts;final LinearLayout rows;
+        CatalogPane(EditText input,Button clear,TextView counts,LinearLayout rows){
+            this.input=input;this.clear=clear;this.counts=counts;this.rows=rows;
+        }
+    }
+    private CatalogPane catalogPane(String hint){
+        LinearLayout search=box(LinearLayout.HORIZONTAL);
+        EditText input=field(hint,InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(128)});
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH|android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        input.setContentDescription(hint);input.setEnabled(false);add(search,input,0,true);
+        Button clear=button("×",false,()->input.setText(""));clear.setTextSize(22);
+        clear.setContentDescription("Очистить поиск");clear.setEnabled(false);add(search,clear,5,false);
+        add(page,search,8,false);
+        TextView counts=label("Загрузка списка…",12,MUTED,false);
+        counts.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);add(page,counts,8,false);
+        LinearLayout rows=box(LinearLayout.VERTICAL);add(page,rows,4,false);
+        input.setOnEditorActionListener((v,action,event)->{
+            if(action==android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH){hideCatalogKeyboard(input);return true;}
+            return false;
+        });
+        return new CatalogPane(input,clear,counts,rows);
+    }
+    private void hideCatalogKeyboard(EditText input){
+        android.view.inputmethod.InputMethodManager ime=getSystemService(android.view.inputmethod.InputMethodManager.class);
+        if(ime!=null)ime.hideSoftInputFromWindow(input.getWindowToken(),0);input.clearFocus();
+    }
+    private void openCatalogEntry(RoomCatalog.Entry entry,EditText search){
+        RoomCatalog.Destination target=entry.destination();if(target==RoomCatalog.Destination.NONE)return;
+        hideCatalogKeyboard(search);
+        switch(target){
+            case COMMUNITY:channels(entry.id,entry.name);break;
+            case TEXT:chat(entry.id,entry.name);break;
+            case VOICE_VIEW:voiceRoom(entry.id,entry.name);break; // explicit join is on the room pane
+            default:break;
+        }
+    }
+    private void bindCatalog(CatalogPane pane,java.util.List<RoomCatalog.Entry> authorized,boolean rooms){
+        final int scene=generation;
+        final java.util.List<RoomCatalog.Entry> entries=java.util.Collections.unmodifiableList(new java.util.ArrayList<>(authorized));
+        Runnable render=()->{
+            if(scene!=generation)return;
+            String query=pane.input.getText().toString();
+            java.util.List<RoomCatalog.Entry> shown=RoomCatalog.filter(entries,query);
+            boolean searching=!RoomCatalog.normalize(query).isEmpty();
+            pane.clear.setEnabled(pane.input.length()>0);
+            pane.counts.setText("Показано "+shown.size()+" из "+entries.size());
+            pane.rows.removeAllViews();
+            if(rooms)voiceRows.clear();
+            if(shown.isEmpty()){
+                String text=searching?"Ничего не найдено. Измените название или очистите поиск.":
+                    rooms?"В этом сообществе пока нет комнат.":"Здесь появятся сообщества. Создайте первое или вступите по приглашению.";
+                add(pane.rows,label(text,14,MUTED,false),10,false);
+            }else if(rooms){
+                for(String kind:new String[]{"text","voice"}){
+                    int count=0;for(RoomCatalog.Entry e:shown)if(kind.equals(e.kind))count++;
+                    if(count==0&&searching)continue;
+                    section(pane.rows,(kind.equals("text")?"ТЕКСТОВЫЕ КОМНАТЫ":"ГОЛОСОВЫЕ КОМНАТЫ")+" · "+count);
+                    if(count==0)add(pane.rows,label("Пока нет комнат этого типа",13,MUTED,false),6,false);
+                    for(RoomCatalog.Entry e:shown){
+                        if(!kind.equals(e.kind))continue;
+                        String type=e.voice()?"Голосовая комната":"Текстовый чат";
+                        String primary=(e.voice()?"◖  ":"#  ")+e.name;
+                        android.text.SpannableString name=new android.text.SpannableString(primary+"\n"+type);
+                        name.setSpan(new android.text.style.RelativeSizeSpan(.80f),primary.length()+1,name.length(),android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        name.setSpan(new android.text.style.ForegroundColorSpan(MUTED),primary.length()+1,name.length(),android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        Button row=button("",false,()->openCatalogEntry(e,pane.input));row.setText(name);
+                        row.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);row.setSingleLine(false);row.setMinHeight(px(64));row.setMinimumHeight(px(64));
+                        row.setEnabled(e.openable);row.setContentDescription(type+": "+e.name+(e.openable?"":", недоступно"));
+                        row.setTooltipText(e.name);buttonSurface(row,CARD,10);
+                        if(e.voice())voiceRows.put(e.id,row);
+                        add(pane.rows,row,6,false);
+                    }
+                }
+            }else for(RoomCatalog.Entry e:shown){
+                LinearLayout row=box(LinearLayout.HORIZONTAL);row.setBackground(new RippleDrawable(ColorStateList.valueOf(0x26ffffff),shape(CARD),null));
+                padded(row,12,10);row.setMinimumHeight(px(66));row.addView(avatar(e.name,e.id,44));
+                LinearLayout details=box(LinearLayout.VERTICAL);
+                add(details,label(e.name,17,WHITE,true),0,false);add(details,label(roleName(e.role),12,MUTED,false),4,false);
+                add(row,details,12,true);add(row,label("›",20,LAVENDER,true),6,false);
+                row.setFocusable(true);row.setTooltipText(e.name);row.setContentDescription(e.name+", "+roleName(e.role));
+                row.setOnClickListener(v->openCatalogEntry(e,pane.input));add(pane.rows,row,8,false);
+            }
+            if(rooms)paintVoice(); // selection styling only, never join/leave on a keystroke
+        };
+        pane.input.setEnabled(true);
+        pane.input.addTextChangedListener(new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+            public void onTextChanged(CharSequence s,int start,int before,int count){}
+            public void afterTextChanged(android.text.Editable s){render.run();}
+        });
+        render.run();
+    }
     private void home() {
         channel=group=0;
         screen("Сообщества",null,null);
@@ -396,23 +496,17 @@ public final class MainActivity extends Activity {
         add(tools,button("Вступить",false,()->groupDialog(true)),8,true);
         add(intro,tools,14,false);add(page,intro,0,false);
         section(page,"СООБЩЕСТВА");
-        LinearLayout groups=box(LinearLayout.VERTICAL);add(page,groups,4,false);
+        CatalogPane catalog=catalogPane("Поиск сообщества по названию");
         add(page,button("Обновить список",false,this::home),14,false);
         request("communities",null,r->{
             communities=r.getJSONArray("communities");
-            if(communities.length()==0)add(groups,label("Здесь появятся сообщества. Создайте первое или вступите по приглашению.",14,MUTED,false),12,false);
+            java.util.List<RoomCatalog.Entry> entries=new java.util.ArrayList<>();
             for(int i=0;i<communities.length();i++){
                 JSONObject item=communities.getJSONObject(i);
-                long id=item.getLong("id");String title=item.getString("name"),role=item.getString("role");
-                LinearLayout row=box(LinearLayout.HORIZONTAL);row.setBackground(new RippleDrawable(ColorStateList.valueOf(0x26ffffff),shape(CARD),null));
-                padded(row,12,10);row.setMinimumHeight(px(66));row.addView(avatar(title,id,44));
-                LinearLayout details=box(LinearLayout.VERTICAL);
-                add(details,label(title,17,WHITE,true),0,false);add(details,label(roleName(role),12,MUTED,false),4,false);
-                add(row,details,12,true);add(row,label("›",20,LAVENDER,true),6,false);
-                row.setFocusable(true);row.setContentDescription(title+", "+roleName(role));row.setOnClickListener(v->channels(id,title));
-                add(groups,row,8,false);
+                entries.add(new RoomCatalog.Entry(item.getLong("id"),item.getString("name"),"community",item.getString("role"),true));
             }
-        },null);
+            bindCatalog(catalog,entries,false);
+        },()->catalog.counts.setText("Не удалось загрузить список. Обновите его."));
     }
     private void groupDialog(boolean accept){
         if(busy){note("Дождитесь обновления.");return;}
@@ -432,10 +526,15 @@ public final class MainActivity extends Activity {
         screen(title,"К серверам",this::home);
         request("communities/"+id,null,r->{
             if(r.getLong("id")!=id)throw new java.io.IOException();
-            groupName=r.getString("name");screenHeading.setText(groupName);
+            groupName=r.getString("name");screenHeading.setText(groupName);screenHeading.setContentDescription(groupName);screenHeading.setTooltipText(groupName);
+            for(int i=0;i<communities.length();i++){
+                JSONObject community=communities.optJSONObject(i);
+                if(community!=null&&community.optLong("id")==id){community.put("name",groupName);break;}
+            }
             if(currentRail!=null && !groupName.isEmpty()){
                 currentRail.setText(new String(Character.toChars(groupName.codePointAt(0))).toUpperCase(java.util.Locale.ROOT));
                 currentRail.setContentDescription("Сообщество "+groupName+", выбрано");
+                if(currentRailName!=null)currentRailName.setText(groupName);
             }
             JSONArray members=r.getJSONArray("members"),list=r.getJSONArray("channels");
             boolean member=false;
@@ -450,30 +549,17 @@ public final class MainActivity extends Activity {
             add(summary,label("Участников: "+members.length(),13,MUTED,false),10,false);
             add(page,summary,0,false);
             if(!member)add(page,label("Чаты и голос доступны участникам сообщества.",13,MUTED,false),10,false);
-            VoiceNavigation.Call call=callNav.active();
-            boolean callAllowed=call==null;
-            for(String kind:new String[]{"text","voice"}){
-                section(page,kind.equals("text")?"ТЕКСТОВЫЕ КАНАЛЫ":"ГОЛОСОВЫЕ КАНАЛЫ");
-                int count=0;
-                for(int i=0;i<list.length();i++){
-                    JSONObject data=list.getJSONObject(i);
-                    if(!kind.equals(data.getString("kind")))continue;
-                    count++;long cid=data.getLong("id");String name=data.getString("name");
-                    boolean speaking=kind.equals("voice");
-                    if(member && speaking && call!=null && call.channel==cid)callAllowed=true;
-                    Button row=button((speaking?"◖  ":"#  ")+name,false,()->{
-                        if(speaking)voiceRoom(cid,name);else chat(cid,name);
-                    });
-                    row.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
-                    row.setContentDescription((speaking?"Голосовой канал ":"Текстовый канал ")+name);
-                    row.setEnabled(member);buttonSurface(row,CARD,8);
-                    if(speaking)voiceRows.put(cid,row);
-                    add(page,row,5,false);
-                }
-                if(count==0)add(page,label("Пока нет каналов",13,MUTED,false),10,false);
+            java.util.List<RoomCatalog.Entry> entries=new java.util.ArrayList<>();
+            for(int i=0;i<list.length();i++){
+                JSONObject data=list.getJSONObject(i);String kind=data.getString("kind");
+                if("text".equals(kind)||"voice".equals(kind))
+                    entries.add(new RoomCatalog.Entry(data.getLong("id"),data.getString("name"),kind,role,member));
             }
-            if(!callAllowed){exitVoice();note("Доступ к голосовому каналу закрыт.");}
-            paintVoice();
+            VoiceNavigation.Call call=callNav.active();
+            if(call!=null&&!RoomCatalog.callAllowed(entries,call.channel)){exitVoice();note("Доступ к голосовому каналу закрыт.");}
+            section(page,"КОМНАТЫ");
+            CatalogPane catalog=catalogPane("Поиск комнаты по названию");
+            bindCatalog(catalog,entries,true);
             section(page,"СООБЩЕСТВО");
             add(page,button("Обновить каналы",false,()->channels(id,groupName)),6,false);
             if(role.equals("moderator") || role.equals("owner") || role.equals("admin"))
@@ -962,7 +1048,8 @@ public final class MainActivity extends Activity {
         channel=0;
         screen("Голос · "+name,"К каналам",()->channels(group,groupName),id,name);
         LinearLayout intro=card(CARD);
-        TextView icon=label("◖  Голосовой канал",18,LAVENDER,true);add(intro,icon,0,false);
+        TextView icon=label("◖  Голосовая комната",13,LAVENDER,true);add(intro,icon,0,false);
+        add(intro,label(name,20,WHITE,true),6,false);
         add(intro,label("Войдите, чтобы услышать друзей. Микрофон выключен до вашего разрешения.",14,MUTED,false),8,false);
         joinVoice=button("Войти без микрофона",true,this::joinCall);add(intro,joinVoice,16,false);
         add(intro,button("Звуковые устройства",false,this::showAudioSettings),8,false);
