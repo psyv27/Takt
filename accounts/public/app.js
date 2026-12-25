@@ -747,8 +747,7 @@ function mediaChanged(type) {
   }
   renderPersistentMedia();
   if(voiceView&&currentCommunity) {
-    const old=byId('media-workspace');
-    if(old)old.replaceWith(renderMediaSection());
+    refreshMediaSection();
   }
 }
 function revealMediaRoom() {
@@ -799,7 +798,41 @@ function showMediaSettings() {
     el('label','','Разрешение',resolution),el('label','','Частота кадров',rate),el('label','','Сжатие JPEG',quality),
     el('p','hint','Размер и частота применяются при следующем включении камеры или экрана. Сжатие можно менять во время трансляции.'));
 }
-function renderMediaSection() {
+function syncLocalPreview(surface,preview,src) {
+  if(!preview?.video)return;
+  const live=preview.video;
+  live.className=preview.frame?'media-preview-video':'media-frame';
+  live.setAttribute('aria-label','Локальный предпросмотр '+mediaName(src.kind).toLowerCase());
+  if(preview.frame){
+    preview.frame.className='media-preview-size';preview.frame.setAttribute('aria-hidden','true');
+    if(preview.frame.parentNode!==surface)surface.prepend(preview.frame);
+  }
+  if(live.parentNode!==surface)surface.append(live);
+  if(preview.overlay){preview.overlay.className='media-pointer-overlay';if(preview.overlay.parentNode!==surface)surface.append(preview.overlay);}
+}
+function refreshMediaSection() {
+  const old=byId('media-workspace');if(!old)return;
+  const local=old.querySelector('.media-local'),preview=media.localElements(),src=media.snapshot().source;
+  // WebKit may pause a video that is even briefly reparented into a detached
+  // subtree. Keep the current live video, local card and workspace continuously
+  // connected; replace only the surrounding controls, roster and info.
+  if(!src||!preview?.video||local?.querySelector('video')!==preview.video||!preview.video.isConnected){old.replaceWith(renderMediaSection());return;}
+  const next=renderMediaSection(true),oldGrid=old.querySelector('.media-grid'),nextGrid=next.querySelector('.media-grid');
+  const desired=nextGrid?.querySelector('.media-local');
+  if(!oldGrid||!desired){old.replaceWith(renderMediaSection());return;}
+  local.querySelector('.media-card-heading').replaceWith(desired.querySelector('.media-card-heading'));
+  local.querySelector('.media-info').replaceWith(desired.querySelector('.media-info'));
+  syncLocalPreview(local.querySelector('.media-surface'),preview,src);
+  for(const card of [...oldGrid.children])if(card!==local)card.remove();
+  for(const card of [...nextGrid.children])if(card!==desired)oldGrid.append(card);
+  const original=[...old.children];let afterGrid=false;
+  for(const child of [...next.children]) {
+    if(child===nextGrid){afterGrid=true;continue;}
+    if(afterGrid)old.append(child);else old.insertBefore(child,oldGrid);
+  }
+  for(const child of original)if(child!==oldGrid)child.remove();
+}
+function renderMediaSection(preserveLocal=false) {
   const state=media.snapshot(),section=el('section','media-workspace');
   section.id='media-workspace';
   const caps=media.capabilities(),src=state.source;
@@ -829,15 +862,9 @@ function renderMediaSection() {
     const preview=media.localElements();
     const surface=el('div','media-surface');
     if(preview?.video) {
-      // Keep the real, explicitly authorized video in the visible preview.
-      // The encoder canvas acts only as an aspect-ratio spacer so the video
-      // and pointer overlay share exactly the transmitted frame dimensions.
-      const live=preview.video;
-      live.className=preview.frame?'media-preview-video':'media-frame';
-      live.setAttribute('aria-label','Локальный предпросмотр '+mediaName(src.kind).toLowerCase());
-      if(preview.frame){preview.frame.className='media-preview-size';preview.frame.setAttribute('aria-hidden','true');surface.append(preview.frame);}
-      surface.append(live);
-      if(preview.overlay){preview.overlay.className='media-pointer-overlay';surface.append(preview.overlay);}
+      // The encoder canvas sets the transmitted aspect ratio, while the
+      // actual visible video and consented pointer remain in the surface.
+      if(!preserveLocal)syncLocalPreview(surface,preview,src);
     } else surface.append(el('p','empty','Выберите источник в окне браузера.'));
     const info=el('small','media-info',mediaStats(src));info.id='media-stats';
     grid.append(el('article','media-card media-local',title,surface,info));
@@ -955,10 +982,23 @@ function renderVoiceRoom() {
   } else if(call) controls.append(endVoiceButton());
   else controls.append(button('Подключиться',()=>{void voice.join({...view,selfId:user.id});},'primary','sound'));
   const back=button('К каналам',()=>load(c.id,'channels'),'chat-back');
-  content.replaceChildren(el('div','line chat-heading',el('div','chat-title',icon('sound'),
-    el('div','',el('small','eyebrow truncate',c.name),el('h1','truncate',view.name))),back),
-    el('div','voice-room-body',intro,...(!call?[controls]:[]),renderMediaSection(),cards,...(call?[controls]:[]),
-      el('p','voice-room-privacy','Голос передаётся через сервер по TLS, без сквозного шифрования. Takt не сохраняет звук.')));
+  const header=el('div','line chat-heading',el('div','chat-title',icon('sound'),
+    el('div','',el('small','eyebrow truncate',c.name),el('h1','truncate',view.name))),back);
+  const roomKey=view.communityId+':'+view.channelId;
+  const existing=content.querySelector('.voice-room-body'),workspace=byId('media-workspace');
+  const previousIntro=existing?.querySelector('.voice-room-intro'),previousCards=existing?.querySelector('.voice-cards');
+  const previousControls=existing?.querySelector('.voice-room-controls');
+  if(existing?.dataset.roomKey===roomKey&&workspace?.parentNode===existing&&previousIntro&&previousCards&&previousControls) {
+    // Voice roster/mute changes must never move the media workspace, including
+    // its actual camera/screen video node, through a detached DOM subtree.
+    content.querySelector('.chat-heading')?.replaceWith(header);
+    previousIntro.replaceWith(intro);previousCards.replaceWith(cards);previousControls.remove();
+    if(call)cards.after(controls);else existing.insertBefore(controls,workspace);
+    return;
+  }
+  const body=el('div','voice-room-body',intro,...(!call?[controls]:[]),renderMediaSection(),cards,...(call?[controls]:[]),
+    el('p','voice-room-privacy','Голос передаётся через сервер по TLS, без сквозного шифрования. Takt не сохраняет звук.'));
+  body.dataset.roomKey=roomKey;content.replaceChildren(header,body);
 }
 function renderAudioPeers(container) {
   container.replaceChildren();

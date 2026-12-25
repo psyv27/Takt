@@ -229,23 +229,68 @@ for(const mobileEntry of [false,true]) test(
     assert.equal(cameraFrame[17],255);assert.equal(cameraFrame[18],216);
     assert.equal(p2.frames.length,0,'nonwatching native receives no frames');
     await when('media.snapshot().source.sent>=2','camera encoder active');
+    // A first successful JPEG is not enough: mobile users reported a frozen
+    // one-frame preview. Watch actual camera clock, visual pixels and native
+    // JPEG bodies for >5s, including real visual roster changes and a voice
+    // state rerender. The same live element must never be detached.
+    const startTime=await evaluate(`(()=>{
+      const v=media.session.source.video;window.__motionVideo=v;window.__videoDetach=0;
+      window.__motionObserver=new MutationObserver(records=>{for(const r of records)for(const n of r.removedNodes)
+        if(n===v||(n.nodeType===1&&n.contains(v)))window.__videoDetach++;});
+      window.__motionObserver.observe(document.body,{childList:true,subtree:true});
+      window.__previewPixelDigest=()=>{const c=document.createElement('canvas');c.width=64;c.height=36;
+        const d=c.getContext('2d');d.drawImage(v,0,0,64,36);const a=d.getImageData(0,0,64,36).data;
+        let h=2166136261;for(const x of a)h=Math.imul(h^x,16777619);return h>>>0;};
+      return v.currentTime;
+    })()`);
+    const jpegDigests=new Set(),pixels=new Set(),seenSeq=new Set();
+    const beginMotion=Date.now();
+    let secondSource=null,voiceRerender=false,visualRerender=false;
+    while(Date.now()-beginMotion<5500) {
+      for(const packet of p1.frames)if(packet.readUInt32BE(9)===cam){
+        seenSeq.add(packet.readUInt32BE(13));jpegDigests.add(createHash('sha256').update(packet.subarray(17)).digest('hex'));
+      }
+      pixels.add(await evaluate('window.__previewPixelDigest()'));
+      assert.ok(await evaluate('media.session.source.video===window.__motionVideo&&window.__motionVideo.isConnected&&!window.__motionVideo.paused&&window.__videoDetach===0'));
+      if(!voiceRerender&&Date.now()-beginMotion>900){
+        voiceRerender=true;await evaluate('voice.changed()');
+      }
+      if(secondSource===null&&Date.now()-beginMotion>1800){
+        p2.send({type:'start',kind:'camera',width:320,height:180,fps:2,controlCapable:false});
+        secondSource=(await p2.event('started',x=>x.kind==='camera')).streamId;
+        await when('media.snapshot().streams.some(x=>x.streamId==='+secondSource+')','actual peer roster rerender');
+      }
+      if(secondSource!==null&&!visualRerender&&Date.now()-beginMotion>3300){
+        visualRerender=true;p2.send({type:'stop',streamId:secondSource});await p2.event('stopped');
+        await when('!media.snapshot().streams.some(x=>x.streamId==='+secondSource+')','actual peer stop rerender');
+      }
+      await delay(250);
+    }
+    assert.ok(voiceRerender&&visualRerender);
+    assert.ok(seenSeq.size>=10&&jpegDigests.size>=5,'native peer receives continuing distinct JPEG bodies');
+    assert.ok(pixels.size>=3,'visible live camera pixels change');
+    assert.ok(await evaluate('window.__motionVideo.currentTime>'+String(startTime+3.5)+'&&window.__videoDetach===0&&!window.__motionVideo.paused'),'preview clock advances without detach/pause');
+    await evaluate('window.__motionObserver.disconnect()');
     if(mobileEntry)await send('Emulation.setTouchEmulationEnabled',{enabled:false});
     await send('Emulation.setDeviceMetricsOverride',{width:1536,height:1024,deviceScaleFactor:1,mobile:false});
     await capture('Takt-Web-Camera.png');
     // Camera remains active during real same-community text navigation;
     // persistent stop action is visible, and native receives newer frames.
-    const beforeSeq=cameraFrame.readUInt32BE(13);
+    const beforeSeq=Math.max(...p1.frames.filter(x=>x.readUInt32BE(9)===cam).map(x=>x.readUInt32BE(13)));
+    const beforeTextTime=await evaluate('media.session.source.video.currentTime');
     await evaluate(`(()=>{[...document.querySelectorAll('#navigation .channel-link')].find(x=>x.textContent.trim()==='общий').click();})()`);
     await has('.chat-heading','общий');
     assert.equal(await evaluate('media.snapshot().source.phase'),'active');
     assert.ok(await evaluate('!document.querySelector("#media-strip").hidden'));
     await until(()=>p1.frames.some(x=>x.readUInt32BE(9)===cam&&x.readUInt32BE(13)>beforeSeq),'camera continues during text');
+    await when('media.session.source.video.currentTime>'+String(beforeTextTime+.4)+'&&!media.session.source.video.paused','camera clock continues during text');
     await fill('#chat-message','Видео и переписка работают одновременно.');
     await click('.chat-form button[type=submit]');
     await has('.chat-log','Видео и переписка работают одновременно.');
     assert.ok((await call('/api/communities/'+cid+'/channels/'+textid+'/messages',undefined,a.cookie)).data.messages.length);
     await gesture('#media-strip .media-strip-open');
     await has('#media-workspace','Камера');
+    assert.ok(await evaluate('media.session.source.video===window.__motionVideo&&media.session.source.video.isConnected&&!media.session.source.video.paused'),'return to preview uses the continuing video source');
     await gesture('button.source-stop');
     await until(()=>!p1.streams.some(x=>x.streamId===cam),'camera stopped');
     await when('!media.snapshot().transition','camera stop acknowledged');
