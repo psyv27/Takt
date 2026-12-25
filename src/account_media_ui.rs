@@ -21,6 +21,10 @@ impl MediaUi{
     pub fn version(&self)->u8{self.snapshot.as_ref().map(|s|s.version).unwrap_or(2)}
     pub fn ready(&self)->bool{self.snapshot.as_ref().is_some_and(|s|s.active&&s.ready)}
     pub fn publishing(&self)->bool{self.snapshot.as_ref().is_some_and(|s|s.publishing.is_some()||s.starting||s.stopping)}
+    pub fn assistance_active(&self)->bool{
+        self.desktop_guard.is_some()||self.snapshot.as_ref().is_some_and(|s|s.request.is_some()||s.pending||s.grant.is_some()||
+            s.desktop_request.is_some()||s.desktop_pending||s.desktop_grant.is_some())
+    }
     pub fn host_desktop_waiting_or_active(&self)->bool{
         self.snapshot.as_ref().is_some_and(|s|s.desktop_owner_wait||s.desktop_grant.is_some_and(|g|g.grant.owner==s.self_id))
     }
@@ -143,7 +147,7 @@ impl Panel{
         button(w,small,MEDIA_VIEW_TOGGLE,"Мой кадр",0,0,120);
     }
     pub(super) unsafe fn media_controls(&self,voicing:bool,voice_ready:bool){
-        let m=&self.media;let page=voicing&&m.page&&!self.settings_open;
+        let m=&self.media;let page=voicing&&m.page&&!self.settings_open&&!self.search_open;
         self.show(MEDIA_NAV,voicing);self.enable(MEDIA_NAV,voice_ready);
         self.set(MEDIA_NAV,if page{"К чату"}else{"Видео / экран"});
         let capturing=m.preview.is_some()||m.publishing();
@@ -191,6 +195,9 @@ impl Panel{
                 format!("Локально {} кадр/с · {} · ничего не отправляется",fmt_fps(m.preview_fps),m.profile.label(m.version(),camera))
             }else{format!("{} · {} · TLS, не E2EE",m.status,m.profile.label(m.version(),camera))}
         };
+        let detail=if m.preview.as_ref().is_some_and(|p|p.conserving())&&!m.assistance_active(){
+            format!("Игровой · Авто ≤4 кадр/с. {detail}")
+        }else{detail};
         self.set(MEDIA_INFO,&detail);
         self.show(MEDIA_SOURCES,page&&m.chooser);
         self.enable(MEDIA_SOURCES,page&&m.chooser);
@@ -298,6 +305,7 @@ impl Panel{
         self.media.status="Остановка захвата…".into();self.sync_overlay();self.enable_controls();
     }
     unsafe fn open_media(&mut self){
+        if self.search_open{self.close_search();}
         if self.media.page{self.leave_media_page();self.voice_page=self.chat.is_none();self.enable_controls();return}
         let Some(v)=self.voice.as_ref().filter(|v|v.last.as_ref().is_some_and(|s|s.active&&s.ready))else{return};
         let key=v.key;
@@ -348,14 +356,14 @@ impl Panel{
         if !self.confirm(disclosure){return}
         if self.media.preview.as_ref().is_some_and(|p|!p.done()){return}
         match Preview::start(target,self.media.profile,self.media.version()){
-            Ok(preview)=>{self.media.preview=Some(Arc::new(preview));self.media.preview_frame=None;self.media.chooser=false;
+            Ok(preview)=>{preview.set_conserve(self.saving_video());self.media.preview=Some(Arc::new(preview));self.media.preview_frame=None;self.media.chooser=false;
                 self.media.prefer_local=true;self.media.status="Локальный предпросмотр · ничего не отправляется.".into();}
             Err(e)=>{self.media.status=e.into();}
         }
         self.sync_overlay();self.enable_controls();
     }
     pub(super) unsafe fn media_command(&mut self,id:i32,code:usize)->bool{
-        if !(MEDIA_NAV..=LAST_CONTROL).contains(&id){return false}
+        if !(MEDIA_NAV..=MEDIA_DESKTOP_REQUEST).contains(&id){return false}
         if id==MEDIA_NAV&&code==0{self.open_media();return true}
         if id==MEDIA_STOP&&code==0{self.stop_media_capture();return true}
         if !self.media.page{return true}
@@ -474,6 +482,8 @@ impl Panel{
                 if hidden_preview{self.stop_media_capture();}
             }
         }
+        let assist=self.media.assistance_active();
+        if let Some(p)=&self.media.preview{p.set_conserve(self.game_active&&!assist);}
         self.sync_overlay();
         // No OS input worker: only the locally armed UI can consume a fresh
         // event, with exact grant, roster acknowledgement and visible indicator.
@@ -490,7 +500,8 @@ impl Panel{
             }else if g.arm_sent||g.armed{self.desktop_local_override();controls=true;}
         }else{self.media.desktop_guard=None;}
         if controls{self.enable_controls();}
-        else if frame_changed&&self.media.page&&!self.settings_open{
+        else if self.media.page&&!self.settings_open&&!self.search_open&&
+            self.paint_gate.update(Instant::now(),frame_changed,self.game_active,self.perf_hidden,assist){
             let r=self.layout.media_canvas().raw();InvalidateRect(self.w,&r,0);
         }
     }

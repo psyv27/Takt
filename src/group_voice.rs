@@ -398,9 +398,13 @@ mod external_wire_test {
     fn isolated_winhttp_voice_ticket_and_synthetic_wire_roundtrip(){
         let origin=Origin::parse(&var("TAKT_VOICE_TEST_ORIGIN")).unwrap();
         let key=ChannelKey{community:var("TAKT_VOICE_TEST_COMMUNITY").parse().unwrap(),channel:var("TAKT_VOICE_TEST_CHANNEL").parse().unwrap()};
+        let http_before=crate::performance::ACCOUNT_PAYLOAD.totals();
         let a=Session::login(origin.clone(),&var("TAKT_VOICE_TEST_USER_A"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_A")),false).unwrap();
         let b=Session::login(origin,&var("TAKT_VOICE_TEST_USER_B"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_B")),false).unwrap();
         assert_ne!(a.user.id,b.user.id);
+        let http_after=crate::performance::ACCOUNT_PAYLOAD.totals();
+        assert!(http_after.up>http_before.up&&http_after.down>http_before.down);
+        println!("Native account HTTP bodies counted: up {} B, down {} B (headers/TLS excluded)",http_after.up-http_before.up,http_after.down-http_before.down);
         let (mut atx,mut arx)=accounts::voice_connect(a.voice_ticket_v1(key).unwrap()).unwrap();
         let mut stream=0;
         next_control(&mut atx,&mut arx,|c|match c{
@@ -417,6 +421,7 @@ mod external_wire_test {
         atx.text(r#"{"type":"mic","enabled":true}"#).unwrap();
         next_control(&mut atx,&mut arx,|c|matches!(c,Control::Roster(roster) if roster.iter().any(|m|m.user_id==a.user.id&&m.mic)));
         let data=voice_protocol::encode_pcm(&[1234;audio::SAMPLES]);
+        let wire_before=crate::performance::ACCOUNT_PAYLOAD.totals();
         atx.binary(&voice_protocol::client_frame(0,data)).unwrap();
         let mut received=false;
         for _ in 0..24{
@@ -430,6 +435,9 @@ mod external_wire_test {
             }
         }
         assert!(received);
+        let wire_after=crate::performance::ACCOUNT_PAYLOAD.totals();
+        assert!(wire_after.up-wire_before.up>=325&&wire_after.down-wire_before.down>=337);
+        println!("Native voice WSS payload counted: up {} B, down {} B",wire_after.up-wire_before.up,wire_after.down-wire_before.down);
         atx.text(r#"{"type":"mic","enabled":false}"#).unwrap();
         next_control(&mut atx,&mut arx,|c|matches!(c,Control::Roster(roster) if roster.iter().any(|m|m.user_id==a.user.id&&!m.mic)));
         atx.shutdown();btx.shutdown();

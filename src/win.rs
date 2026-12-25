@@ -149,7 +149,6 @@ extern "system" {
     pub fn GetDlgItem(w: H, id: i32) -> H;
     pub fn GetFocus() -> H;
     pub fn SetFocus(w: H) -> H;
-    pub fn GetNextDlgTabItem(w: H, ctl: H, back: i32) -> H;
     pub fn GetKeyState(k: i32) -> i16;
     pub fn EnableWindow(w: H, on: i32) -> i32;
     pub fn IsWindowEnabled(w: H) -> i32;
@@ -281,10 +280,10 @@ pub unsafe fn copy_invite(w: H, text: &str) -> bool {
     CloseClipboard();
     result
 }
-pub unsafe fn memory() -> usize {
+pub unsafe fn working_set() -> Option<usize> {
     let mut m: Memory = std::mem::zeroed();
     let n = std::mem::size_of::<Memory>() as u32;
     m.size = n;
-    K32GetProcessMemoryInfo(usize::MAX, &mut m, n);
-    m.resident
+    (K32GetProcessMemoryInfo(usize::MAX, &mut m, n)!=0).then_some(m.resident)
 }
+pub unsafe fn memory() -> usize {working_set().unwrap_or(0)}

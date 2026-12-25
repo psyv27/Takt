@@ -37,12 +37,15 @@ impl Layout {
         Self{w,h,rail,side,roster,main_x,main_w:(w-main_x-roster).max(190),text_count:0,voice_count:0,status_h:23}
     }
     pub fn roster_x(self)->i32{self.w-self.roster}
+    pub fn content_h(self,signed:bool)->i32{self.h-if signed{34}else{0}}
+    pub fn banner_h(self)->i32{if self.content_h(true)>=620{88}else{42}}
     pub fn media_canvas(self)->BoxR{
-        let y=if self.roster>0{150}else{246};let bottom=if self.roster>0{self.h-70}else{self.h-118};
+        let y=if self.roster>0{150}else{246};let h=self.content_h(true);let bottom=if self.roster>0{h-70}else{h-118};
         BoxR::new(self.main_x+14,y,self.main_w-28,(bottom-y).max(20))
     }
     pub fn client(self,id:i32,signed:bool,call:bool,roster_page:bool)->BoxR{
-        let Self{w,h,rail,side,roster,main_x,main_w,text_count,voice_count,status_h}=self;
+        let Self{w,h:full_h,rail,side,roster,main_x,main_w,text_count,voice_count,status_h}=self;
+        let h=self.content_h(signed);
         let sx=rail+12;let sw=side-24;let mx=main_x;let mw=main_w;
         let right=self.roster_x();let footer=h-48;
         let form_w=(mw-48).clamp(236,500);let form_x=mx+(mw-form_w)/2;
@@ -51,13 +54,14 @@ impl Layout {
         let fx=card_x+32;let fw=card_w-64;
         let panel_y=card_y+72;
         let voice_bottom=footer-if call{146}else{18};
-        let banner_h=if h>=600{88}else{60};
-        let text_top=48+banner_h+36;
-        let nav_space=(voice_bottom-text_top-34-40).max(68);
-        let text_cap=((nav_space*5/9).max(34)/34)*34;
+        let banner_h=self.banner_h();
+        let text_top=48+banner_h+69;
+        let nav_space=(voice_bottom-text_top-32-35).max(68);
+        let rows=(nav_space/34).max(2);
+        let text_cap=((rows*5+8)/9).clamp(1,rows-1)*34;
         let text_h=(text_count.max(1).min(200) as i32*34).min(text_cap).max(34);
         let voice_top=text_top+text_h+32;
-        let voice_h=(voice_count.max(1).min(200) as i32*34).min(((voice_bottom-voice_top-40).max(34)/34)*34).max(34);
+        let voice_h=(voice_count.max(1).min(200) as i32*34).min(((voice_bottom-voice_top-35).max(34)/34)*34).max(34);
         let join_y=(voice_top+voice_h+8).min(voice_bottom-33);
         let bw=(sw-8)/2;
         let rect=|x,y,w,h|BoxR::new(x,y,w,h);
@@ -74,7 +78,7 @@ impl Layout {
                 LOGIN=>rect(fx,panel_y+274,fw,40),
                 REGISTER=>rect(fx,panel_y+323,fw,34),
                 STATUS=>rect(fx,panel_y+363,fw,38),
-                LEGACY=>rect(fx,panel_y+407,fw,28),
+
                 _=>rect(0,0,1,1),
             };
         }
@@ -82,7 +86,8 @@ impl Layout {
             GROUPS=>rect(7,66,rail-14,h-134),
             RAIL_PLUS=>rect(12,h-55,40,40),
             GROUP_LABEL=>rect(sx,7,sw,34),
-            CHANNEL_LABEL=>rect(sx,48+banner_h+7,sw,25),
+            ROOM_SEARCH=>rect(sx,48+banner_h+4,sw,28),
+            CHANNEL_LABEL=>rect(sx,48+banner_h+38,sw,25),
             CHANNELS=>rect(sx-3,text_top,sw+6,text_h),
             VOICE_CHANNEL_LABEL=>rect(sx,text_top+text_h+4,sw,25),
             VOICE_CHANNELS=>rect(sx-3,voice_top,sw+6,voice_h),
@@ -114,8 +119,8 @@ impl Layout {
             MEDIA_REVOKE=>if roster>0{rect(right+12,h-88,roster-24,34)}else{rect(mx+26+(mw-52)/3,h-105,(mw-52)*2/3+8,32)},
             MEDIA_ALLOW=>if roster>0{rect(right+12,h-88,(roster-30)/2,34)}else{rect(mx+26+(mw-52)/3,h-105,(mw-52)/3,32)},
             MEDIA_DENY=>if roster>0{rect(right+18+(roster-30)/2,h-88,(roster-30)/2,34)}else{rect(mx+34+(mw-52)/3*2,h-105,(mw-52)/3,32)},
-            CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE=>rect(mx+18,7,mw-126,35),
-            CHAT_REFRESH=>rect(mx+mw-100,9,84,31),
+            CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE|ROOM_TITLE=>rect(mx+18,7,mw-126,35),
+            CHAT_REFRESH|ROOM_CLOSE=>rect(mx+mw-100,9,84,31),
             CHAT_BACK=>rect(mx+mw-94,9,78,31),
             STATUS=>rect(mx+18,54,mw-36,status_h),
             CHAT_HISTORY=>rect(mx+10,58+status_h,mw-20,h-141-status_h),
@@ -146,7 +151,7 @@ impl Layout {
             LOGOUT=>rect(form_x,204,(form_w-8)/2,32),
             LOGOUT_ALL=>rect(form_x+(form_w+8)/2,204,(form_w-8)/2,32),
             FORGET=>rect(form_x,242,form_w,32),
-            LEGACY=>rect(form_x,280,form_w,32),
+            GAME_NOTE=>rect(form_x,280,form_w,42),
             VALUE_LABEL=>rect(form_x,326,form_w,32),
             VALUE=>rect(form_x,358,form_w,31),
             CREATE_GROUP=>rect(form_x,398,(form_w-8)/2,32),
@@ -154,6 +159,14 @@ impl Layout {
             CREATE_TEXT=>rect(form_x,436,(form_w-8)/2,32),
             CREATE_VOICE=>rect(form_x+(form_w+8)/2,436,(form_w-8)/2,32),
             CATALOG_NOTE=>rect(form_x,474,form_w,43),
+            ROOM_QUERY_LABEL=>rect(mx+19,55,mw-38,20),
+            ROOM_QUERY=>rect(mx+19,79,mw-38,32),
+            ROOM_HINT=>rect(mx+19,117,mw-38,38),
+            ROOM_RESULTS=>rect(mx+11,158,mw-22,h-220),
+            ROOM_OPEN=>rect(mx+18,h-49,mw-36,34),
+            PERF_GAME=>rect(9,full_h-30,189,26),
+            PERF_RAM=>rect(211,full_h-27,148,25),
+            PERF_NET=>rect(367,full_h-27,w-378,25),
             _=>rect(0,0,1,1)
         }
     }
@@ -238,23 +251,25 @@ pub fn control_background(id:i32,(signed,voice_page,wide):(bool,bool,bool))->u32
     match id {
         GROUPS|RAIL_PLUS=>RAIL,
         GROUP_LABEL|CHANNEL_LABEL|VOICE_CHANNEL_LABEL|CHANNELS|VOICE_CHANNELS|VOICE_BAR|
-        OPEN_CHAT|VOICE_MIC|VOICE_DEAF|VOICE_NAV|VOICE_LEAVE|MEDIA_NAV|MEDIA_STOP|MEDIA_STATUS=>SIDE,
-        ACTOR|SETTINGS=>TITLE,
+        OPEN_CHAT|VOICE_MIC|VOICE_DEAF|VOICE_NAV|VOICE_LEAVE|MEDIA_NAV|MEDIA_STOP|MEDIA_STATUS|ROOM_SEARCH=>SIDE,
+        ACTOR|SETTINGS|PERF_GAME|PERF_RAM|PERF_NET=>TITLE,
         VOICE_MEMBERS|ROSTER_TITLE|VOICE_PEER_TITLE|VOICE_GAIN_TEXT|VOICE_SLIDER|VOICE_PEER_MUTE|MEDIA_STREAM_TITLE|MEDIA_STREAMS|MEDIA_WATCH|MEDIA_REQUEST|MEDIA_DESKTOP_REQUEST|MEDIA_REVOKE|MEDIA_ALLOW|MEDIA_DENY=>if wide{ROSTER}else{center},
-        CHAT_INPUT|VALUE|CHAT_PROMPT|CHAT_SEND|AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST|MEDIA_SOURCES=>INPUT_BG,
-        CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE|CHAT_REFRESH|CHAT_BACK|AUDIO_TAB|AUDIO_ACCOUNT_TAB|MEDIA_TITLE=>HEADER,
+        CHAT_INPUT|VALUE|CHAT_PROMPT|CHAT_SEND|AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST|MEDIA_SOURCES|ROOM_QUERY=>INPUT_BG,
+        CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE|CHAT_REFRESH|CHAT_BACK|AUDIO_TAB|AUDIO_ACCOUNT_TAB|MEDIA_TITLE|ROOM_TITLE|ROOM_CLOSE=>HEADER,
         _=>center,
     }
 }
 pub unsafe fn button(item:&Draw,context:(bool,bool,bool)){
     let id=item.id as i32;let disabled=item.state&4!=0;let pressed=item.state&1!=0;
-    let primary=matches!(id,LOGIN|OPEN_CHAT|CHAT_SEND|MEDIA_START|MEDIA_PREVIEW|MEDIA_ALLOW|MEDIA_DESKTOP_REQUEST);let danger=matches!(id,VOICE_LEAVE|LOGOUT_ALL|MEDIA_STOP|MEDIA_REVOKE);
+    let mut buf=[0u16;256];let n=GetWindowTextW(item.hwnd,buf.as_mut_ptr(),buf.len() as i32).max(0) as usize;
+    let text=String::from_utf16_lossy(&buf[..n]);
+    let primary=matches!(id,LOGIN|OPEN_CHAT|CHAT_SEND|MEDIA_START|MEDIA_PREVIEW|MEDIA_ALLOW|MEDIA_DESKTOP_REQUEST|ROOM_OPEN)||
+        id==PERF_GAME&&(text.contains("Вкл.")||text.contains("активен"));
+    let danger=matches!(id,VOICE_LEAVE|LOGOUT_ALL|MEDIA_STOP|MEDIA_REVOKE);
     let bg=if disabled{0x303240}else if pressed{0x514a91}else if primary{ACCENT}else if danger{0x943c51}else if id==SETTINGS||id==RAIL_PLUS{0x353746}else{0x353743};
     let fg=if disabled{DIM}else{TEXT};
     raw_fill(item.dc,item.rect,control_background(id,context));
     raw_round(item.dc,item.rect,bg,7);
-    let mut buf=[0u16;256];let n=GetWindowTextW(item.hwnd,buf.as_mut_ptr(),buf.len() as i32).max(0) as usize;
-    let text=String::from_utf16_lossy(&buf[..n]);
     let f=SendMessageW(item.hwnd,0x31,0,0) as H;
     label(item.dc,f,&text,item.rect,fg,1);
     if item.state&16!=0&&item.state&0x200==0{
@@ -336,6 +351,7 @@ pub unsafe fn measure(w:H,item:&mut Measure){
         VOICE_MEMBERS=>px(47) as u32,
         AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>px(30) as u32,
         MEDIA_STREAMS|MEDIA_SOURCES=>px(34) as u32,
+        ROOM_RESULTS=>px(57) as u32,
         CHAT_HISTORY if item.data!=0=>measure_row(GetDlgItem(w,CHAT_HISTORY),&*(item.data as *const ChatRow)),
         _=>px(38) as u32
     };
@@ -383,6 +399,15 @@ pub unsafe fn list(item:&Draw,bold:H,small:H){
         avatar(item.dc,ar,bold,name);
         label(item.dc,bold,name,Rect{left:r.left+px(43),top:r.top+px(2),right:r.right-px(3),bottom:r.top+px(23)},TEXT,0);
         label(item.dc,small,detail,Rect{left:r.left+px(43),top:r.top+px(23),right:r.right-px(3),bottom:r.bottom-px(3)},MUTED,0);
+    }else if id==ROOM_RESULTS {
+        if selected{raw_round(item.dc,Rect{left:r.left+px(3),top:r.top+px(2),right:r.right-px(3),bottom:r.bottom-px(2)},SELECTED,7);}
+        let (name,detail)=value.split_once('\n').unwrap_or((&value,""));
+        let ar=Rect{left:r.left+px(8),top:r.top+px(10),right:r.left+px(44),bottom:r.top+px(46)};
+        avatar(item.dc,ar,bold,name);
+        // Two-line title and separate category/community, with native clipped
+        // text protection and full original string retained in the list item.
+        wrap(item.dc,bold,name,Rect{left:r.left+px(55),top:r.top+px(3),right:r.right-px(8),bottom:r.top+px(36)},TEXT,0);
+        label(item.dc,small,detail,Rect{left:r.left+px(55),top:r.top+px(37),right:r.right-px(7),bottom:r.bottom-px(3)},MUTED,0);
     }else if matches!(id,AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST|MEDIA_SOURCES|MEDIA_STREAMS){
         let row=Rect{left:r.left+px(3),top:r.top+px(2),right:r.right-px(3),bottom:r.bottom-px(2)};
         if selected{raw_round(item.dc,row,0x5d568b,6);}
@@ -442,8 +467,8 @@ unsafe fn paint_media(p:&Panel,d:H){
     }
 }
 pub unsafe fn background(p:&Panel,d:H){
-    let l=p.layout;let signed=p.user.is_some();let call=p.voice.is_some();let h=l.h;let w=l.w;let form=p.settings_open;
-    fill(d,BoxR::new(0,0,w,h),if signed&&(p.voice_page||p.media.page)&&!form{VOICE_MAIN}else if signed{MAIN}else{RAIL});
+    let l=p.layout;let signed=p.user.is_some();let call=p.voice.is_some();let h=l.content_h(signed);let w=l.w;let form=p.settings_open;
+    fill(d,BoxR::new(0,0,w,l.h),if signed&&(p.voice_page||p.media.page)&&!form{VOICE_MAIN}else if signed{MAIN}else{RAIL});
     if !signed{
         let cw=(w-48).clamp(340,430);let x=(w-cw)/2;let y=((h-485)/2).max(8);
         rounded(d,BoxR::new(x-1,y-1,cw+2,(h-y-8).min(520)),LINE,17);
@@ -462,16 +487,21 @@ pub unsafe fn background(p:&Panel,d:H){
     if l.roster>0{fill(d,BoxR::new(l.roster_x(),0,l.roster,h),ROSTER);}
     rounded(d,BoxR::new(10,9,44,44),ACCENT,22);waveform(d,32,31,TEXT);
     fill(d,BoxR::new(17,59,30,1),LINE);
-    let banner_h=if h>=600{88}else{60};mountains(d,BoxR::new(l.rail,48,l.side,banner_h));
+    let banner_h=l.banner_h();mountains(d,BoxR::new(l.rail,48,l.side,banner_h));
     fill(d,BoxR::new(l.rail,h-48,l.side,48),TITLE);
     fill(d,BoxR::new(l.rail,h-49,l.side,1),LINE);
     if let Some(user)=&p.user{avatar(d,BoxR::new(l.rail+10,h-41,32,32).raw(),p.bold,&user.username);}
     if call{fill(d,BoxR::new(l.rail+7,h-196,l.side-14,1),LINE);}
+    fill(d,BoxR::new(0,h,w,l.h-h),TITLE);
+    fill(d,BoxR::new(0,h,w,1),LINE);
     if p.selected_peer().is_some(){
         if l.roster>0{fill(d,BoxR::new(l.roster_x()+14,h-126,l.roster-28,1),LINE);}
         else if p.voice_page&&!form{fill(d,BoxR::new(l.main_x+20,h-134,l.main_w-40,1),LINE);}
     }
-    if form{
+    if p.search_open{
+        let r=l.client(ROOM_QUERY,true,call,false);
+        rounded(d,BoxR::new(r.x-2,r.y-2,r.w+4,r.h+4),INPUT_BG,8);
+    }else if form{
         if p.audio_settings{
             for id in [AUDIO_INPUT_LIST,AUDIO_OUTPUT_LIST]{
                 let v=l.client(id,true,call,p.voice_page);

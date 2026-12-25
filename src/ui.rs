@@ -1,3 +1,4 @@
+#![cfg_attr(not(test),allow(dead_code))]
 //! A native, event-driven UI. No renderer process and no idle animation.
 use crate::{
     network::{self, Event, Room},
@@ -212,7 +213,7 @@ unsafe fn landscape(d: H, x: i32, y: i32, w: i32, h: i32) {
     SelectObject(d, brush);
     SelectObject(d, pen);
 }
-unsafe fn app_icon(inst: H) -> H {
+pub(crate) unsafe fn app_icon(inst: H) -> H {
     let mask = [0u8; 128];
     let mut colors = [0u32; 1024];
     for y in 0..32 {
@@ -998,7 +999,7 @@ impl App {
         if self.room.is_some() { self.finish("Личная комната завершена при переходе к аккаунту."); }
         self.title(HOST_KEY, "");
         ShowWindow(self.w,0);
-        if !crate::account_ui::open(self.w) { ShowWindow(self.w,1); }
+        if !crate::account_ui::open() { ShowWindow(self.w,1); }
     }
     unsafe fn command(&mut self, id: i32) {
         if IsWindowEnabled(self.child(id)) == 0 {
@@ -1572,63 +1573,21 @@ unsafe fn create() -> H {
     APP.with(|state| *state.borrow_mut() = Some(a));
     w
 }
+/// The application entrypoint creates ONLY the account shell. Old room
+/// transport and source-level fixture remain for compatibility testing.
+unsafe fn open_primary()->bool{
+    SetProcessDPIAware();crate::account_ui::open()
+}
 pub fn run() {
     unsafe {
-        let w = create();
-        if w == 0 {
-            MessageBoxW(
-                0,
-                wide("Не удалось открыть окно. Требуется Windows 10 или 11 x64.").as_ptr(),
-                wide("Такт").as_ptr(),
-                16,
-            );
-            return;
+        if !open_primary() {
+            MessageBoxW(0,wide("Не удалось открыть окно аккаунта Takt.").as_ptr(),wide("Takt").as_ptr(),16);return;
         }
-        // Account/community login is the actual startup screen. The legacy
-        // room exists hidden only as an explicit advanced utility.
-        if !crate::account_ui::open(w) {
-            MessageBoxW(0,wide("Не удалось открыть окно аккаунта Takt.").as_ptr(),wide("Takt").as_ptr(),16);
-            return;
+        let mut m:Msg=zeroed();
+        while GetMessageW(&mut m,0,0,0)>0{
+            if crate::account_ui::owns_message(m.hwnd)&&crate::account_ui::dialog_message(&mut m){continue}
+            TranslateMessage(&m);DispatchMessageW(&m);
         }
-        let mut m: Msg = zeroed();
-        while GetMessageW(&mut m, 0, 0, 0) > 0 {
-            // The native account window has its own tab order; do not route
-            // its keyboard input to the private-room controls.
-            if crate::account_ui::owns_message(m.hwnd) {
-                if !crate::account_ui::dialog_message(&mut m) {
-                    TranslateMessage(&m);
-                    DispatchMessageW(&m);
-                }
-                continue;
-            }
-            if m.id == 0x100 {
-                let focus = GetFocus();
-                if m.w == 9 {
-                    SetFocus(GetNextDlgTabItem(w, focus, (GetKeyState(16) < 0) as i32));
-                    continue;
-                }
-                if m.w == 13 {
-                    let id = if focus == GetDlgItem(w, INPUT) {
-                        SEND
-                    } else if focus == GetDlgItem(w, CODE) {
-                        JOIN
-                    } else if focus == GetDlgItem(w, RELAY_ADDR) || focus == GetDlgItem(w, HOST_KEY) {
-                        CREATE
-                    } else {
-                        0
-                    };
-                    if id != 0 {
-                        SendMessageW(w, 0x111, id as usize, 0);
-                    } else if focus != w && focus != GetDlgItem(w, LOG) {
-                        SendMessageW(focus, 0xf5, 0, 0);
-                    }
-                    continue;
-                }
-            }
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
-        APP.with(|a| a.borrow_mut().take());
     }
 }
 #[cfg(test)]

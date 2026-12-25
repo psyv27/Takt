@@ -112,6 +112,7 @@ impl Sender {
         if unsafe{WinHttpWebSocketSend(self.inner.websocket.0,kind,bytes.as_ptr().cast(),bytes.len() as u32)}!=0 {
             return Err(Error::Transport)
         }
+        crate::performance::ACCOUNT_PAYLOAD.sent(bytes.len());
         Ok(())
     }
     pub fn text(&mut self,msg:&str)->Result<(),Error>{self.send(TEXT,msg.as_bytes())}
@@ -160,6 +161,7 @@ impl Receiver {
             if text.is_some_and(|previous|previous!=is_text) || n as usize>buffer.len() || result.len()+n as usize>if is_text{MAX_TEXT}else{self.inner.max_frame} {
                 return Err(Error::Protocol)
             }
+            crate::performance::ACCOUNT_PAYLOAD.received(n as usize);
             text=Some(is_text);
             result.extend_from_slice(&buffer[..n as usize]);
             if kind==TEXT || kind==BINARY {

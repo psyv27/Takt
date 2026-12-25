@@ -187,9 +187,9 @@ fn read_session_cookie(header: &str) -> Result<Secret, Error> {
 }
 
 fn unsupported_ticket_version(path:&str,body:Option<&str>,status:u32,json:&Json)->bool{
-    status==400&&body==Some(r#"{"version":2}"#)&&
-        (path.ends_with("/voice-ticket")||path.ends_with("/media-ticket"))&&
-        json.get("error").and_then(Json::text)==Some("invalid_request")
+    status==400&&json.get("error").and_then(Json::text)==Some("invalid_request")&&
+        ((body==Some(r#"{"version":2}"#)&&(path.ends_with("/voice-ticket")||path.ends_with("/media-ticket")))||
+         (body==Some(r#"{"version":3}"#)&&path.ends_with("/media-ticket")))
 }
 struct Response { json: Json, cookie: Option<Secret> }
 
@@ -228,6 +228,7 @@ fn request(origin: &Origin, path: &str, body: Option<&str>, cookie: Option<&Secr
         wipe_utf16(&mut header);
         drop(headers);
         check(sent)?;
+        crate::performance::ACCOUNT_PAYLOAD.sent(bytes.len());
         check(WinHttpReceiveResponse(req.0, null_mut()))?;
         let mut status = 0u32;
         let mut len = 4u32;
@@ -263,6 +264,7 @@ fn request(origin: &Origin, path: &str, body: Option<&str>, cookie: Option<&Secr
             check(WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read))?;
             if read == 0 { break; }
             if read as usize > buf.len() || data.len() + read as usize > MAX_RESPONSE { return Err(Error::Protocol); }
+            crate::performance::ACCOUNT_PAYLOAD.received(read as usize);
             data.extend_from_slice(&buf[..read as usize]);
         }
         let parsed = account_json::parse(&data);
@@ -545,6 +547,19 @@ mod tests {
     use super::*;
 
     #[test]fn desktop_media_ticket_v3_explicit_downgrade_only(){
+        let invalid=crate::account_json::parse(br#"{"error":"invalid_request"}"#).unwrap();
+        let other=crate::account_json::parse(br#"{"error":"session"}"#).unwrap();
+        let media="/api/communities/1/channels/2/media-ticket";
+        let voice="/api/communities/1/channels/2/voice-ticket";
+        assert!(unsupported_ticket_version(media,Some(r#"{"version":3}"#),400,&invalid));
+        assert!(unsupported_ticket_version(voice,Some(r#"{"version":2}"#),400,&invalid));
+        assert!(unsupported_ticket_version(media,Some(r#"{"version":2}"#),400,&invalid));
+        assert!(!unsupported_ticket_version(voice,Some(r#"{"version":3}"#),400,&invalid));
+        assert!(!unsupported_ticket_version("/api/action",Some(r#"{"version":3}"#),400,&invalid));
+        assert!(!unsupported_ticket_version(media,Some(r#"{"version":3,"x":1}"#),400,&invalid));
+        assert!(!unsupported_ticket_version(media,Some(r#"{"version":3}"#),400,&other));
+        for status in [401,403,404,409,429,500,503]{assert!(!unsupported_ticket_version(media,Some(r#"{"version":3}"#),status,&invalid));}
+
         let success=|v:u8|{
             crate::account_json::parse(format!(r#"{{"ticket":"{}","expiresIn":15{} }}"#,"a".repeat(43),if v==1{String::new()}else{format!(r#","version":{v}"#)}).as_bytes()).unwrap()
         };

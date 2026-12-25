@@ -651,9 +651,13 @@ mod external_wire_test {
     fn isolated_winhttp_media_ticket_and_synthetic_jpeg_pointer_roundtrip(){
         let origin=Origin::parse(&var("TAKT_VOICE_TEST_ORIGIN")).unwrap();
         let key=ChannelKey{community:var("TAKT_VOICE_TEST_COMMUNITY").parse().unwrap(),channel:var("TAKT_VOICE_TEST_CHANNEL").parse().unwrap()};
+        let http_before=crate::performance::ACCOUNT_PAYLOAD.totals();
         let a=Session::login(origin.clone(),&var("TAKT_VOICE_TEST_USER_A"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_A")),false).unwrap();
         let b=Session::login(origin,&var("TAKT_VOICE_TEST_USER_B"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_B")),false).unwrap();
         assert_ne!(a.user.id,b.user.id);
+        let http_after=crate::performance::ACCOUNT_PAYLOAD.totals();
+        assert!(http_after.up>http_before.up&&http_after.down>http_before.down);
+        println!("Native account HTTP bodies counted: up {} B, down {} B (headers/TLS excluded)",http_after.up-http_before.up,http_after.down-http_before.down);
         let (mut atx,mut arx)=accounts::media_connect(a.media_ticket_v1(key).unwrap()).unwrap();
         next_control(&mut atx,&mut arx,|c|matches!(c,Control::Ready{key:k,self_id,..}if k==key&&self_id==a.user.id));
         let (mut btx,mut brx)=accounts::media_connect(b.media_ticket_v1(key).unwrap()).unwrap();
@@ -667,6 +671,7 @@ mod external_wire_test {
         next_control(&mut btx,&mut brx,|c|matches!(c,Control::Watching{stream:id,enabled:true}if id==stream));
         let mut raw=vec![0u8;320*180*4];for (i,p) in raw.chunks_exact_mut(4).enumerate(){p[0]=(i%320) as u8;p[1]=(i/320) as u8;p[2]=160;}
         let jpeg=video_codec::encode(&Frame::from_bgrx(320,180,raw.into_boxed_slice()).unwrap(),45).unwrap();
+        let wire_before=crate::performance::ACCOUNT_PAYLOAD.totals();
         atx.binary(&wire::client_frame(stream,0,&jpeg).unwrap()).unwrap();
         let mut got=false;
         for _ in 0..24 {
@@ -678,6 +683,9 @@ mod external_wire_test {
             }
         }
         assert!(got);
+        let wire_after=crate::performance::ACCOUNT_PAYLOAD.totals();
+        assert!(wire_after.up-wire_before.up>=(jpeg.len()+9) as u64&&wire_after.down-wire_before.down>=(jpeg.len()+17) as u64);
+        println!("Native visual WSS payload counted: up {} B, down {} B",wire_after.up-wire_before.up,wire_after.down-wire_before.down);
         btx.text(&wire::request(stream)).unwrap();let mut request=None;
         next_control(&mut atx,&mut arx,|c|match c{
             Control::Request(r)=>{assert_eq!((r.stream,r.requester,&r.name),(stream,b.user.id,&b.user.username));request=Some(r);true},_=>false

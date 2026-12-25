@@ -437,29 +437,21 @@ fn internet_ui_external_roundtrip() {
     }
 }
 
-// The same startup entry used by run(), with real native windows and no API
-// requests. Opening the advanced utility never shows both windows together.
+// The entrypoint creates only the primary account shell; never creates or
+// displays the obsolete personal-room window in normal operation.
 #[test]
-fn accounts_primary_startup_and_legacy_return() {
+fn account_only_primary_startup() {
     #[link(name="user32")]
     extern "system" {fn IsWindowVisible(w:H)->i32;}
     unsafe {
-        let legacy=create();
-        assert_ne!(legacy,0);
-        assert_eq!(IsWindowVisible(legacy),0);
-        assert!(crate::account_ui::open(legacy));
+        assert!(APP.with(|a|a.borrow().is_none()));
+        assert!(open_primary());
         let accounts=crate::account_ui::test_primary_window();
-        assert_ne!(accounts,0);
-        assert_ne!(IsWindowVisible(accounts),0);
-        assert_eq!(IsWindowVisible(legacy),0);
-        assert!(get(GetDlgItem(legacy,HOST_KEY)).is_empty());
-        crate::account_ui::test_open_legacy();
-        assert_eq!(IsWindowVisible(accounts),0);
-        assert_ne!(IsWindowVisible(legacy),0);
-        SendMessageW(legacy,0x111,ACCOUNTS as usize,0);
-        assert_ne!(IsWindowVisible(accounts),0);
-        assert_eq!(IsWindowVisible(legacy),0);
+        assert_ne!(accounts,0);assert_ne!(IsWindowVisible(accounts),0);
+        assert_eq!(GetDlgItem(accounts,137),0);
+        assert!(APP.with(|a|a.borrow().is_none()));
+        SendMessageW(accounts,0x111,137,0);assert_ne!(IsWindowVisible(accounts),0);
         SendMessageW(accounts,0x10,0,0);
-        APP.with(|a|a.borrow_mut().take());
+        assert_eq!(crate::account_ui::test_primary_window(),0);
     }
 }

@@ -8,6 +8,8 @@ mod voice_protocol;
 mod group_voice;
 mod account_json;
 mod account_ui;
+mod performance;
+mod room_search;
 mod accounts;
 mod crypto;
 mod network;

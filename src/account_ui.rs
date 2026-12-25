@@ -1,7 +1,8 @@
-//! Separate native account/catalog window. Network operations run on one
-//! worker, never on the room/voice UI thread. Guest rooms remain independent.
+//! Primary native Takt account/community shell. Network operations run on one
+//! worker, independent of voice/media UI. Legacy private-room transport is not a UI route.
 use crate::{accounts::{self, Actor, Channel, ChannelKey, Community, Detail, Error, Message, Origin, Secret, Session, VoiceTicket, MediaTicket, HISTORY_LIMIT}, group_voice::{Call,Snapshot}, audio::{self,AudioDevice}, wide, win::*};
-use std::{cell::RefCell, mem::zeroed, ptr::null, sync::mpsc::{self, Receiver, Sender, TryRecvError}};
+use std::{cell::RefCell, collections::BTreeMap, mem::zeroed, ptr::null, sync::mpsc::{self, Receiver, Sender, TryRecvError},time::{Instant,Duration}};
+use crate::{performance::{self,GameMode,RateMeter,Rates,PaintGate},room_search::{self,Hit}};
 #[path="account_theme.rs"] mod theme;
 use theme::{Layout,ChatRow};
 #[path="account_preferences.rs"] mod preferences;
@@ -48,7 +49,7 @@ const CHAT_NOTE: i32 = 133;
 const CHAT_NEW: i32 = 134;
 const SWITCH_SERVER: i32 = 135;
 const DEFAULT_SERVER: i32 = 136;
-const LEGACY: i32 = 137;
+// Former personal-room control ID 137 is intentionally unused.
 const VOICE_TITLE:i32=138;
 const VOICE_MEMBERS:i32=139;
 const VOICE_MIC:i32=140;
@@ -101,10 +102,23 @@ const MEDIA_DENY:i32=186;
 const MEDIA_REVOKE:i32=187;
 const MEDIA_VIEW_TOGGLE:i32=188;
 const MEDIA_DESKTOP_REQUEST:i32=189;
-const LAST_CONTROL:i32=MEDIA_DESKTOP_REQUEST;
+const PERF_GAME:i32=190;
+const PERF_RAM:i32=191;
+const PERF_NET:i32=192;
+const GAME_NOTE:i32=193;
+const ROOM_SEARCH:i32=194;
+const ROOM_TITLE:i32=195;
+const ROOM_QUERY:i32=196;
+const ROOM_HINT:i32=197;
+const ROOM_RESULTS:i32=198;
+const ROOM_OPEN:i32=199;
+const ROOM_CLOSE:i32=200;
+const ROOM_QUERY_LABEL:i32=201;
+const LAST_CONTROL:i32=ROOM_QUERY_LABEL;
 const VOICE_TIMER:usize=18;
 const MEDIA_TIMER:usize=19;
 const TIMER: usize = 17;
+const PERF_TIMER:usize=20;
 
 enum Operation {
     Login { origin: Origin, username: String, password: Secret, register: bool },
@@ -214,6 +228,13 @@ pub fn owns_message(hwnd: H) -> bool {
     w.is_some_and(|w| hwnd == w || unsafe { GetAncestor(hwnd, 2) == w })
 }
 pub unsafe fn dialog_message(msg: &mut Msg) -> bool {
+    if msg.id==0x100{
+        let search_handled=PANEL.with(|p|if let Ok(mut slot)=p.try_borrow_mut(){if let Some(panel)=slot.as_mut(){
+            if panel.user.is_some()&&msg.w==0x4b&&GetKeyState(0x11)<0&&GetKeyState(0x12)>=0{panel.open_search();return true}
+            if panel.search_open&&msg.w==0x1b{panel.close_search();return true}
+            if panel.search_open&&msg.w==13&&(msg.hwnd==panel.child(ROOM_QUERY)||msg.hwnd==panel.child(ROOM_RESULTS)){panel.open_search_hit();return true}
+        }false}else{false});if search_handled{return true}
+    }
     let handled=PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){return a.media_keyboard(msg)}false}else{false});
     if handled{return true}
 
@@ -263,7 +284,7 @@ unsafe fn button(w: H, font: H, id: i32, s: &str, x: i32, y: i32, width: i32) {
 }
 unsafe fn list(w: H, font: H, id: i32, x: i32, y: i32, width: i32, height: i32) {
     let hwnd=control(w,font,id,"LISTBOX","",0x00210151,x,y,width,height); // dark owner-drawn LBS_HASSTRINGS
-    let item=match id{GROUPS=>59,VOICE_MEMBERS=>47,MEDIA_STREAMS=>34,MEDIA_SOURCES=>34,AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>30,_=>34};
+    let item=match id{GROUPS=>59,VOICE_MEMBERS=>47,MEDIA_STREAMS=>34,MEDIA_SOURCES=>34,ROOM_RESULTS=>57,AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>30,_=>34};
     SendMessageW(hwnd,0x1a0,0,px(item) as isize);
 }
 unsafe fn multiline(w:H,font:H,id:i32,read_only:bool,x:i32,y:i32,width:i32,height:i32) {
@@ -368,7 +389,7 @@ struct VoiceView {
     key:ChannelKey,label:String,call:Option<Call>,last:Option<Snapshot>,selected:Option<u64>,
 }
 struct Panel {
-    w: H, font: H, bold:H,small:H,title_font:H,legacy: H, layout:Layout,
+    w: H, font: H, bold:H,small:H,title_font:H,layout:Layout,
     chat_rows:Vec<Box<ChatRow>>,settings_open:bool,audio_settings:bool,selected_voice:Option<usize>,
     prefs:Preferences,prefs_path:Option<std::path::PathBuf>,prefs_scope:Option<(String,u64)>,
     input_devices:Vec<AudioDevice>,output_devices:Vec<AudioDevice>,
@@ -378,6 +399,10 @@ struct Panel {
     chat: Option<Chat>, retry: Option<RetryDraft>, voice:Option<VoiceView>,
     // A voice call is independent of which community page is displayed.
     voice_page:bool, media:MediaUi,after_pending:Option<(Operation,&'static str)>,
+    game_mode:GameMode,game_active:bool,perf_hidden:bool,perf_path:Option<std::path::PathBuf>,meter:RateMeter,
+    perf_sample_at:Instant,net_rates:Rates,ram_cached:Option<usize>,paint_gate:PaintGate,
+    search_open:bool,search_hits:Vec<Hit>,search_target:Option<Hit>,loaded_catalog:BTreeMap<u64,Vec<Channel>>,
+
 }
 impl Drop for Panel {
     fn drop(&mut self) { unsafe { for font in [self.font,self.bold,self.small,self.title_font]{DeleteObject(font);} } }
@@ -390,7 +415,6 @@ impl Panel {
         let font=theme::font(15,400);let bold=theme::font(15,600);
         let small=theme::font(12,400);let title_font=theme::font(23,700);
         text(w,title_font,LOGIN_TITLE,"Добро пожаловать в Takt",18,12,406,34);
-        button(w,font,LEGACY,"Личная комната…",422,4,190);
         text(w,font,DEFAULT_SERVER,"Сервер: Takt",18,39,394,22);
         entry(w,font,SERVER,accounts::DEFAULT_ORIGIN,false,300,18,35,394);
         button(w,font,SWITCH_SERVER,"Другой сервер",422,35,190);
@@ -407,7 +431,20 @@ impl Panel {
         button(w,font,FORGET,"Забыть локально",443,137,169);
         text(w,font,STATUS,"Войдите в аккаунт, чтобы начать.",18,177,594,52);
         text(w,font,LOGIN_HINT,"Войдите или зарегистрируйтесь, чтобы открыть сообщества, текстовые и голосовые каналы.",18,245,594,48);
-        text(w,title_font,GROUP_LABEL,"Сообщество",18,235,281,22);
+        control(w,title_font,GROUP_LABEL,"STATIC","Сообщество",0x4080,18,235,281,22); // full accessible title, ellipsis if narrow
+        button(w,small,ROOM_SEARCH,"⌕  Комнаты / поиск",0,0,200);
+        text(w,title_font,ROOM_TITLE,"Комнаты и каналы",0,0,300,35);
+        text(w,small,ROOM_QUERY_LABEL,"Поиск: ваши сообщества · каналы открытых каталогов",0,0,300,20);
+        entry(w,font,ROOM_QUERY,"",false,128,0,0,300);
+        SendMessageW(GetDlgItem(w,ROOM_QUERY),0x1501,1,wide("Поиск по названию комнаты или канала").as_ptr() as isize);
+        text(w,small,ROOM_HINT,"",0,0,300,42);
+        list(w,font,ROOM_RESULTS,0,0,300,100);
+        button(w,bold,ROOM_OPEN,"Открыть выбранное",0,0,190);
+        button(w,small,ROOM_CLOSE,"Закрыть",0,0,90);
+        button(w,small,PERF_GAME,"Игровой: Авто",0,0,190);
+        text(w,small,PERF_RAM,"ОЗУ Takt: —",0,0,150,25);
+        text(w,small,PERF_NET,"Сеть Takt · данные приложения: ↑ 0 Б/с   ↓ 0 Б/с",0,0,350,25);
+        text(w,small,GAME_NOTE,"Игровой: Авто-видео ≤4 кадр/с, реже отрисовка. Голос и ручные профили без изменений; при управлении лимит снят.",0,0,300,42);
         text(w,bold,CHANNEL_LABEL,"ТЕКСТОВЫЕ КАНАЛЫ",315,235,297,22);
         text(w,bold,VOICE_CHANNEL_LABEL,"ГОЛОСОВЫЕ КАНАЛЫ",315,235,297,22);
         list(w,font,VOICE_CHANNELS,315,281,297,118);
@@ -459,12 +496,17 @@ impl Panel {
         list(w,font,AUDIO_OUTPUT_LIST,0,0,200,100);
         button(w,font,AUDIO_RESCAN,"Обновить список устройств",0,0,200);
         text(w,small,AUDIO_NOTE,"Смена микрофона выключает его. Включите вручную. При недоступном выводе используется устройство Windows по умолчанию.",0,0,200,40);
-        text(w,small,VOICE_NOTE,"Голос: TLS, не E2EE. Сервер может слышать аудио. Показ экрана — следующий этап.",18,494,594,45);
+        text(w,small,VOICE_NOTE,"Голос: TLS, не E2EE. Эфир и помощь — «Видео / экран».",18,494,594,45);
         Self::create_media_controls(w,font,bold,small,title_font);
-        let mut state = Self { w, font,bold,small,title_font,legacy:0,layout:Layout::new(WINDOW_WIDTH,WINDOW_HEIGHT),
+        let perf_path=performance::settings_path();let game_mode=performance::load(perf_path.as_deref());
+        let now=Instant::now();
+        let mut state = Self { w, font,bold,small,title_font,layout:Layout::new(WINDOW_WIDTH,WINDOW_HEIGHT),
             chat_rows:Vec::new(),settings_open:false,audio_settings:false,selected_voice:None,prefs:Preferences::default(),prefs_path:None,prefs_scope:None,input_devices:Vec::new(),output_devices:Vec::new(),commands, replies, custom_server:false, pending:false, user:None, groups:Vec::new(), selected:None, can_manage:false,
             channels:Vec::new(),selected_channel:None,is_member:false,chat:None,retry:None,voice:None,
-            voice_page:false,media:MediaUi::default(),after_pending:None };
+            voice_page:false,media:MediaUi::default(),after_pending:None,
+            game_mode,game_active:game_mode.effective(false),perf_hidden:false,perf_path,meter:RateMeter::new(now,performance::ACCOUNT_PAYLOAD.totals()),
+            perf_sample_at:now,net_rates:Rates::default(),ram_cached:working_set(),paint_gate:PaintGate::new(),search_open:false,
+            search_hits:Vec::new(),search_target:None,loaded_catalog:BTreeMap::new() };
         state.relayout();state.enable_controls();
         Some(state)
     }
@@ -481,6 +523,87 @@ impl Panel {
     unsafe fn status(&self, s: &str) { self.set(STATUS,s);if self.user.is_some(){self.position_controls();} }
     unsafe fn show(&self,id:i32,on:bool) { ShowWindow(self.child(id), if on { 5 } else { 0 }); }
     unsafe fn enable(&self,id:i32,on:bool) { EnableWindow(self.child(id),on as i32); }
+    unsafe fn set_changed(&self,id:i32,value:&str){if self.read(id)!=value{self.set(id,value);}}
+    fn saving_video(&self)->bool{self.game_active&&!self.media.assistance_active()}
+    unsafe fn refresh_performance_mode(&mut self){
+        let background=performance::hidden_or_covered(self.w);
+        self.game_active=self.game_mode.effective(background);
+        self.perf_hidden=IsIconic(self.w)!=0||self.game_active&&background;
+        self.set_changed(PERF_GAME,self.game_mode.label(self.game_active));
+        if let Some(p)=&self.media.preview{p.set_conserve(self.saving_video());}
+    }
+    unsafe fn performance_tick(&mut self,force:bool){
+        self.refresh_performance_mode();
+        let now=Instant::now();
+        let interval=Duration::from_secs(if self.game_active{2}else{1});
+        if force||now.duration_since(self.perf_sample_at)>=interval{
+            if let Some(rates)=self.meter.sample(now,performance::ACCOUNT_PAYLOAD.totals()){
+                self.net_rates=rates;self.perf_sample_at=now;
+            }
+            // Labels update only when text actually changes; covered/minimized
+            // windows retain freshest rates without forcing UI painting.
+            if self.user.is_some()&&!self.perf_hidden{
+                self.ram_cached=working_set();self.set_changed(PERF_RAM,&performance::ram_label(self.ram_cached));
+                self.set_changed(PERF_NET,&performance::net_label(self.net_rates));
+            }
+        }
+    }
+    unsafe fn cycle_game(&mut self){
+        self.game_mode=self.game_mode.next();
+        if performance::save(self.perf_path.as_deref(),self.game_mode).is_err(){self.status("Игровой режим применён, но не удалось сохранить его.");}
+        self.performance_tick(true);
+    }
+    unsafe fn refresh_search(&mut self){
+        if !self.search_open{return}
+        let query=self.read(ROOM_QUERY);
+        self.search_hits=room_search::find(&self.groups,&self.loaded_catalog,&query);
+        let list=self.child(ROOM_RESULTS);SendMessageW(list,0x184,0,0);
+        for hit in &self.search_hits{SendMessageW(list,0x180,0,wide(&hit.label()).as_ptr() as isize);}
+        if !self.search_hits.is_empty(){SendMessageW(list,0x186,0,0);}
+        let q=query.trim();
+        let visible_query=q.chars().take(32).collect::<String>()+if q.chars().count()>32{"…"}else{""};
+        let msg=if self.search_hits.is_empty(){
+            if q.is_empty(){"Нет доступных сообществ. Создайте комнату или примите приглашение.".into()}
+            else{format!("«{visible_query}» — ничего не найдено. Поиск только по загруженному каталогу.")}
+        }else if q.is_empty(){format!("Найдено: {} · Каналы уже открытых сообществ. Enter / Открыть — перейти.",self.search_hits.len())}
+        else{format!("«{visible_query}» · Найдено: {}. Enter / Открыть — перейти.",self.search_hits.len())};
+        self.set(ROOM_HINT,&msg);
+        self.enable(ROOM_OPEN,!self.pending&&!self.search_hits.is_empty());
+    }
+    unsafe fn open_search(&mut self){
+        if self.user.is_none(){return}
+        if self.search_open{self.close_search();return}
+        // Leaving media explicitly still revokes pointer/OS assistance;
+        // independent voice and chat stay live in the same community.
+        self.leave_media_page();self.settings_open=false;self.voice_page=false;
+        self.search_open=true;self.clear_edit(ROOM_QUERY);self.refresh_search();self.enable_controls();
+        SetFocus(self.child(ROOM_QUERY));
+    }
+    unsafe fn close_search(&mut self){
+        self.search_open=false;self.search_hits.clear();self.clear_edit(ROOM_QUERY);
+        SendMessageW(self.child(ROOM_RESULTS),0x184,0,0);self.enable_controls();
+    }
+    unsafe fn open_search_hit(&mut self){
+        if !self.search_open||self.pending||self.user.is_none(){return}
+        let row=SendMessageW(self.child(ROOM_RESULTS),0x188,0,0) as usize;
+        let Some(hit)=self.search_hits.get(row).cloned()else{return};
+        if !self.groups.iter().any(|g|g.id==hit.group&&accounts::actual_member(&g.role)){self.refresh_search();return}
+        self.close_search();
+        if let Some(id)=hit.channel{
+            if self.selected==Some(hit.group)&&self.is_member{
+                if let Some(i)=self.channels.iter().position(|c|c.id==id&&c.voice==hit.voice){
+                    self.selected_channel=Some(i);
+                    if hit.voice{self.selected_voice=Some(i);self.rebuild_channels();self.status(&format!("Выбран голосовой канал «{}». Подключитесь вручную.",self.channels[i].name));self.enable_controls();}
+                    else{self.rebuild_channels();self.open_chat();}
+                }else{self.status("Канал больше недоступен. Обновите список.");}
+                return
+            }
+            // Fetch the exact selected community again. Stale cached IDs are
+            // never trusted for entry or voice membership.
+            self.search_target=Some(hit.clone());self.pick_group(hit.group);
+            if !self.pending{self.search_target=None;}
+        }else{self.pick_group(hit.group);}
+    }
     unsafe fn relayout(&mut self) {
         let mut r=Rect::default();
         if GetClientRect(self.w,&mut r)==0||r.right<=0||r.bottom<=0{return}
@@ -549,24 +672,34 @@ impl Panel {
     unsafe fn enable_controls(&self) {
         let signed=self.user.is_some();
         let voicing=signed&&self.voice.is_some();
-        let settings=signed&&self.settings_open;
+        let search_page=signed&&self.search_open;
+        let settings=signed&&self.settings_open&&!search_page;
         let audio_page=settings&&self.audio_settings;
         let manage_page=settings&&!audio_page;
         RENDER_CONTEXT.with(|c|c.set((signed,voicing&&(self.voice_page||self.media.page)&&!settings,self.layout.roster>0)));
-        let media_page=voicing&&self.media.page&&!settings;
-        let roster_page=voicing&&self.voice_page&&!settings&&!media_page;
-        let chatting=signed&&self.chat.is_some()&&!roster_page&&!settings&&!media_page;
-        let empty=signed&&!chatting&&!roster_page&&!settings&&!media_page;
-        self.show(STATUS,!media_page);
+        let media_page=voicing&&self.media.page&&!settings&&!search_page;
+        let roster_page=voicing&&self.voice_page&&!settings&&!media_page&&!search_page;
+        let chatting=signed&&self.chat.is_some()&&!roster_page&&!settings&&!media_page&&!search_page;
+        let empty=signed&&!chatting&&!roster_page&&!settings&&!media_page&&!search_page;
+        self.show(STATUS,!media_page&&!search_page);
         let wide=self.layout.roster>0;
         for id in [LOGIN_TITLE,LOGIN_HINT,DEFAULT_SERVER,SWITCH_SERVER,USER,PASSWORD,USER_LABEL,PASSWORD_LABEL,LOGIN,REGISTER] {
             self.show(id,!signed && (id!=DEFAULT_SERVER||!self.custom_server));
         }
         self.show(SERVER,!signed&&self.custom_server);
         for id in [SERVER,SWITCH_SERVER,USER,PASSWORD,LOGIN,REGISTER]{self.enable(id,!signed&&!self.pending);}
-        self.show(STATUS,!media_page);
-        self.show(LEGACY,!signed||manage_page);
-        self.enable(LEGACY,self.legacy!=0&&(!self.pending||voicing)&&self.after_pending.is_none());
+        self.show(STATUS,!media_page&&!search_page);
+        for id in [PERF_GAME,PERF_RAM,PERF_NET,ROOM_SEARCH]{self.show(id,signed);}
+        self.enable(PERF_GAME,signed);self.enable(ROOM_SEARCH,signed);
+        self.set_changed(PERF_GAME,self.game_mode.label(self.game_active));
+        self.set_changed(ROOM_SEARCH,if search_page{"←  К каналам"}else{"⌕  Комнаты / поиск"});
+        if signed&&!self.perf_hidden{
+            self.set_changed(PERF_RAM,&performance::ram_label(self.ram_cached));
+            self.set_changed(PERF_NET,&performance::net_label(self.net_rates));
+        }
+        for id in [ROOM_TITLE,ROOM_QUERY_LABEL,ROOM_QUERY,ROOM_HINT,ROOM_RESULTS,ROOM_OPEN,ROOM_CLOSE]{self.show(id,search_page);}
+        self.enable(ROOM_OPEN,search_page&&!self.pending&&!self.search_hits.is_empty());
+        self.show(GAME_NOTE,manage_page);
         for id in [GROUPS,GROUP_LABEL,CHANNEL_LABEL,VOICE_CHANNEL_LABEL,CHANNELS,VOICE_CHANNELS,ACTOR,SETTINGS,RAIL_PLUS] {
             self.show(id,signed);
         }
@@ -595,7 +728,7 @@ impl Panel {
             }
         }else{"Открыть чат"};
         let already=voice_choice.is_some_and(|c|self.voice.as_ref().is_some_and(|v|v.key.channel==c.id&&Some(v.key.community)==self.selected));
-        self.set(OPEN_CHAT,action);self.show(OPEN_CHAT,signed&&selected.is_some()&&!already&&!settings);
+        self.set(OPEN_CHAT,action);self.show(OPEN_CHAT,signed&&selected.is_some()&&!already&&!settings&&!search_page);
         self.enable(OPEN_CHAT,signed&&!self.pending&&self.is_member&&selected.is_some());
         for id in [CHAT_TITLE,CHAT_HISTORY,CHAT_INPUT,CHAT_SEND,CHAT_REFRESH,CHAT_NOTE,CHAT_PROMPT]{self.show(id,chatting);}
         self.show(CHAT_NEW,false);
@@ -603,8 +736,14 @@ impl Panel {
         for id in [CHAT_INPUT,CHAT_SEND,CHAT_REFRESH,CHAT_NEW]{self.enable(id,chatting&&!self.pending);}
         self.enable(CHAT_HISTORY,chatting);
         for id in [EMPTY_TITLE,EMPTY_HINT]{self.show(id,empty);}
+        if empty{
+            let selected_voice=self.selected_channel.and_then(|i|self.channels.get(i)).filter(|c|c.voice);
+            self.set(EMPTY_TITLE,&selected_voice.map(|c|format!("Голос · {}",c.name)).unwrap_or_else(||"Выберите канал".into()));
+            self.set(EMPTY_HINT,if selected_voice.is_some(){"Нажмите «Подключиться», чтобы войти в выбранный голосовой канал."}
+                else{"Выберите текстовый канал или подключитесь к голосу. Новый канал доступен в настройках."});
+        }
         for id in [VOICE_TITLE,VOICE_NOTE]{self.show(id,roster_page);}
-        self.set(VOICE_NOTE,if wide{"Голос: TLS, не E2EE · Сервер может слышать аудио. Показ экрана — следующий этап."}
+        self.set(VOICE_NOTE,if wide{"Голос: TLS, не E2EE · Сервер может слышать аудио · Эфир и помощь в «Видео / экран»."}
             else{"Голос: TLS, не E2EE · Сервер может слышать аудио."});
         let show_roster=signed&&(wide||roster_page)&&!media_page;
         self.show(ROSTER_TITLE,show_roster);self.show(VOICE_MEMBERS,show_roster);
@@ -907,6 +1046,8 @@ impl Panel {
         }else{self.submit(op,label);}
     }
     unsafe fn pick_group(&mut self,group:u64){
+        if self.search_open{self.close_search();}
+        if let Some(index)=self.groups.iter().position(|g|g.id==group){SendMessageW(self.child(GROUPS),0x186,index,0);}
         if self.selected==Some(group)&&self.chat.is_some(){
             self.leave_media_page();self.settings_open=false;self.voice_page=false;self.enable_controls();return;
         }
@@ -917,6 +1058,14 @@ impl Panel {
         self.submit(Operation::Detail(group),if leaving{"Голос завершён. Загрузка другого сообщества…"}else{"Загрузка каналов…"});
     }
     unsafe fn command(&mut self,id:i32,code:usize) {
+        if id==PERF_GAME&&code==0&&self.user.is_some(){self.cycle_game();return}
+        if id==ROOM_SEARCH&&code==0{self.open_search();return}
+        if id==ROOM_CLOSE&&code==0&&self.search_open{self.close_search();return}
+        if id==ROOM_QUERY&&code==0x300&&self.search_open{self.refresh_search();return}
+        if id==ROOM_RESULTS&&self.search_open&&(code==1||code==2){
+            if code==2{self.open_search_hit();}else{self.enable(ROOM_OPEN,!self.pending&&SendMessageW(self.child(ROOM_RESULTS),0x188,0,0)>=0);}return
+        }
+        if id==ROOM_OPEN&&code==0{self.open_search_hit();return}
         if self.media_command(id,code){return;}
         if id==VOICE_LEAVE && code==0 && self.voice.is_some(){
             self.close_voice();self.status("Вы вышли из голосового канала.");return;
@@ -935,7 +1084,7 @@ impl Panel {
         if code==0 && self.voice.is_some(){
             match id {
                 VOICE_NAV=>{
-                    self.leave_media_page();self.settings_open=false;self.voice_page=!self.voice_page;self.enable_controls();return;
+                    if self.search_open{self.close_search();}self.leave_media_page();self.settings_open=false;self.voice_page=!self.voice_page;self.enable_controls();return;
                 },
                 VOICE_MIC=>{
                     if let Some(call)=self.voice.as_ref().and_then(|v|v.call.as_ref()){let _=call.toggle_mic();}
@@ -957,7 +1106,7 @@ impl Panel {
             }
         }
         if code==0&&self.user.is_some()&&matches!(id,SETTINGS|RAIL_PLUS){
-            self.leave_media_page();
+            if self.search_open{self.close_search();}self.leave_media_page();
             self.settings_open=if id==RAIL_PLUS{true}else{!self.settings_open};
             self.audio_settings=id==SETTINGS&&self.settings_open;
             if self.audio_settings{self.refresh_audio_devices();}
@@ -973,10 +1122,6 @@ impl Panel {
         }
         if code==0 && self.after_pending.is_none() && (!self.pending||self.voice.is_some()) {
             match id{
-                LEGACY if self.legacy!=0=>{
-                    self.clear_edit(PASSWORD);self.clear_edit(VALUE);self.close_voice();self.close_chat();
-                    ShowWindow(self.w,0);ShowWindow(self.legacy,1);SetForegroundWindow(self.legacy);return;
-                },
                 LOGOUT if self.user.is_some()=>{self.account_exit(Operation::Logout(false),"Завершение сессии…");return;},
                 LOGOUT_ALL if self.user.is_some()=>{
                     if self.confirm("Завершить все сеансы этого аккаунта на всех устройствах?"){
@@ -1009,6 +1154,7 @@ impl Panel {
             return;
         }
         if matches!(id,CHANNELS|VOICE_CHANNELS) && (code==1 || code==2) {
+            if self.search_open{self.close_search();}
             let row=SendMessageW(self.child(id),0x188,0,0) as usize;
             let voice=id==VOICE_CHANNELS;
             self.selected_channel=self.channels.iter().enumerate().filter(|(_,c)|c.voice==voice).nth(row).map(|(i,_)|i);
@@ -1076,6 +1222,7 @@ impl Panel {
         SendMessageW(self.child(VOICE_CHANNELS),0x184,0,0);
     }
     unsafe fn clear_groups(&mut self) {
+        self.loaded_catalog.clear();
         self.groups.clear(); self.selected = None;
         SendMessageW(self.child(GROUPS),0x184,0,0);
         self.clear_channels();
@@ -1084,7 +1231,7 @@ impl Panel {
         self.user=None;
         self.prefs=Preferences::default();self.prefs_path=None;self.prefs_scope=None;
         self.input_devices.clear();self.output_devices.clear();self.audio_settings=false;
-        self.settings_open=false;self.retry=None;
+        self.settings_open=false;self.retry=None;self.search_open=false;self.search_target=None;self.search_hits.clear();self.clear_edit(ROOM_QUERY);
         self.close_chat();self.close_voice();
         self.clear_groups();
         self.set(ACTOR,"");
@@ -1096,6 +1243,7 @@ impl Panel {
         let retry=self.retry.as_ref().is_some_and(|draft|draft.key==request.key);
         match error {
             Error::Forbidden | Error::NotFound => {
+                self.loaded_catalog.remove(&request.key.community);
                 if retry { self.retry=None; }
                 if active { self.close_chat(); }
                 self.clear_channels();
@@ -1146,11 +1294,12 @@ impl Panel {
                 } else if let Some(key)=reply.voice_request {
                     if self.voice.as_ref().is_some_and(|v|v.key==key){self.close_voice();self.status(e.message());}
                 } else {
+                    if let Some(hit)=self.search_target.take(){self.loaded_catalog.remove(&hit.group);}
                     self.status(e.message());
                 }
             }
             Ok(Update::SignedIn) => { next = Some((Operation::Refresh,"Вход выполнен. Загрузка сообществ…")); }
-            Ok(Update::LoggedOut) => self.status("Вы вышли из аккаунта. Личные комнаты не затронуты."),
+            Ok(Update::LoggedOut) => self.status("Вы вышли из аккаунта."),
             Ok(Update::Forgotten) => self.status("Локальная сессия удалена. Серверная сессия не отозвана."),
             Ok(Update::Communities(groups)) => {
                 let selected = self.selected;
@@ -1179,6 +1328,7 @@ impl Panel {
                 self.set(ROLE,role);
                 self.is_member=accounts::actual_member(&detail.community.role);
                 self.channels=detail.channels;
+                if self.is_member{self.loaded_catalog.insert(detail.community.id,self.channels.clone());}else{self.loaded_catalog.remove(&detail.community.id);}
                 if self.voice.as_ref().is_some_and(|v|v.key.community!=detail.community.id || !self.is_member ||
                     !self.channels.iter().any(|channel|channel.id==v.key.channel&&channel.voice)){
                     self.close_voice();
@@ -1187,6 +1337,14 @@ impl Panel {
                     !self.channels.iter().any(|c|c.id==v.key.channel&&!c.voice)){self.close_chat();}
                 self.selected_channel=self.channels.iter().position(|channel|!channel.voice).or_else(||(!self.channels.is_empty()).then_some(0));
                 self.selected_voice=self.channels.iter().position(|channel|channel.voice);
+                let requested=self.search_target.take().filter(|hit|hit.group==detail.community.id);
+                let mut nav_voice=false;let mut nav_missing=false;
+                if let Some(hit)=requested.as_ref(){
+                    let index=if self.is_member{self.channels.iter().position(|c|Some(c.id)==hit.channel&&c.voice==hit.voice)}else{None};
+                    self.selected_channel=index;
+                    if let Some(i)=index{if hit.voice{self.selected_voice=Some(i);nav_voice=true;}}
+                    else{nav_missing=true;}
+                }
                 self.rebuild_channels();
                 if let Some(draft)=&self.retry {
                     if draft.key.community==detail.community.id &&
@@ -1194,10 +1352,11 @@ impl Panel {
                         self.retry=None;
                     }
                 }
-                self.status(if self.is_member { "Каналы обновлены." }
+                self.status(if nav_missing{"Выбранный канал больше недоступен."}else if nav_voice{"Голосовой канал выбран. Подключитесь вручную."}
+                    else if self.is_member { "Каналы обновлены." }
                     else { "Для переписки нужно вступить в сообщество." });
                 self.render_idle_roster();
-                if self.is_member&&!self.settings_open&&!self.voice_page&&self.chat.is_none()&&
+                if self.is_member&&!self.settings_open&&!self.voice_page&&!self.search_open&&!nav_voice&&!nav_missing&&self.chat.is_none()&&
                     self.selected_channel.and_then(|i|self.channels.get(i)).is_some_and(|c|!c.voice) {
                     self.open_chat();
                 }
@@ -1245,6 +1404,7 @@ impl Panel {
                 }
             }
         }
+        if self.search_open{self.refresh_search();}
         self.enable_controls();
         if let Some((op,label)) = next { self.submit(op,label); }
     }
@@ -1267,7 +1427,7 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             #[cfg(test)] if TEST_DPI.with(|d|d.get())!=0 {info.max_track=Point{x:4096,y:3072};}
             return 0;
         }
-        5=>{PANEL.with(|p|if let Ok(mut slot)=p.try_borrow_mut(){if let Some(a)=slot.as_mut(){a.relayout();a.enable_controls();}});}
+        5=>{PANEL.with(|p|if let Ok(mut slot)=p.try_borrow_mut(){if let Some(a)=slot.as_mut(){a.relayout();a.performance_tick(true);a.enable_controls();}});}
         0x2c if lp!=0=>{theme::measure(w,&mut *(lp as *mut theme::Measure));return 1;}
         0x2b if lp!=0=>{
             let item=&*(lp as *const Draw);
@@ -1284,7 +1444,7 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             let id=GetDlgCtrlID(lp as H);
             let context=RENDER_CONTEXT.with(|c|c.get());
             let c=theme::control_background(id,context);
-            let fg=if matches!(id,STATUS|CHAT_NOTE|VOICE_NOTE|CHANNEL_LABEL|VOICE_CHANNEL_LABEL|ROSTER_TITLE|SETTINGS_NOTE|LOGIN_HINT|CHAT_PROMPT|AUDIO_NOTE|VOICE_GAIN_TEXT){theme::MUTED}else{theme::TEXT};
+            let fg=if matches!(id,STATUS|CHAT_NOTE|VOICE_NOTE|CHANNEL_LABEL|VOICE_CHANNEL_LABEL|ROSTER_TITLE|SETTINGS_NOTE|LOGIN_HINT|CHAT_PROMPT|AUDIO_NOTE|VOICE_GAIN_TEXT|PERF_RAM|PERF_NET|ROOM_HINT|ROOM_QUERY_LABEL|GAME_NOTE){theme::MUTED}else{theme::TEXT};
             SetBkColor(wp,theme::rgb(c));SetTextColor(wp,theme::rgb(fg));SetDCBrushColor(wp,theme::rgb(c));
             return GetStockObject(18) as isize;
         }
@@ -1317,9 +1477,13 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
         0x1c if wp==0=>{
             PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){
                 if !a.media.host_desktop_waiting_or_active(){a.media_revoke();}
+                a.performance_tick(true);
                 if a.media.preview.is_some()&&!a.media.publishing(){a.stop_media_capture();}
                 a.enable_controls();
             }});
+        }
+        0x1c if wp!=0=>{
+            PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){a.performance_tick(true);}});
         }
         0x312 if wp==media_ui::MEDIA_HOTKEY as usize=>{
             PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){a.stop_media_capture();}});return 0
@@ -1338,18 +1502,17 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             return 0
         }
         0x10 => { // close primary: terminate, not a hidden process/session
-            let legacy=PANEL.with(|p| p.borrow().as_ref().map(|a|a.legacy).unwrap_or(0));
             DestroyWindow(w);
-            if legacy!=0 { DestroyWindow(legacy); }
             return 0;
         }
-        0x2 => { RENDER_CONTEXT.with(|c|c.set((false,false,false))); KillTimer(w,TIMER); KillTimer(w,VOICE_TIMER); KillTimer(w,MEDIA_TIMER); PANEL.with(|p| { if let Ok(mut state)=p.try_borrow_mut() { state.take(); } }); return 0; }
+        0x2 => { RENDER_CONTEXT.with(|c|c.set((false,false,false))); KillTimer(w,TIMER); KillTimer(w,VOICE_TIMER); KillTimer(w,MEDIA_TIMER); KillTimer(w,PERF_TIMER); PANEL.with(|p| { if let Ok(mut state)=p.try_borrow_mut() { state.take(); } }); #[cfg(not(test))] PostQuitMessage(0); return 0; }
         0x111 | 0x113 => {
             PANEL.with(|p| {
                 if let Ok(mut state)=p.try_borrow_mut() { if let Some(a)=state.as_mut() {
                     if msg==0x113 && wp==TIMER { a.tick(); }
                     else if msg==0x113 && wp==VOICE_TIMER { a.voice_tick(); }
                     else if msg==0x113 && wp==MEDIA_TIMER { a.media_tick(); }
+                    else if msg==0x113 && wp==PERF_TIMER { a.performance_tick(false); }
                     else if msg==0x111 { a.command((wp & 0xffff) as i32,wp>>16); }
                 } }
             }); return 0;
@@ -1359,7 +1522,7 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
     DefWindowProcW(w,msg,wp,lp)
 }
 
-pub unsafe fn open(owner: H) -> bool {
+pub unsafe fn open() -> bool {
     if let Some(w) = PANEL.with(|p| p.borrow().as_ref().map(|p| p.w)) {
         ShowWindow(w,9); SetForegroundWindow(w);
         PANEL.with(|p| { if let Some(panel)=p.borrow_mut().as_mut() { if panel.user.is_some() && !panel.pending {
@@ -1369,26 +1532,25 @@ pub unsafe fn open(owner: H) -> bool {
     }
     let inst = GetModuleHandleW(null());
     let name = wide("TaktAccountsPanel01");
-    let class = Class { style:3, proc:procedure, cls:0, win:0, instance:inst, icon:0,
+    let class = Class { style:3, proc:procedure, cls:0, win:0, instance:inst, icon:crate::ui::app_icon(inst),
         cursor:LoadCursorW(0,32512), brush:0, menu:null(), name:name.as_ptr() };
     RegisterClassW(&class);
     let mut r = Rect {left:0,top:0,right:px(WINDOW_WIDTH),bottom:px(WINDOW_HEIGHT)};
     AdjustWindowRect(&mut r,WINDOW_STYLE,0);
-    let mut owner_rect=Rect::default(); GetWindowRect(owner,&mut owner_rect);
     let mut info = MonitorInfo { size:std::mem::size_of::<MonitorInfo>() as u32, ..Default::default() };
-    let area = if GetMonitorInfoW(MonitorFromWindow(owner,2),&mut info)!=0 { info.work }
+    let area = if GetMonitorInfoW(MonitorFromWindow(0,1),&mut info)!=0 { info.work }
         else { Rect {left:0,top:0,right:GetSystemMetrics(0),bottom:GetSystemMetrics(1)} };
     let width=(r.right-r.left).min(area.right-area.left);
     let height=(r.bottom-r.top).min(area.bottom-area.top);
-    let x=(owner_rect.left + (owner_rect.right-owner_rect.left-width)/2).clamp(area.left,(area.right-width).max(area.left));
-    let y=(owner_rect.top + (owner_rect.bottom-owner_rect.top-height)/2).clamp(area.top,(area.bottom-height).max(area.top));
+    let x=area.left+(area.right-area.left-width)/2;
+    let y=area.top+(area.bottom-area.top-height)/2;
     let w = CreateWindowExW(0x00010000,name.as_ptr(),wide("Такт").as_ptr(),WINDOW_STYLE,
         x,y,width,height,0,0,inst,0);
     if w==0 { return false; }
     dark_bar(w);
     if let Some(mut state)=Panel::new(w) {
-        state.legacy=owner;
-        state.enable_controls();
+        state.performance_tick(true);state.enable_controls();
+        SetTimer(w,PERF_TIMER,1000,0);
         PANEL.with(|p| *p.borrow_mut()=Some(state));
         ShowWindow(w,1); SetFocus(GetDlgItem(w,USER));
         true
@@ -1402,10 +1564,6 @@ pub unsafe fn open(owner: H) -> bool {
 #[cfg(test)]
 pub unsafe fn test_primary_window() -> H {
     PANEL.with(|p|p.borrow().as_ref().map(|a|a.w).unwrap_or(0))
-}
-#[cfg(test)]
-pub unsafe fn test_open_legacy() {
-    PANEL.with(|p|if let Some(a)=p.borrow_mut().as_mut(){a.command(LEGACY,0)});
 }
 
 #[cfg(test)]
@@ -1650,6 +1808,57 @@ mod independent_voice_ui_tests {
         }
     }
     #[test]
+    fn authorized_named_search_selects_exact_voice_without_joining_and_preserves_current_call(){
+        unsafe{
+            let(w,mut p,rx,probe)=fixture();
+            p.loaded_catalog.insert(5,p.channels.clone());
+            p.loaded_catalog.insert(6,vec![Channel{id:19,name:"Games".into(),voice:false},Channel{id:20,name:"Lounge".into(),voice:true}]);
+            p.command(ROOM_SEARCH,0);p.set(ROOM_QUERY,"  SECOND  VOICE ");p.command(ROOM_QUERY,0x300);
+            assert_eq!(p.search_hits.len(),1);assert_eq!(p.search_hits[0].channel,Some(10));
+            p.command(ROOM_OPEN,0);assert_eq!(p.selected_voice,Some(3));assert!(probe.snapshot().active&&p.voice.is_some());
+            assert!(rx.try_recv().is_err()&&!p.search_open);
+            p.command(ROOM_SEARCH,0);p.set(ROOM_QUERY,"gaMES");p.command(ROOM_QUERY,0x300);
+            let row=p.search_hits.iter().position(|h|h.group==5&&h.channel==Some(9)).unwrap();
+            SendMessageW(p.child(ROOM_RESULTS),0x186,row,0);p.command(ROOM_OPEN,0);
+            assert!(matches!(rx.recv().unwrap(),Operation::Messages(ChannelKey{community:5,channel:9})));
+            assert!(probe.snapshot().active&&p.chat.as_ref().is_some_and(|c|c.key.channel==9));
+            p.pending=false;KillTimer(w,TIMER);
+            p.command(ROOM_SEARCH,0);p.set(ROOM_QUERY,"louNGE");p.command(ROOM_QUERY,0x300);
+            let row=p.search_hits.iter().position(|h|h.group==6&&h.channel==Some(20)).unwrap();
+            SendMessageW(p.child(ROOM_RESULTS),0x186,row,0);p.command(ROOM_OPEN,0);
+            assert!(matches!(rx.recv().unwrap(),Operation::Detail(6)));assert!(!probe.snapshot().active);
+            // Fresh detail (not stale cached channel) authorizes exact navigation.
+            let (tx,r)=mpsc::channel();p.replies=r;
+            tx.send(Reply{user:p.user.clone(),origin:None,chat_request:None,voice_request:None,media_request:None,
+                result:Ok(Update::Detail(Detail{community:p.groups[1].clone(),channels:vec![
+                    Channel{id:19,name:"Games".into(),voice:false},Channel{id:20,name:"Lounge".into(),voice:true}]}))}).unwrap();
+            p.tick();
+            assert_eq!(p.selected,Some(6));assert_eq!(p.selected_voice,Some(1));
+            assert!(p.voice.is_none()&&rx.try_recv().is_err()&&p.search_target.is_none());
+            cleanup(w,p);
+        }
+    }
+    #[test]
+    fn game_mode_applies_to_auto_capture_but_named_assistance_releases_limiter(){
+        unsafe{
+            use crate::{group_media::MediaCall,media_protocol::{Kind,Person,Roster,Stream,Control,Request},video_capture::{Preview,Profile,Target},screen::Frame};
+            use std::sync::Arc;
+            let(w,mut p,_rx,voice)=fixture();let key=p.voice.as_ref().unwrap().key;
+            let preview=Arc::new(Preview::fixture(Target::Monitor{monitor:0,device:"fixture-only".into(),rect:Rect{left:0,top:0,right:640,bottom:360}},
+                Profile::Auto,Frame::from_bgrx(320,180,vec![0;320*180*4].into_boxed_slice()).unwrap()));
+            let roster=Roster{people:vec![Person{id:3,username:"alice".into()},Person{id:4,username:"bobby".into()}],
+                streams:vec![Stream{id:7,owner:3,kind:Kind::Screen,width:320,height:180,fps:3,control:true,controller:0,profile:crate::video_codec::WireProfile::Legacy,desktop:true,desktop_controller:0,desktop_armed:false}]};
+            let(call,probe)=MediaCall::fixture_version(key,3,roster,Some(preview.clone()),3);
+            p.media.call=Some(call);p.media.key=Some(key);p.media.page=true;p.media.preview=Some(preview.clone());
+            p.game_mode=GameMode::On;p.game_active=true;p.media_tick();assert!(preview.conserving()&&voice.snapshot().active);
+            probe.receive(Control::DesktopRequest(Request{stream:7,id:8,requester:4,name:"bobby".into()}));
+            p.media_tick();assert!(!preview.conserving()&&p.media.assistance_active()&&visible(&p,MEDIA_ALLOW));
+            p.media_revoke();p.media_tick();assert!(preview.conserving());
+            p.game_mode=GameMode::Off;p.game_active=false;p.media_tick();assert!(!preview.conserving()&&voice.snapshot().active);
+            cleanup(w,p);
+        }
+    }
+    #[test]
     fn community_or_new_voice_switch_explicitly_ends_old_call(){
         unsafe{
             let(w,mut p,rx,probe)=fixture();p.command(VOICE_NAV,0);
@@ -1669,7 +1878,7 @@ mod independent_voice_ui_tests {
         }
     }
     #[test]
-    fn signout_revoke_and_legacy_stop_call_even_with_pending_text(){
+    fn signout_and_revoke_stop_call_even_with_pending_text_and_no_legacy_route(){
         unsafe{
             let(w,mut p,rx,probe)=fixture();p.command(VOICE_NAV,0);
             p.selected_channel=Some(1);p.open_selected();let _=rx.recv().unwrap();
@@ -1685,11 +1894,9 @@ mod independent_voice_ui_tests {
             cleanup(w,p);
             let(w,mut p,rx,probe)=fixture();p.command(VOICE_NAV,0);
             p.selected_channel=Some(1);p.open_selected();let _=rx.recv().unwrap();
-            let legacy=CreateWindowExW(0,wide("STATIC").as_ptr(),wide("Takt optional utility test").as_ptr(),0,
-                0,0,10,10,0,0,GetModuleHandleW(null()),0);
-            assert_ne!(legacy,0);p.legacy=legacy;
-            p.command(LEGACY,0);assert!(!probe.snapshot().active&&p.voice.is_none());
-            DestroyWindow(legacy);cleanup(w,p);
+            assert_eq!(p.child(137),0); // formerly reachable Personal Room.
+            p.command(137,0);assert!(probe.snapshot().active&&p.voice.is_some()); // stale control ID no-op
+            cleanup(w,p);assert!(!probe.snapshot().active);
             let(w,p,_rx,probe)=fixture();cleanup(w,p);assert!(!probe.snapshot().active);
         }
     }
@@ -1726,7 +1933,7 @@ mod approved_theme_render {
         let hwnd=CreateWindowExW(0,name.as_ptr(),wide("Takt theme fixture").as_ptr(),WINDOW_STYLE,0,0,
             r.right-r.left,r.bottom-r.top,0,0,instance,0);
         assert_ne!(hwnd,0);
-        let mut p=Panel::new(hwnd).unwrap();p.legacy=hwnd;p.enable_controls();
+        let p=Panel::new(hwnd).unwrap();p.enable_controls();
         PANEL.with(|a|*a.borrow_mut()=Some(p));hwnd
     }
     unsafe fn synthetic(call:bool,roster_page:bool){
@@ -1804,13 +2011,13 @@ mod approved_theme_render {
                 let mut r=Rect::default();GetWindowRect(c,&mut r);MapWindowPoints(0,p.w,&mut r,2);
                 let button=matches!(id,LOGIN|REGISTER|LOGOUT|LOGOUT_ALL|REFRESH|FORGET|CREATE_GROUP|JOIN_GROUP|
                     CREATE_TEXT|CREATE_VOICE|OPEN_CHAT|CHAT_SEND|CHAT_BACK|CHAT_REFRESH|CHAT_NEW|SWITCH_SERVER|
-                    LEGACY|VOICE_MIC|VOICE_DEAF|VOICE_LEAVE|VOICE_PEER_MUTE|VOICE_NAV|SETTINGS|RAIL_PLUS|
+                    PERF_GAME|ROOM_SEARCH|ROOM_OPEN|ROOM_CLOSE|VOICE_MIC|VOICE_DEAF|VOICE_LEAVE|VOICE_PEER_MUTE|VOICE_NAV|SETTINGS|RAIL_PLUS|
                     AUDIO_TAB|AUDIO_ACCOUNT_TAB|AUDIO_RESCAN|MEDIA_NAV|MEDIA_STOP|MEDIA_CAMERA|MEDIA_SCREEN|MEDIA_PROFILE|MEDIA_PREVIEW|MEDIA_START|MEDIA_WATCH|MEDIA_REQUEST|MEDIA_ALLOW|MEDIA_DENY|MEDIA_REVOKE|MEDIA_VIEW_TOGGLE|MEDIA_DESKTOP_REQUEST);
                 // Simulate the WHITE COLOR_BTNFACE erasure of a real native
                 // button before its owner draw; every corner must be replaced.
                 if button{theme::raw_fill(mem,r,0xffffff);}
                 let saved=SaveDC(mem);SetViewportOrgEx(mem,r.left,r.top,0);
-                SendMessageW(c,0x318,mem,4|8);RestoreDC(mem,saved);
+                SendMessageW(c,if id==ROOM_QUERY{0x317}else{0x318},mem,4|8);RestoreDC(mem,saved);
                 if button{
                     let expected=theme::rgb(theme::control_background(id,RENDER_CONTEXT.with(|c|c.get())));
                     for (cx,cy) in [(r.left,r.top),(r.right-1,r.top),(r.left,r.bottom-1),(r.right-1,r.bottom-1)]{
@@ -1954,6 +2161,41 @@ mod approved_theme_render {
                 assert!(PANEL.with(|p|p.borrow().is_none()));
             }
             TEST_DPI.with(|d|d.set(0));
+        }
+    }
+    #[test]
+    fn native_named_room_catalog_and_metrics_at_all_dpi(){
+        unsafe{
+            let output=std::env::var_os("TAKT_ACCOUNT_RENDER_DIR").map(std::path::PathBuf::from);
+            for (name,w,h,dpi,query) in [
+                ("rooms-100",1120,720,96,""),("rooms-125",1120,720,120,"команда"),("rooms-150",1120,720,144,"игры"),
+                ("rooms-compact-100",780,560,96,""),("rooms-no-result-compact",780,560,96,"не найдено"),
+            ]{
+                let hwnd=hidden(w,h,dpi);synthetic(true,false);
+                PANEL.with(|slot|{
+                    let mut a=slot.borrow_mut();let p=a.as_mut().unwrap();
+                    p.groups[1].name="Игровая команда — вечерние дружеские встречи".into();
+                    p.loaded_catalog.insert(1,p.channels.clone());
+                    p.loaded_catalog.insert(2,vec![Channel{id:22,name:"Катка друзей".into(),voice:true},Channel{id:23,name:"общий".into(),voice:false}]);
+                    p.loaded_catalog.insert(99,vec![Channel{id:99,name:"Невидимый".into(),voice:false}]);
+                    p.game_mode=GameMode::On;p.game_active=true;p.net_rates=Rates{up:12480,down:31680};
+                    p.ram_cached=working_set();p.open_search();
+                    p.set(ROOM_QUERY,query);p.refresh_search();p.enable_controls();client_bounds(p);
+                    let visible=|id|GetWindowLongW(p.child(id),-16)&0x10000000!=0;
+                    assert!(visible(ROOM_QUERY_LABEL)&&visible(ROOM_QUERY)&&visible(ROOM_RESULTS)&&visible(ROOM_SEARCH)&&visible(PERF_GAME)&&visible(PERF_RAM)&&visible(PERF_NET));
+                    assert!(visible(VOICE_MIC)&&visible(VOICE_LEAVE)&&!visible(CHAT_HISTORY));
+                    assert_eq!(p.child(137),0);
+                    assert!(p.read(PERF_GAME).contains("Вкл.")&&p.read(PERF_RAM).contains("МиБ")&&p.read(PERF_NET).contains("КиБ/с"));
+                    assert!(!p.search_hits.iter().any(|h|h.group==99));
+                    assert_eq!(p.search_hits.is_empty(),query=="не найдено");
+                    if query.trim().is_empty(){assert!(p.search_hits.iter().any(|h|h.name=="Игровая команда — вечерние дружеские встречи"));}else{assert!(p.read(ROOM_HINT).contains(query));}
+                    if !p.search_hits.is_empty(){assert_ne!(IsWindowEnabled(p.child(ROOM_OPEN)),0);}else{assert_eq!(IsWindowEnabled(p.child(ROOM_OPEN)),0);}
+                    // Actual per-control rectangles never overlap the footer.
+                    let h=p.layout.content_h(true);let search=p.layout.client(ROOM_RESULTS,true,true,false);assert!(search.y+search.h<h);
+                });
+                let path=output.as_ref().map(|d|d.join(format!("{name}.bmp")));bitmap(path.as_deref());
+                DestroyWindow(hwnd);assert!(PANEL.with(|p|p.borrow().is_none()));
+            }TEST_DPI.with(|d|d.set(0));
         }
     }
     #[test]

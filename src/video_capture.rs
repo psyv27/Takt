@@ -191,7 +191,7 @@ fn capture_screen(target:&Target,size:(u32,u32))->Result<Frame,&'static str>{
 }
 #[derive(Default)]
 struct Slot{latest:Option<Arc<Frame>>,done:bool,error:Option<&'static str>,fps_x10:u32,captured:Option<Instant>}
-pub struct Preview{cancel:Arc<AtomicBool>,slot:Arc<Mutex<Slot>>,pub plan:Plan,pub target:Target}
+pub struct Preview{cancel:Arc<AtomicBool>,slot:Arc<Mutex<Slot>>,pub plan:Plan,pub target:Target,auto_profile:bool,conserve:Arc<AtomicBool>}
 impl Preview{
     /// Local button only; caller must have selected target and shown the
     /// capture disclosure. No network here. A stopped generation cannot
@@ -199,18 +199,21 @@ impl Preview{
     pub fn start(target:Target,profile:Profile,version:u8)->Result<Self,&'static str>{
         let plan=profile.plan(version,target.camera());
         let cancel=Arc::new(AtomicBool::new(false));let slot=Arc::new(Mutex::new(Slot::default()));
-        let c=cancel.clone();let s=slot.clone();let t=target.clone();
+        let c=cancel.clone();let s=slot.clone();let t=target.clone();let conserve=Arc::new(AtomicBool::new(false));let savings=conserve.clone();
         thread::Builder::new().name("takt-video-capture".into()).spawn(move||{
-            let result=produce(&t,plan,&c,&s);
+            let result=produce(&t,plan,&c,&s,&savings);
             let mut state=s.lock().unwrap();state.latest=None;state.done=true;
             if !c.load(Ordering::Acquire){state.error=result.err();}
         }).map_err(|_|"Не удалось запустить захват.")?;
-        Ok(Self{cancel,slot,plan,target})
+        Ok(Self{cancel,slot,plan,target,auto_profile:profile==Profile::Auto,conserve})
     }
     #[cfg(test)]
     pub fn fixture(target:Target,profile:Profile,frame:Frame)->Self{
-        Self{cancel:Arc::new(AtomicBool::new(false)),slot:Arc::new(Mutex::new(Slot{latest:Some(Arc::new(frame)),done:false,error:None,fps_x10:0,captured:Some(Instant::now())})),plan:profile.plan(1,target.camera()),target}
+        Self{cancel:Arc::new(AtomicBool::new(false)),slot:Arc::new(Mutex::new(Slot{latest:Some(Arc::new(frame)),done:false,error:None,fps_x10:0,captured:Some(Instant::now())})),plan:profile.plan(1,target.camera()),target,auto_profile:profile==Profile::Auto,conserve:Arc::new(AtomicBool::new(false))}
     }
+    /// Manual presets keep their declared cadence; Auto may save capture work.
+    pub fn set_conserve(&self,on:bool){self.conserve.store(on&&self.auto_profile,Ordering::Release);}
+    pub fn conserving(&self)->bool{self.conserve.load(Ordering::Acquire)}
     pub fn stop(&self){self.cancel.store(true,Ordering::Release);self.slot.lock().unwrap().latest=None;}
     pub fn frame(&self)->Option<Arc<Frame>>{
         if self.cancel.load(Ordering::Acquire){return None}
@@ -226,10 +229,11 @@ impl Preview{
     pub fn stopping(&self)->bool{self.cancel.load(Ordering::Acquire)}
 }
 impl Drop for Preview{fn drop(&mut self){self.stop();}}
-fn produce(target:&Target,plan:Plan,cancel:&AtomicBool,slot:&Mutex<Slot>)->Result<(),&'static str>{
+fn capture_period(fps:u8,conserve:bool)->Duration{Duration::from_secs_f64(1.0/f64::from(if conserve{fps.min(4)}else{fps}.max(1)))}
+fn produce(target:&Target,plan:Plan,cancel:&AtomicBool,slot:&Mutex<Slot>,conserve:&AtomicBool)->Result<(),&'static str>{
     let camera=if let Target::Camera(info)=target{Some(CameraReader::open(info,(plan.width,plan.height),plan.fps,cancel)?)}else{None};
     let mut size=target.size().and_then(|(sw,sh)|fit_plan(sw,sh,plan));
-    let period=Duration::from_secs_f64(1.0/f64::from(plan.fps));
+    let mut period=capture_period(plan.fps,conserve.load(Ordering::Acquire));
     let mut next=Instant::now();let mut measure=next;let mut frames=0u32;let mut fps_x10=0;
     while !cancel.load(Ordering::Acquire){
         let frame=if let Some(camera)=&camera{
@@ -243,9 +247,14 @@ fn produce(target:&Target,plan:Plan,cancel:&AtomicBool,slot:&Mutex<Slot>)->Resul
             frames=0;measure=now;
         }
         if let Ok(mut s)=slot.try_lock(){if !cancel.load(Ordering::Acquire){s.latest=Some(Arc::new(frame));s.fps_x10=fps_x10;s.captured=Some(now);}}
-        next+=period;if now>next+period{next=now+period;}
+        let wanted=capture_period(plan.fps,conserve.load(Ordering::Acquire));
+        if wanted!=period{period=wanted;next=now+period;}else{next+=period;if now>next+period{next=now+period;}}
         // Accurate 8/10/12 fps scheduling, without burst catch-up or a busy loop.
         while !cancel.load(Ordering::Acquire){
+            // Resume full cadence immediately when permission/control needs
+            // responsive frames, rather than finish a long game-mode sleep.
+            let wanted=capture_period(plan.fps,conserve.load(Ordering::Acquire));
+            if wanted<period{period=wanted;next=next.min(now+period);}
             let remaining=next.saturating_duration_since(Instant::now());if remaining==Duration::ZERO{break}
             thread::sleep(remaining.min(Duration::from_millis(8)));
         }
@@ -255,6 +264,30 @@ fn produce(target:&Target,plan:Plan,cancel:&AtomicBool,slot:&Mutex<Slot>)->Resul
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn automatic_game_mode_reduces_capture_work_without_changing_plan(){
+        let plan=Profile::Auto.plan(2,false);assert_eq!(plan.fps,8);
+        assert_eq!(capture_period(plan.fps,false),Duration::from_millis(125));
+        assert_eq!(capture_period(plan.fps,true),Duration::from_millis(250));
+        let f=Frame::from_bgrx(320,180,vec![0;320*180*4].into_boxed_slice()).unwrap();
+        let t=Target::Monitor{monitor:0,device:"fixture".into(),rect:Rect{left:0,top:0,right:640,bottom:360}};
+        let auto=Preview::fixture(t.clone(),Profile::Auto,f);
+        auto.set_conserve(true);assert!(auto.conserving());auto.set_conserve(false);assert!(!auto.conserving());
+        let manual=Preview::fixture(t,Profile::High,Frame::from_bgrx(320,180,vec![0;320*180*4].into_boxed_slice()).unwrap());
+        manual.set_conserve(true);assert!(!manual.conserving());
+        println!("Auto capture scheduling: 8 -> 4 fps; manual profile unchanged, control can resume immediately.");
+    }
+    #[test]fn measured_synthetic_auto_capture_budget(){
+        let plan=Profile::Auto.plan(2,false);
+        let run=|on|{let step=capture_period(plan.fps,on);let start=Instant::now();let mut next=start;let mut n=0u32;
+            while start.elapsed()<Duration::from_secs(2){
+                let frame=crate::video_quality::synthetic_moving(320,180,n);
+                assert!(video_codec::encode(&frame,55).is_some());n+=1;
+                next+=step;thread::sleep(next.saturating_duration_since(Instant::now()));
+            }n};
+        let normal=run(false);let game=run(true);
+        println!("Native synthetic capture/encode in 2s: normal {normal}, game {game}; no hardware capture.");
+        assert!(normal>=12&&game>=6&&game*3<=normal*2);
+    }
     #[test]fn metadata_no_capture_and_profile_caps(){
         // Metadata only, never call Preview::start/capture_screen here.
         let targets=screens();println!("Screen/window chooser metadata count: {} (no captures)",targets.len());
