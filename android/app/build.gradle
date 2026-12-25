@@ -20,4 +20,16 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
-dependencies { testImplementation 'junit:junit:4.13.2' }
+dependencies {
+    // 4.x is the Android API 35-compatible line; keep its transitive stdlib/Okio pinned.
+    implementation 'com.squareup.okhttp3:okhttp:4.12.1'
+    constraints {
+        implementation('com.squareup.okio:okio:3.6.0') { version { strictly '3.6.0' } }
+        implementation('com.squareup.okio:okio-jvm:3.6.0') { version { strictly '3.6.0' } }
+        for (name in ['kotlin-stdlib','kotlin-stdlib-common','kotlin-stdlib-jdk7','kotlin-stdlib-jdk8']) {
+            implementation("org.jetbrains.kotlin:${name}:1.9.10") { version { strictly '1.9.10' } }
+        }
+    }
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20250517'
+}

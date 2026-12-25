@@ -40,6 +40,15 @@ public final class MainActivity extends Activity {
     private long userId, group, channel, lastId;
     private String username, groupName;
     private AlertDialog invite;
+    private long voiceChannel;
+    private int voiceEpoch;
+    private VoiceSession voice;
+    private Button joinVoice, micVoice;
+    private TextView voiceState, voiceRoster;
+    private boolean voiceJoining;
+    private android.media.AudioFocusRequest voiceFocus;
+    private final Runnable refreshVoice = this::paintVoice;
+    private static final int MIC_PERMISSION = 201;
 
     private int px(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
     private GradientDrawable shape(int color) {
@@ -112,6 +121,8 @@ public final class MainActivity extends Activity {
         login("");
     }
     private void screen(String title, String action, Runnable run) {
+        exitVoice();
+        voiceChannel=0;
         generation++;
         busy = sending = ready = blocked = false;
         lastId = failures = 0;
@@ -251,7 +262,9 @@ public final class MainActivity extends Activity {
                 long cid = ch.getLong("id");
                 String name = ch.getString("name");
                 if (!"text".equals(ch.getString("kind"))) {
-                    add(page,label(name+"  ·  Голос пока недоступен",14,MUTED,false),16,false);
+                    if(member && "voice".equals(ch.getString("kind")))
+                        add(page,button("Голос · "+name,false,()->voiceRoom(cid,name)),10,false);
+                    else add(page,label("Голос · "+name,16,MUTED,false),12,false);
                 } else if(member) add(page,button("#  "+name,false,()->chat(cid,name)),10,false);
                 else add(page,label("#  "+name,16,WHITE,false),12,false);
             }
@@ -262,10 +275,120 @@ public final class MainActivity extends Activity {
                 add(page,button("Создать текстовый канал",true,()->request("action",
                         object("action","channel.create","name",name.getText().toString().trim(),
                                 "kind","text","communityId",id),v->channels(id,groupName),null)),8,false);
+                add(page,button("Создать голосовой канал",false,()->request("action",
+                        object("action","channel.create","name",name.getText().toString().trim(),
+                                "kind","voice","communityId",id),v->channels(id,groupName),null)),8,false);
                 add(page,button("Создать приглашение",false,()->request("action",
                         object("action","invite.create","communityId",id),v->showCode(v.getString("code")),null)),10,false);
             }
         },null);
+    }
+    private void voiceRoom(long id,String name) {
+        screen("Голос · "+name,"К каналам",()->channels(group,groupName));
+        voiceChannel=id;
+        voiceState=label("",16,WHITE,true); add(page,voiceState,14,false);
+        add(page,label("Вход без микрофона. При уходе из приложения связь отключится. Сервер передаёт голос; сквозного шифрования нет.",14,MUTED,false),10,false);
+        joinVoice=button("Войти без микрофона",true,()->{
+            if(voice!=null || voiceJoining) {exitVoice();note("");paintVoice();}
+            else joinCall();
+        }); add(page,joinVoice,16,false);
+        micVoice=button("Включить микрофон",false,()->{
+            if(voice==null || !voice.joined() || !visible)return;
+            if(voice.wanted()) {voice.mic(false);paintVoice();return;}
+            if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)!=android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},MIC_PERMISSION);
+                return;
+            }
+            voice.mic(true);paintVoice();
+        });add(page,micVoice,10,false);
+        voiceRoster=label("",17,WHITE,false);add(page,voiceRoster,16,false);
+        paintVoice();
+    }
+    private void paintVoice() {
+        if(voiceChannel==0 || joinVoice==null)return;
+        boolean connected=voice!=null && voice.joined();
+        boolean active=voice!=null || voiceJoining;
+        voiceState.setText(connected ? (voice.sending()?"Микрофон включён":"Вы в голосовом канале")
+                : active?"Подключение…":"Вы не подключены");
+        joinVoice.setText(active?"Покинуть голос":"Войти без микрофона");
+        micVoice.setEnabled(connected && (voice.wanted() || !voice.pending()));
+        micVoice.setText(connected && voice.wanted()?"Выключить микрофон":"Включить микрофон");
+        StringBuilder lines=new StringBuilder();
+        if(connected) {
+            lines.append("Участники: ").append(voice.peers().size());
+            for(VoiceWire.Peer p:voice.peers()) lines.append("\n@").append(p.name)
+                .append(p.id==userId?" (вы)":"").append(p.mic?" · микрофон включён":" · без микрофона");
+            if(!voice.warning().isEmpty())note(voice.warning());
+        }
+        voiceRoster.setText(lines);
+    }
+    private void joinCall(){
+        if(!visible || voiceChannel==0 || api==null || voice!=null || voiceJoining)return;
+        int epoch=++voiceEpoch;
+        long cid=group,ch=voiceChannel,self=userId;
+        Api conn=api;voiceJoining=true;note("");paintVoice();
+        worker.execute(()->{
+            try{
+                JSONObject grant=conn.call("communities/"+cid+"/channels/"+ch+"/voice-ticket",object());
+                String ticket=grant.getString("ticket");
+                if(VoiceWire.number(grant,"expiresIn",15,15)!=15 || !ticket.matches("[A-Za-z0-9_-]{43}"))throw new java.io.IOException();
+                main.post(()->{
+                    if(epoch!=voiceEpoch || !visible || api!=conn)return;
+                    voiceJoining=false;
+                    android.media.AudioManager manager=getSystemService(android.media.AudioManager.class);
+                    voiceFocus=new android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                        .setAudioAttributes(new android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                        .setOnAudioFocusChangeListener(change->{
+                            if(change<0 && voiceEpoch==epoch){exitVoice();note("Аудиоустройство занято. Войдите снова.");paintVoice();}
+                        },main).build();
+                    if(manager.requestAudioFocus(voiceFocus)!=android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED){
+                        exitVoice();note("Звук сейчас занят другим приложением.");paintVoice();return;
+                    }
+                    voice=new VoiceSession(cid,ch,self,new VoiceSession.Events(){
+                        public void changed(){
+                            // Coalesce UI work; binary media never enters the main thread.
+                            main.removeCallbacks(refreshVoice);main.post(refreshVoice);
+                        }
+                        public void ended(String reason){main.post(()->{
+                            if(epoch!=voiceEpoch)return;
+                            exitVoice();paintVoice();
+                            if("session".equals(reason)){login("Сеанс истёк. Войдите снова.");return;}
+                            note("playback".equals(reason)?"Не удалось воспроизвести звук.":"Голос отключён. Можно войти снова.");
+                        });}
+                    });
+                    try{voice.connect(conn.origin,ticket);paintVoice();}
+                    catch(RuntimeException e){exitVoice();paintVoice();note("Не удалось подключиться.");}
+                });
+            }catch(Exception e){main.post(()->{
+                if(epoch!=voiceEpoch || !visible)return;
+                exitVoice();paintVoice();
+                if(e instanceof Api.Failure){
+                    Api.Failure f=(Api.Failure)e;
+                    if(f.status==401){login("Сеанс истёк. Войдите снова.");return;}
+                    if(f.status==409){note("Канал заполнен или вы уже подключены на другом устройстве.");return;}
+                    if(f.status==429){note("Слишком много попыток. Подождите перед новым входом.");return;}
+                }
+                note("Не удалось войти в голос. Проверьте доступ к каналу и поддержку голоса на сервере.");
+            });}
+        });
+    }
+    private void exitVoice() {
+        voiceEpoch++;voiceJoining=false;
+        main.removeCallbacks(refreshVoice);
+        VoiceSession current=voice;voice=null;if(current!=null)current.leave();
+        if(voiceFocus!=null){
+            getSystemService(android.media.AudioManager.class).abandonAudioFocusRequest(voiceFocus);voiceFocus=null;
+        }
+    }
+    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] results){
+        super.onRequestPermissionsResult(code,permissions,results);
+        if(code==MIC_PERMISSION && voiceChannel!=0){
+            boolean ok=results.length>0 && results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED;
+            note(ok?"Разрешение получено. Войдите в голос, затем включите микрофон.":"Без разрешения можно слушать с выключенным микрофоном.");
+            // A permission result is not consent to start or rejoin a call.
+        }
     }
     private void showCode(String code) {
         if (!visible) return;
@@ -444,11 +567,13 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onPause() {
         visible=false;
+        if(voiceChannel!=0) {exitVoice();paintVoice();}
         main.removeCallbacks(poll);
         if (invite!=null) {invite.dismiss(); invite=null;}
         super.onPause();
     }
     @Override public void onBackPressed() {
+        if(voiceChannel!=0){channels(group,groupName);return;}
         if (channel!=0) {
             if (sending) {note("Дождитесь подтверждения отправки.");return;}
             if (compose.length()>0) {
@@ -460,6 +585,7 @@ public final class MainActivity extends Activity {
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {
+        exitVoice();
         generation++;
         main.removeCallbacksAndMessages(null);
         worker.shutdownNow();
