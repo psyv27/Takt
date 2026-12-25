@@ -25,7 +25,15 @@ public class AndroidVoiceSmoke {
      long cid=action(api[0],"action","community.create","name","Smoke").getLong("communityId");
      for(int i=1;i<3;i++){String invite=action(api[0],"action","invite.create","communityId",cid).getString("code");action(api[i],"action","invite.accept","code",invite);}
      JSONArray ch=api[0].call("communities/"+cid,null).getJSONArray("channels");
-     long chid=-1;for(int i=0;i<ch.length();i++)if(ch.getJSONObject(i).getString("kind").equals("voice"))chid=ch.getJSONObject(i).getLong("id");
+     long chid=-1,textId=-1;
+     for(int i=0;i<ch.length();i++){
+       JSONObject channel=ch.getJSONObject(i);
+       if(channel.getString("kind").equals("voice"))chid=channel.getLong("id");
+       if(channel.getString("kind").equals("text"))textId=channel.getLong("id");
+     }
+     check(textId>0,"default text channel");
+     VoiceNavigation nav=new VoiceNavigation();nav.navigate(cid,chid,"Smoke voice");
+     VoiceNavigation.Call call=nav.begin();check(call!=null,"view ready");
      // Reuse the real transport configuration. Only the audio-device boundary is simulated.
      check(chid>0,"default group voice");var field=VoiceSession.class.getDeclaredField("HTTP");field.setAccessible(true);
      WebSocket.Factory ws=(WebSocket.Factory)field.get(null);
@@ -40,12 +48,22 @@ public class AndroidVoiceSmoke {
      check(!dev[0].played.containsKey(988),"self echo");
      s[1].mic(true);waitFor("B reached A",()->dev[0].played.containsKey(-988));
      waitFor("C mixed A+B",()->dev[2].played.containsKey(0));
+     // A continues transmitting while its same-community catalog/text has a separate HTTP request.
+     check(!nav.navigate(cid,0,"") && nav.isCurrent(call),"chat navigation changed call");
+     String text="Writing while speaking";
+     action(api[0],"action","message.send","communityId",cid,"channelId",textId,"text",text,
+             "clientNonce",new Protocol.Draft().nonceFor(text));
+     JSONArray history=api[1].call("communities/"+cid+"/channels/"+textId+"/messages",null).getJSONArray("messages");
+     check(history.getJSONObject(history.length()-1).getString("text").equals(text),"text while talking");
+     int before=dev[0].capture;
+     waitFor("voice continued during text",()->s[0].joined()&&s[0].sending()&&dev[0].capture>before);
+     check(!nav.navigate(cid,chid,"Smoke voice") && nav.showingCall() && nav.isCurrent(call),"return to roster changed call");
      s[0].mic(false);s[1].mic(false);
      waitFor("mute rosters",()->!s[0].pending()&&!s[1].pending()&&s[2].peers().stream().noneMatch(x->x.mic));
      int n=dev[0].capture;Thread.sleep(180);check(n==dev[0].capture,"capture after mute");
      s[1].leave();waitFor("departure",()->s[0].peers().size()==2 && s[2].peers().size()==2);
      check(errors.equals(Arrays.asList("left")),"unexpected failure "+errors);
-     System.out.println("PASS: 3 independent Android Java accounts registered, invited, authenticated via HTTPS tickets + actual strict TLS1.3/WSS; muted join, A to B/C, B to A, simultaneous A+B mixed at C, no self echo, mute ack, roster departure");
+     System.out.println("PASS: 3 independent Android Java accounts registered, invited, authenticated via HTTPS tickets + actual strict TLS1.3/WSS; muted join, A to B/C, B to A, simultaneous A+B mixed at C, no self echo, text chat while transmitting, returned to same roster, mute ack, roster departure");
    }finally{
      for(VoiceSession v:s)if(v!=null)v.leave();
      var field=VoiceSession.class.getDeclaredField("HTTP");field.setAccessible(true);

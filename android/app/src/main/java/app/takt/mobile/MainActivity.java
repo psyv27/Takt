@@ -40,14 +40,12 @@ public final class MainActivity extends Activity {
     private long userId, group, channel, lastId;
     private String username, groupName;
     private AlertDialog invite;
-    private long voiceChannel;
-    private int voiceEpoch;
+    private final VoiceNavigation callNav = new VoiceNavigation();
     private VoiceSession voice;
-    private Button joinVoice, micVoice;
-    private TextView voiceState, voiceRoster;
-    private boolean voiceJoining;
+    private LinearLayout voiceBar;
+    private Button joinVoice, micVoice, rosterVoice;
+    private TextView voiceTitle, voiceState, voiceRoster;
     private android.media.AudioFocusRequest voiceFocus;
-    private final Runnable refreshVoice = this::paintVoice;
     private static final int MIC_PERMISSION = 201;
 
     private int px(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
@@ -120,9 +118,9 @@ public final class MainActivity extends Activity {
         setContentView(root);
         login("");
     }
-    private void screen(String title, String action, Runnable run) {
-        exitVoice();
-        voiceChannel=0;
+    private void screen(String title,String action,Runnable run) {screen(title,action,run,0,"");}
+    private void screen(String title, String action, Runnable run,long shownVoice,String voiceName) {
+        if(callNav.navigate(group,shownVoice,voiceName)) exitVoice();
         generation++;
         busy = sending = ready = blocked = false;
         lastId = failures = 0;
@@ -130,6 +128,7 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(poll);
         compose = null;
         messages = null;
+        joinVoice=null;voiceRoster=null;
         root.removeAllViews();
         LinearLayout header = box(LinearLayout.HORIZONTAL);
         TextView brand = label("Takt",25,MINT,true);
@@ -140,6 +139,7 @@ public final class MainActivity extends Activity {
         heading.setMaxLines(2);
         heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
         add(root,heading,12,false);
+        addVoiceBar();
         status = label("",14,ERROR,false);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         status.setVisibility(View.GONE);
@@ -150,12 +150,14 @@ public final class MainActivity extends Activity {
         page.setPadding(0,0,0,px(12));
         scroll.addView(page);
         add(root,scroll,6,true);
+        paintVoice();
     }
     private void note(String text) {
         status.setText(text);
         status.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
     }
     private void login(String reason) {
+        exitVoice();
         String previous = api == null ? Protocol.DEFAULT_ORIGIN : api.origin;
         api = null;
         group = channel = userId = 0;
@@ -257,17 +259,22 @@ public final class MainActivity extends Activity {
             add(page,label(groupName+"  ·  Участников "+members.length(),15,MUTED,false),16,false);
             if (!member) add(page,label("Чат доступен участникам сообщества.",15,MUTED,false),12,false);
             JSONArray list = r.getJSONArray("channels");
+            VoiceNavigation.Call call=callNav.active();
+            boolean callAllowed=call==null;
             for(int i=0;i<list.length();i++) {
                 JSONObject ch = list.getJSONObject(i);
                 long cid = ch.getLong("id");
                 String name = ch.getString("name");
                 if (!"text".equals(ch.getString("kind"))) {
+                    if(member && "voice".equals(ch.getString("kind")) && call!=null && call.channel==cid)
+                        callAllowed=true;
                     if(member && "voice".equals(ch.getString("kind")))
                         add(page,button("Голос · "+name,false,()->voiceRoom(cid,name)),10,false);
                     else add(page,label("Голос · "+name,16,MUTED,false),12,false);
                 } else if(member) add(page,button("#  "+name,false,()->chat(cid,name)),10,false);
                 else add(page,label("#  "+name,16,WHITE,false),12,false);
             }
+            if(!callAllowed){exitVoice();paintVoice();note("Доступ к голосовому каналу закрыт.");}
             String role = r.getString("role");
             if (role.equals("moderator") || role.equals("owner") || role.equals("admin")) {
                 EditText name = field("Название канала",InputType.TYPE_CLASS_TEXT);
@@ -283,76 +290,115 @@ public final class MainActivity extends Activity {
             }
         },null);
     }
+    private void addVoiceBar() {
+        // The controls are outside the scrolling chat/catalog, including when a keyboard is open.
+        voiceBar=box(LinearLayout.VERTICAL);
+        voiceBar.setBackground(shape(CARD));
+        voiceBar.setPadding(px(8),px(5),px(8),px(5));
+        voiceTitle=label("",14,MINT,true);
+        voiceTitle.setSingleLine(true);
+        voiceTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        add(voiceBar,voiceTitle,0,false);
+        voiceState=label("",14,WHITE,true);
+        voiceState.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(voiceBar,voiceState,0,false);
+        LinearLayout row=box(LinearLayout.HORIZONTAL);
+        micVoice=button("Микрофон",false,this::toggleMic);
+        add(row,micVoice,0,true);
+        rosterVoice=button("К голосу",false,()->{
+            VoiceNavigation.Call call=callNav.active();
+            if(call!=null)leaveText(()->{
+                if(callNav.isCurrent(call))voiceRoom(call.channel,call.name);
+            });
+        });
+        add(row,rosterVoice,4,true);
+        add(row,button("Покинуть",false,()->{exitVoice();paintVoice();}),4,true);
+        add(voiceBar,row,3,false);
+        add(root,voiceBar,6,false);
+    }
     private void voiceRoom(long id,String name) {
-        screen("Голос · "+name,"К каналам",()->channels(group,groupName));
-        voiceChannel=id;
-        voiceState=label("",16,WHITE,true); add(page,voiceState,14,false);
-        add(page,label("Вход без микрофона. При уходе из приложения связь отключится. Сервер передаёт голос; сквозного шифрования нет.",14,MUTED,false),10,false);
-        joinVoice=button("Войти без микрофона",true,()->{
-            if(voice!=null || voiceJoining) {exitVoice();note("");paintVoice();}
-            else joinCall();
-        }); add(page,joinVoice,16,false);
-        micVoice=button("Включить микрофон",false,()->{
-            if(voice==null || !voice.joined() || !visible)return;
-            if(voice.wanted()) {voice.mic(false);paintVoice();return;}
-            if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)!=android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},MIC_PERMISSION);
-                return;
-            }
-            voice.mic(true);paintVoice();
-        });add(page,micVoice,10,false);
+        channel=0;
+        screen("Голос · "+name,"К каналам",()->channels(group,groupName),id,name);
+        add(page,label("Вход без микрофона. Во время звонка можно читать и писать в чатах этого сообщества. При уходе из приложения связь отключится. Сервер передаёт голос; сквозного шифрования нет.",14,MUTED,false),10,false);
+        joinVoice=button("Войти без микрофона",true,this::joinCall);
+        add(page,joinVoice,16,false);
         voiceRoster=label("",17,WHITE,false);add(page,voiceRoster,16,false);
         paintVoice();
     }
-    private void paintVoice() {
-        if(voiceChannel==0 || joinVoice==null)return;
-        boolean connected=voice!=null && voice.joined();
-        boolean active=voice!=null || voiceJoining;
-        voiceState.setText(connected ? (voice.sending()?"Микрофон включён":"Вы в голосовом канале")
-                : active?"Подключение…":"Вы не подключены");
-        joinVoice.setText(active?"Покинуть голос":"Войти без микрофона");
-        micVoice.setEnabled(connected && (voice.wanted() || !voice.pending()));
-        micVoice.setText(connected && voice.wanted()?"Выключить микрофон":"Включить микрофон");
-        StringBuilder lines=new StringBuilder();
-        if(connected) {
-            lines.append("Участники: ").append(voice.peers().size());
-            for(VoiceWire.Peer p:voice.peers()) lines.append("\n@").append(p.name)
-                .append(p.id==userId?" (вы)":"").append(p.mic?" · микрофон включён":" · без микрофона");
-            if(!voice.warning().isEmpty())note(voice.warning());
+    private void toggleMic() {
+        if(voice==null || !voice.joined() || !visible)return;
+        if(voice.wanted()) {voice.mic(false);paintVoice();return;}
+        if(voice.pending())return;
+        if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)!=android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            // The permission dialog may pause the Activity, which ends the call.
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},MIC_PERMISSION);
+            return;
         }
-        voiceRoster.setText(lines);
+        voice.mic(true);paintVoice();
+    }
+    private void paintVoice() {
+        if(voiceBar==null)return;
+        VoiceNavigation.Call call=callNav.active();
+        boolean active=call!=null && visible;
+        boolean connected=active && voice!=null && voice.joined();
+        voiceBar.setVisibility(active?View.VISIBLE:View.GONE);
+        if(active) {
+            String state=!connected?"Подключение…":voice.sending()?"Микрофон включён"
+                    :voice.wanted()?"Включение микрофона…":voice.pending()?"Выключение микрофона…":"Микрофон выключен";
+            voiceTitle.setText("Голос · "+call.name);
+            String text=state;
+            if(connected && !voice.warning().isEmpty())text+=" · "+voice.warning();
+            voiceState.setText(text);
+            micVoice.setEnabled(connected && (voice.wanted() || !voice.pending()));
+            micVoice.setText(connected && voice.wanted()?"Выкл. микрофон":"Вкл. микрофон");
+            rosterVoice.setVisibility(callNav.showingCall()?View.GONE:View.VISIBLE);
+        }
+        if(joinVoice!=null)joinVoice.setVisibility(active?View.GONE:View.VISIBLE);
+        if(voiceRoster!=null) {
+            StringBuilder lines=new StringBuilder();
+            if(connected && callNav.showingCall()) {
+                java.util.List<VoiceWire.Peer> peers=voice.peers();
+                lines.append("Участники: ").append(peers.size());
+                for(VoiceWire.Peer p:peers)lines.append("\n@").append(p.name)
+                    .append(p.id==userId?" (вы)":"").append(p.mic?" · микрофон включён":" · без микрофона");
+            }
+            voiceRoster.setText(lines);
+        }
     }
     private void joinCall(){
-        if(!visible || voiceChannel==0 || api==null || voice!=null || voiceJoining)return;
-        int epoch=++voiceEpoch;
-        long cid=group,ch=voiceChannel,self=userId;
-        Api conn=api;voiceJoining=true;note("");paintVoice();
+        if(!visible || api==null || voice!=null)return;
+        VoiceNavigation.Call call=callNav.begin();
+        if(call==null)return;
+        long cid=call.community,ch=call.channel,self=userId;
+        Api conn=api;note("");paintVoice();
         worker.execute(()->{
+            if(call.cancelled)return;
             try{
                 JSONObject grant=conn.call("communities/"+cid+"/channels/"+ch+"/voice-ticket",object());
                 String ticket=grant.getString("ticket");
                 if(VoiceWire.number(grant,"expiresIn",15,15)!=15 || !ticket.matches("[A-Za-z0-9_-]{43}"))throw new java.io.IOException();
                 main.post(()->{
-                    if(epoch!=voiceEpoch || !visible || api!=conn)return;
-                    voiceJoining=false;
+                    if(!callNav.isCurrent(call) || !visible || api!=conn)return;
                     android.media.AudioManager manager=getSystemService(android.media.AudioManager.class);
                     voiceFocus=new android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                         .setAudioAttributes(new android.media.AudioAttributes.Builder()
                             .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
                             .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build())
                         .setOnAudioFocusChangeListener(change->{
-                            if(change<0 && voiceEpoch==epoch){exitVoice();note("Аудиоустройство занято. Войдите снова.");paintVoice();}
+                            if(change<0 && callNav.isCurrent(call)){exitVoice();note("Аудиоустройство занято. Войдите снова.");paintVoice();}
                         },main).build();
                     if(manager.requestAudioFocus(voiceFocus)!=android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED){
                         exitVoice();note("Звук сейчас занят другим приложением.");paintVoice();return;
                     }
+                    Runnable refresh=()->{if(callNav.isCurrent(call))paintVoice();};
                     voice=new VoiceSession(cid,ch,self,new VoiceSession.Events(){
                         public void changed(){
-                            // Coalesce UI work; binary media never enters the main thread.
-                            main.removeCallbacks(refreshVoice);main.post(refreshVoice);
+                            if(call.cancelled)return;
+                            // Coalesce per-call UI work, never removing a newer call's callbacks.
+                            main.removeCallbacks(refresh);main.post(refresh);
                         }
                         public void ended(String reason){main.post(()->{
-                            if(epoch!=voiceEpoch)return;
+                            if(!callNav.isCurrent(call))return;
                             exitVoice();paintVoice();
                             if("session".equals(reason)){login("Сеанс истёк. Войдите снова.");return;}
                             note("playback".equals(reason)?"Не удалось воспроизвести звук.":"Голос отключён. Можно войти снова.");
@@ -362,11 +408,11 @@ public final class MainActivity extends Activity {
                     catch(RuntimeException e){exitVoice();paintVoice();note("Не удалось подключиться.");}
                 });
             }catch(Exception e){main.post(()->{
-                if(epoch!=voiceEpoch || !visible)return;
+                if(sessionLost(conn,e))return;
+                if(!callNav.isCurrent(call) || !visible)return;
                 exitVoice();paintVoice();
                 if(e instanceof Api.Failure){
                     Api.Failure f=(Api.Failure)e;
-                    if(f.status==401){login("Сеанс истёк. Войдите снова.");return;}
                     if(f.status==409){note("Канал заполнен или вы уже подключены на другом устройстве.");return;}
                     if(f.status==429){note("Слишком много попыток. Подождите перед новым входом.");return;}
                 }
@@ -375,8 +421,7 @@ public final class MainActivity extends Activity {
         });
     }
     private void exitVoice() {
-        voiceEpoch++;voiceJoining=false;
-        main.removeCallbacks(refreshVoice);
+        callNav.stop();
         VoiceSession current=voice;voice=null;if(current!=null)current.leave();
         if(voiceFocus!=null){
             getSystemService(android.media.AudioManager.class).abandonAudioFocusRequest(voiceFocus);voiceFocus=null;
@@ -384,9 +429,9 @@ public final class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] results){
         super.onRequestPermissionsResult(code,permissions,results);
-        if(code==MIC_PERMISSION && voiceChannel!=0){
+        if(code==MIC_PERMISSION && group!=0){
             boolean ok=results.length>0 && results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED;
-            note(ok?"Разрешение получено. Войдите в голос, затем включите микрофон.":"Без разрешения можно слушать с выключенным микрофоном.");
+            note(ok?"Разрешение получено. Если голос отключился, войдите снова. Для записи нажмите кнопку микрофона.":"Без разрешения можно слушать с выключенным микрофоном.");
             // A permission result is not consent to start or rejoin a call.
         }
     }
@@ -400,7 +445,7 @@ public final class MainActivity extends Activity {
     }
     private void chat(long id,String title) {
         channel = id;
-        screen("# "+title,"К каналам",()->channels(group,groupName));
+        screen("# "+title,"К каналам",()->leaveText(()->channels(group,groupName)));
         messages = page;
         add(root,label("TLS при передаче. Сервер хранит читаемый текст. Сквозного шифрования нет.",13,MUTED,false),4,false);
         LinearLayout row = box(LinearLayout.HORIZONTAL);
@@ -525,6 +570,7 @@ public final class MainActivity extends Activity {
                 });
             } catch (Exception e) {
                 main.post(()->{
+                    if(sessionLost(connection,e))return;
                     if (ticket!=generation) return;
                     busy=false;
                     report(e,failed);
@@ -532,10 +578,19 @@ public final class MainActivity extends Activity {
             }
         });
     }
+    private boolean sessionLost(Api connection,Exception failure){
+        if(connection==api && userId!=0 && failure instanceof Api.Failure && ((Api.Failure)failure).status==401){
+            // A text request can complete after a navigation change. A revoked account
+            // still ends the call if it belonged to this login session.
+            login("Сеанс завершён. Войдите снова.");return true;
+        }
+        return false;
+    }
     private void report(Exception e,Runnable failed) {
         Api.Failure f = e instanceof Api.Failure ? (Api.Failure)e : null;
         int code = f==null ? 0 : f.status;
         if (code==401 && userId!=0) {login("Сеанс завершён. Войдите снова.");return;}
+        if(callNav.active()!=null && (code==404 || code==403)){exitVoice();paintVoice();}
         if (channel!=0 && (code==404 || code==403)) {
             home();
             Toast.makeText(this,"Доступ к чату закрыт.",Toast.LENGTH_LONG).show();
@@ -567,21 +622,25 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onPause() {
         visible=false;
-        if(voiceChannel!=0) {exitVoice();paintVoice();}
+        exitVoice();paintVoice();
         main.removeCallbacks(poll);
         if (invite!=null) {invite.dismiss(); invite=null;}
         super.onPause();
     }
+    private void leaveText(Runnable next){
+        if(channel==0){next.run();return;}
+        if(sending){note("Дождитесь подтверждения отправки.");return;}
+        if(compose.length()>0){
+            int previous=generation;
+            new AlertDialog.Builder(this).setMessage("Удалить черновик и выйти из чата?")
+                    .setPositiveButton("Выйти",(d,i)->{if(previous==generation)next.run();})
+                    .setNegativeButton("Остаться",null).show();
+        } else next.run();
+    }
     @Override public void onBackPressed() {
-        if(voiceChannel!=0){channels(group,groupName);return;}
-        if (channel!=0) {
-            if (sending) {note("Дождитесь подтверждения отправки.");return;}
-            if (compose.length()>0) {
-                new AlertDialog.Builder(this).setMessage("Удалить черновик и выйти из чата?")
-                        .setPositiveButton("Выйти",(d,i)->channels(group,groupName))
-                        .setNegativeButton("Остаться",null).show();
-            } else channels(group,groupName);
-        } else if (group!=0) home();
+        if(channel!=0)leaveText(()->channels(group,groupName));
+        else if(callNav.showingVoice())channels(group,groupName);
+        else if(group!=0)home();
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {

@@ -124,7 +124,9 @@ final class VoiceSession extends WebSocketListener {
         if(!socket.send("{\"type\":\"mic\",\"enabled\":"+enabled+"}")){end("unavailable");return;}
         events.changed();
     }
-    private void tick() {
+    // Serialize non-blocking device I/O with mic/leave transitions: no tick can start
+    // recording or playback after leave() has invalidated this session.
+    private synchronized void tick() {
         long now=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()); boolean tx,rx; int gen;
         synchronized(this){
             if(closed)return;
