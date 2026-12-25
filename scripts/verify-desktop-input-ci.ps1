@@ -84,7 +84,7 @@ sealed class Target : Form {
     try{
         $list=@(& $cargo test --release --locked --bin takt isolated_windows_desktop_input_actual -- --ignored --list)
         if($LASTEXITCODE -or @($list | Where-Object {$_ -like '*isolated_windows_desktop_input_actual: test'}).Count -ne 1){throw 'Actual native input test was not selected exactly once'}
-        $env:TAKT_DESKTOP_INPUT_CI='1';$env:TAKT_DESKTOP_TARGET_STATE=$state;$env:TAKT_DESKTOP_TARGET_TITLE=$title;$env:TAKT_DESKTOP_TARGET_PID=[string]$target.Id
+        $env:TAKT_DESKTOP_INPUT_CI='1';$env:TAKT_DESKTOP_TARGET_STATE=$state;$env:TAKT_DESKTOP_TARGET_TITLE=$title;$env:TAKT_DESKTOP_TARGET_PID=[string]$target.Id;$env:TAKT_DESKTOP_TARGET_EXE=$exe
         $testInfo=[Diagnostics.ProcessStartInfo]::new($cargo);$testInfo.UseShellExecute=$false;$testInfo.CreateNoWindow=$true;$testInfo.WorkingDirectory=$repo
         $testInfo.RedirectStandardOutput=$true;$testInfo.RedirectStandardError=$true
         foreach($arg in @('test','--release','--locked','--bin','takt','isolated_windows_desktop_input_actual','--','--ignored','--nocapture','--test-threads=1')){$testInfo.ArgumentList.Add($arg)}
@@ -100,7 +100,7 @@ sealed class Target : Form {
         }else{throw 'Actual input result marker absent; do not claim a verification'}
     }finally{Pop-Location}
 }finally{
-    foreach($name in @('TAKT_DESKTOP_INPUT_CI','TAKT_DESKTOP_TARGET_STATE','TAKT_DESKTOP_TARGET_TITLE','TAKT_DESKTOP_TARGET_PID')){
+    foreach($name in @('TAKT_DESKTOP_INPUT_CI','TAKT_DESKTOP_TARGET_STATE','TAKT_DESKTOP_TARGET_TITLE','TAKT_DESKTOP_TARGET_PID','TAKT_DESKTOP_TARGET_EXE')){
         Remove-Item -LiteralPath ('Env:'+$name) -ErrorAction SilentlyContinue
     }
     if($null -ne $child){try{if(!$child.HasExited){$child.Kill($true);$child.WaitForExit()}}finally{$child.Dispose()}}
