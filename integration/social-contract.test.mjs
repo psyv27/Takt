@@ -140,6 +140,21 @@ test('social HTTPS: explicit mutual friends, scoped avatars, private durable pag
     await history(undefined,bid,401);
     assert.equal((await get(a.cookie,'/api/dms')).conversations.find(x=>x.userId===bid).lastMessageId,expected.at(-1).id);
 
+    // An administrative suspension revokes sessions and future sends without
+    // deleting the accepted relation or the two participants' retained history.
+    // Clients must not assume relation=friend implies canSend=true.
+    await act(admin.cookie,'user.disable',{userId:bid,disabled:true});
+    await prof(a.cookie,bid,404);
+    await send(a.cookie,bid,'Suspended peer send',nonce(),404);
+    await history(b.cookie,aid,401);
+    const suspended=(await get(a.cookie,'/api/dms')).conversations.find(x=>x.userId===bid);
+    assert.equal(suspended.relation,'friend');assert.equal(suspended.canSend,false);
+    const suspendedHistory=await history(a.cookie,bid);
+    assert.equal(suspendedHistory.canSend,false);assert.deepEqual(suspendedHistory.messages,latest.messages);
+    await act(admin.cookie,'user.disable',{userId:bid,disabled:false});
+    b.cookie=(await login(bob)).cookie;
+    assert.equal((await history(a.cookie,bid)).canSend,true);
+    assert.deepEqual((await history(b.cookie,aid)).messages,latest.messages);
     // Blocking does not disclose the blocker, nor remove either participant's
     // existing history. It revokes profile/avatar access and all future sends.
     await act(b.cookie,'contact.block',{username:alice.username});
