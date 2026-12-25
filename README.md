@@ -1,60 +1,35 @@
-# Такт 0.1
+# Takt
 
-Лёгкий голосовой и текстовый чат для двоих на Windows 10/11 x64. Для работы достаточно Takt.exe. Программа не устанавливает службы и не добавляет себя в автозагрузку. Для обычного чата ей не нужны браузер, аккаунт и сервер. Это пробная сборка без цифровой подписи.
+Takt is a small chat app for Windows and Android. Join a community to exchange text messages across devices, or open a private room for a two-person voice call on Windows. This is an alpha for a closed pilot.
 
-## Первый звонок
+## Download
 
-1. Распакуйте архив на каждом компьютере. Откройте Takt.exe.
-2. Подключите оба ПК к одной домашней сети. Если вы в разных домах, нужна общая виртуальная сеть с прямой связью между устройствами, например частная сеть Tailscale. Обычный VPN для смены страны может не обеспечивать такой связи.
-3. Создатель комнаты выбирает свой адрес IPv4 в списке сверху слева. Для виртуальной сети выберите её адрес. Нажмите «Создать комнату», затем «Скопировать код».
-4. Передайте весь код лично другу по доверенному каналу. В нём есть адрес и секретный ключ. Не публикуйте его. Код доступен для одного входа в течение пяти минут.
-5. Друг вставляет код в поле слева и нажимает «Войти». Включите микрофон кнопкой, когда будете готовы говорить. Для чата нажимайте Enter.
-6. Кнопка «Завершить звонок» закроет комнату. Для следующей встречи нужен новый код.
+| Platform | Latest build | Installation |
+| --- | --- | --- |
+| Windows 10 or 11, x64 | [Download Takt for Windows](https://github.com/psyv27/Takt/releases/latest/download/Takt-Windows-x64.exe) | Save the portable EXE and open it. No installer or background service is required. |
+| Android 10 or later | [Download Takt for Android](https://github.com/psyv27/Takt/releases/latest/download/Takt-Android.apk) | Open the APK on your phone and review the Android installation prompt. |
 
-Для проверки на одном ПК откройте программу дважды. В первом окне выберите «Только этот ПК» и создайте комнату. Во втором вставьте код и войдите. Оставьте оба микрофона выключенными, чтобы избежать акустической обратной связи.
+[All releases](https://github.com/psyv27/Takt/releases) · [SHA-256 checksums](https://github.com/psyv27/Takt/releases/latest/download/SHA256SUMS.txt) · [Build history](https://github.com/psyv27/Takt/actions)
 
-## Звук
+Sign in to GitHub with access to this private repository before downloading. Use the EXE or APK under **Assets**. The source archives contain code. The Windows binary is unsigned. Check the Android signing note on each release before updating. A different signing key can require a fresh install, which clears local app data.
 
-При входе микрофон выключен. Когда сочетание Ctrl + Alt + M доступно, оно отображается в панели голоса и переключает микрофон даже в игре. Если сочетание занято, нажимайте кнопку в окне.
+## Choose how to connect
 
-«Пропуск тишины» прекращает отправку звуковых кадров в паузах. Пока микрофон включён, приложение продолжает проверять громкость. Если начало тихих фраз пропадает, отключите пропуск тишины. Для разговора лучше надеть наушники, поскольку эхоподавления в этой версии нет. Звук идёт через стандартные устройства Windows. Речь узкополосная, как при телефонном звонке.
+- **Community text chat on Windows and Android** requires the HTTPS address of a Takt Accounts server. Ask your pilot organizer for the address and a community invitation. Sign in or register, join with the invitation, then open a text channel. The app shows the latest 50 messages. TLS protects messages in transit. The server stores readable text.
+- **Private rooms on Windows** work without an account. Both people need compatible builds. For Internet mode, the host enters the relay address and organizer key, creates a room, and shares only the invitation. The guest pastes the invitation and joins. For a local connection, select a shared LAN or VPN address instead.
 
-## Экран и управление
+The Accounts address and the relay address serve different purposes. A relay alone cannot provide Android chat. Group voice, screen sharing and remote control are not available in the current pilot.
 
-Кнопка «Экран и управление» открывает отдельное приложение Microsoft «Быстрая поддержка» после подтверждения. Оно работает через интернет и может требовать вход для помощника. Кнопка также доступна до входа в комнату. Если приложение отсутствует, найдите «Быструю поддержку» в Microsoft Store. Для запуска из Windows нажмите Ctrl + Win + Q.
+## Your first Windows call
 
-1. Помощник выбирает «Помочь кому-нибудь» и передаёт шестизначный код другу.
-2. Друг вводит этот код в «Быстрой поддержке» и разрешает демонстрацию.
-3. Для мыши и клавиатуры помощник запрашивает управление. Владелец ПК отдельно разрешает его и может отозвать кнопкой «Отменить управление».
-4. Завершите сеанс кнопкой «Выйти» в самой «Быстрой поддержке». Закрытие Такта не завершает этот отдельный сеанс.
+1. Send the single-use invitation privately. It contains a secret and expires after five minutes.
+2. Join voice when you are ready. The microphone starts muted. Use **Ctrl + Alt + M** if the shortcut is available, or click the microphone button.
+3. Leave voice to keep chatting, or leave the room to end the session. You will need a new invitation next time.
 
-Давайте доступ только человеку, которого знаете. Перед показом закройте личные окна. Трафик и память «Быстрой поддержки» считаются отдельно.
+Use headphones to prevent feedback. Voice uses the default Windows devices and narrowband GSM audio. If the start of quiet words gets cut off, disable silence suppression. Private room messages stay in memory. The experimental encrypted transport has not had an independent audit. Avoid using the pilot for sensitive conversations.
 
-Инструкция Microsoft — https://support.microsoft.com/ru-ru/windows/apps/solve-pc-problems-remotely-using-quick-assist
+## Source branches
 
-## Если друг не подключается
+The downloadable pilot is built from [feature/accounts-v1](https://github.com/psyv27/Takt/tree/feature/accounts-v1). See the [build guide](https://github.com/psyv27/Takt/blob/feature/accounts-v1/README.md#build-from-source) and [Android project](https://github.com/psyv27/Takt/tree/feature/accounts-v1/android).
 
-- Убедитесь, что код свежий, комната открыта и адрес соответствует сети, доступной другу. В гостевом Wi-Fi устройства иногда изолированы.
-- Для двух ПК не выбирайте «Только этот ПК». Если в списке нет нужного адреса, подключитесь к сети и заново откройте список.
-- Входящие подключения могут быть ограничены правилами частной сети Windows. Программа не меняет эти правила. Не отключайте брандмауэр и не открывайте порт роутера в интернет.
-- Если чат работает без звука, проверьте разрешение на использование микрофона настольными приложениями, стандартные устройства и наличие кодека GSM 6.10 в Windows.
-
-## Нагрузка и ограничения
-
-- Размер Takt.exe составляет 373 760 байт, или 365 КиБ. На тестовом ПК рабочий набор процесса со скрытым окном без звонка составил около 11,4 МиБ. С видимым окном, активным звуком, другими драйверами и настройками масштабирования расход меняется.
-- Счётчик внизу показывает рабочий набор процесса и объём данных приложения за сеанс. Стрелки вверх и вниз обозначают отправку и получение. Не учитываются заголовки TCP/IP, подтверждения, повторы, VPN и демонстрация экрана.
-- Система сжимает монофоническую речь GSM 6.10 на 8 кГц до 13 кбит/с. Кадр в 40 мс занимает 65 байт. С учётом шифрования и оформления один кадр занимает 84 байта. При непрерывной речи в одну сторону получается 7,56 МБ/ч, в обе одновременно около 15,12 МБ/ч на каждом ПК без сетевых накладных расходов. При полном молчании остаются редкие служебные сообщения.
-- Поддерживаются частные адреса IPv4, 100.64.0.0/10, локальные адреса связи и loopback. Данные идут через одно прямое TCP-соединение. На каналах с потерями возможны задержки звука. Нет публичного сервера, обхода NAT, групповых комнат и встроенного удалённого рабочего стола.
-- Сообщения остаются в памяти окна до очистки, нового сеанса или выхода. Программа не записывает историю и аудио на диск. Скопированный код может остаться в буфере обмена. Скопируйте что-нибудь другое после использования.
-- Приглашение содержит случайный ключ на 256 бит. Для каждой стороны сеанса из ключа и двух случайных значений выводится отдельный ключ через HMAC-SHA-256. Записи защищены AES-256-GCM через Windows CNG. Протокол экспериментальный, без независимого аудита и без прямой секретности. Для конфиденциальных разговоров используйте проверенное решение.
-
-## Исходный код и проверка
-
-Исходники находятся в корне репозитория, а в архиве с программой — в папке source. У проекта нет внешних зависимостей Cargo. Сборка проверена с Rust 1.101.0 для x86_64-pc-windows-gnu. Из папки с Cargo.toml на Windows x64 выполните
-
-    cargo test --release --offline --locked -- --nocapture
-    cargo build --release --offline --locked
-
-Результат находится в target\release\takt.exe при стандартных настройках Cargo.
-
-Проверены 9 тестов. В их числе обмен сообщениями на localhost, неверный код, вход с обеих сторон интерфейса, выход, передача 1 500 голосовых блоков, обработка тишины и кодирование с декодированием. Запрос форматов Windows не открывал микрофон. Живой разговор на двух устройствах и удалённый сеанс не проверялись.
+The source on `main` still contains the original Windows 0.1 client. That version supports a two-person room over a LAN or a private VPN with direct connectivity. Both people must use the same version. Choose the local IPv4 address, create a room and send the code to your friend. For a single-PC test, open two copies, use loopback and keep both microphones muted. The legacy screen button launches Microsoft Quick Assist separately. The newer pilot omits that integration.
