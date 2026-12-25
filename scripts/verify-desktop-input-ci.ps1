@@ -32,8 +32,10 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Web.Script.Serialization;
+using System.Runtime.InteropServices;
 
 sealed class Target : Form {
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     readonly string statePath, uniqueTitle;
     readonly TextBox field=new TextBox();
     readonly Button button=new Button();
@@ -59,7 +61,7 @@ sealed class Target : Form {
         if(File.Exists(statePath))File.Replace(temp,statePath,null);else File.Move(temp,statePath);
     }
     [STAThread] static void Main(string[] args){
-        if(args.Length!=2)return;Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+        if(args.Length!=2)return;SetProcessDPIAware();Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new Target(args[0],args[1]));
     }
 }
