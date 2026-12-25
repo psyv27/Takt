@@ -24,6 +24,10 @@ Use **Other server** (`Другой сервер`) on the sign-in screen for a s
 
 The Accounts address and the relay address serve different purposes. A relay alone cannot provide Android chat. Group voice requires a compatible staged Accounts server; the private relay alone does not provide it. The compatible visual-media alpha provides camera and screen image streaming and explicitly consented pointer guidance on supported platforms. The independent attended assistance mode is actual guarded input on an eligible Windows host, never on Android/Web hosts or without explicit local permission.
 
+## Friends, profiles and direct messages
+
+See [friends, profiles, avatars and direct messages](SOCIAL.md) for exact username lookup, explicit mutual contacts, scoped local avatar uploads, durable private message history, pilot storage limits and privacy. Direct messages are protected in transit by TLS, not end-to-end encrypted; only the two participants may read them through the app, and the server stores readable text.
+
 ## Shared community design
 
 The Windows, Android and browser community interfaces use the approved Takt dark slate-and-violet visual language. The desktop layout has a community rail, separate text and voice channel groups, a central message pane, and a roster. The compact Windows view and mobile browsers adapt the layout to smaller screens; Android uses a focused channel catalogue and dedicated chat while keeping the active call controls visible.
