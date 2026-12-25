@@ -93,7 +93,8 @@ impl Origin {
 pub enum Error {
     Origin, InvalidUsername, InvalidPassword, Transport, Protocol,
     Session, InvalidRequest, NameTaken, BadLogin, Forbidden, NotFound,
-    Limited, ActionLimited, Busy, InvalidInvite, AlreadyMember, LimitReached, Other,
+    Limited, ActionLimited, MessageLimited, HistoryLimited, Busy, InvalidInvite, AlreadyMember,
+    LimitReached, InvalidMessage, Entropy, NonceConflict, MessageExpired, Other,
 }
 impl Error {
     pub fn message(self) -> &'static str {
@@ -111,10 +112,16 @@ impl Error {
             Self::NotFound => "Ресурс недоступен.",
             Self::Limited => "Слишком много попыток. Повторите через 15 минут.",
             Self::ActionLimited => "Слишком много действий. Повторите через минуту.",
+            Self::MessageLimited => "Слишком много сообщений. Повторите через минуту без изменения текста.",
+            Self::HistoryLimited => "Слишком много обновлений истории. Повторите через минуту.",
             Self::Busy => "Сервер занят. Повторите чуть позже.",
             Self::InvalidInvite => "Приглашение недействительно или уже использовано.",
             Self::AlreadyMember => "Вы уже участник сообщества.",
             Self::LimitReached => "Достигнут лимит.",
+            Self::InvalidMessage => "Введите до 500 символов; пробельный текст и управляющие знаки не допускаются.",
+            Self::Entropy => "Не удалось получить случайный идентификатор. Повторите позже.",
+            Self::NonceConflict => "Идентификатор уже связан с другим текстом. Не отправляйте сообщение повторно вслепую.",
+            Self::MessageExpired => "Сообщение уже было принято, но удалено из ограниченной истории.",
             Self::Other => "Сервер не смог выполнить запрос.",
         }
     }
@@ -128,11 +135,15 @@ impl Error {
             (403, _) => Self::Forbidden,
             (404, _) => Self::NotFound,
             (429, Some("action_limited")) => Self::ActionLimited,
+            (429, Some("message_limited")) => Self::MessageLimited,
+            (429, Some("history_limited")) => Self::HistoryLimited,
             (429, _) => Self::Limited,
             (503, _) => Self::Busy,
             (400, Some("invalid_invite")) => Self::InvalidInvite,
             (409, Some("already_member")) => Self::AlreadyMember,
             (409, Some("limit_reached")) => Self::LimitReached,
+            (409, Some("nonce_conflict")) => Self::NonceConflict,
+            (409, Some("message_expired")) => Self::MessageExpired,
             (400 | 413 | 415, _) => Self::InvalidRequest,
             _ => Self::Other,
         }
@@ -248,8 +259,65 @@ fn request(origin: &Origin, path: &str, body: Option<&str>, cookie: Option<&Secr
 pub struct Actor { pub id: u64, pub username: String, pub is_owner: bool }
 #[derive(Clone)]
 pub struct Community { pub id: u64, pub name: String, pub role: String }
-pub struct Channel { pub name: String, pub voice: bool }
+#[derive(Clone)]
+pub struct Channel { pub id: u64, pub name: String, pub voice: bool }
 pub struct Detail { pub community: Community, pub channels: Vec<Channel> }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ChannelKey { pub community: u64, pub channel: u64 }
+
+pub const MESSAGE_LIMIT: usize = 500;
+pub const HISTORY_LIMIT: usize = 50;
+
+pub struct Message {
+    pub id: u64,
+    pub sender_id: u64,
+    pub username: String,
+    pub text: String,
+    pub created_at: u64,
+}
+
+pub fn actual_member(role: &str) -> bool { matches!(role, "owner" | "moderator" | "member") }
+
+// The Windows multiline edit represents newlines as CRLF. Preserve other
+// whitespace and Unicode exactly; the server also checks invisible-only text.
+pub fn message_text(value: &str) -> Result<String, Error> {
+    if value.len()>4000 { return Err(Error::InvalidMessage); }
+    let text=value.replace("\r\n", "\n");
+    if text.trim().is_empty() || text.chars().count()>MESSAGE_LIMIT || text.len()>2000 ||
+        text.chars().any(|c| (c.is_control() && !matches!(c,'\n'|'\t')) || matches!(c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+        return Err(Error::InvalidMessage);
+    }
+    Ok(text)
+}
+
+fn valid_nonce(nonce: &str) -> bool {
+    nonce.len()==32 && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn message_nonce() -> Result<String, Error> {
+    use std::fmt::Write;
+    let mut bytes=[0u8;16];
+    getrandom::fill(&mut bytes).map_err(|_|Error::Entropy)?;
+    let mut nonce=String::with_capacity(32);
+    for b in bytes { let _=write!(&mut nonce,"{b:02x}"); }
+    Ok(nonce)
+}
+
+fn valid_id(n: u64) -> bool { (1..=MAX_ID).contains(&n) }
+fn message_path(key: ChannelKey) -> Result<String, Error> {
+    if !valid_id(key.community) || !valid_id(key.channel) { return Err(Error::InvalidRequest); }
+    Ok(format!("/api/communities/{}/channels/{}/messages",key.community,key.channel))
+}
+fn send_body(key: ChannelKey, value: &str, nonce: &str) -> Result<String, Error> {
+    if !valid_id(key.community) || !valid_id(key.channel) || !valid_nonce(nonce) { return Err(Error::InvalidRequest); }
+    let text=message_text(value)?;
+    let body=format!("{{\"action\":\"message.send\",\"communityId\":{},\"channelId\":{},\"text\":{},\"clientNonce\":\"{nonce}\"}}",
+        key.community,key.channel,account_json::quote(&text));
+    if body.len()>4096 { return Err(Error::InvalidMessage); }
+    Ok(body)
+}
 
 fn id(data: &Json) -> Option<u64> { data.get("id")?.number().filter(|n| (1..=MAX_ID).contains(n)) }
 fn actor(data: &Json) -> Option<Actor> {
@@ -270,8 +338,22 @@ fn community(data: &Json) -> Option<Community> {
 }
 fn channel(data: &Json) -> Option<Channel> {
     let voice = match data.get("kind")?.text()? { "text" => false, "voice" => true, _ => return None };
-    id(data)?;
-    Some(Channel { name: name(data)?, voice })
+    Some(Channel { id:id(data)?, name: name(data)?, voice })
+}
+
+fn message(data: &Json) -> Option<Message> {
+    let username=data.get("username")?.text()?;
+    let text=data.get("text")?.text()?;
+    if !valid_username(username) || message_text(text).ok()?.as_str()!=text { return None; }
+    Some(Message { id:id(data)?, sender_id:data.get("senderId")?.number().filter(|n|valid_id(*n))?,
+        username:username.to_owned(), text:text.to_owned(), created_at:data.get("createdAt")?.number().filter(|n|*n<=MAX_ID)? })
+}
+fn history(data: &Json) -> Result<Vec<Message>, Error> {
+    let values=data.get("messages").and_then(Json::array).ok_or(Error::Protocol)?;
+    if values.len()>HISTORY_LIMIT { return Err(Error::Protocol); }
+    let msgs=values.iter().map(message).collect::<Option<Vec<_>>>().ok_or(Error::Protocol)?;
+    if msgs.windows(2).any(|w| w[0].id>=w[1].id) { return Err(Error::Protocol); }
+    Ok(msgs)
 }
 
 pub struct Session { origin: Origin, token: Secret, pub user: Actor }
@@ -344,6 +426,18 @@ impl Session {
         if r.get("communityId").and_then(Json::number)!=Some(selected) { return Err(Error::Protocol); }
         Ok(())
     }
+    pub fn messages(&self,key:ChannelKey)->Result<Vec<Message>,Error> {
+        history(&self.get(&message_path(key)?)?)
+    }
+    pub fn send_message(&self,key:ChannelKey,value:&str,nonce:&str)->Result<Message,Error> {
+        let text=message_text(value)?;
+        let response=self.action(&send_body(key,&text,nonce)?)?;
+        if response.get("communityId").and_then(Json::number)!=Some(key.community) ||
+            response.get("channelId").and_then(Json::number)!=Some(key.channel) { return Err(Error::Protocol); }
+        let m=response.get("message").and_then(message).ok_or(Error::Protocol)?;
+        if m.sender_id!=self.user.id || m.username!=self.user.username || m.text!=text { return Err(Error::Protocol); }
+        Ok(m)
+    }
 }
 
 #[cfg(test)]
@@ -379,5 +473,54 @@ mod tests {
         assert!(channel(&j).is_none());
         let j = account_json::parse(br#"{"error":"action_limited"}"#).unwrap();
         assert_eq!(Error::from_response(429, &j), Error::ActionLimited);
+    }
+
+    #[test]
+    fn chat_path_draft_and_nonce_follow_protocol() {
+        let key=ChannelKey{community:12,channel:34};
+        assert_eq!(message_path(key).unwrap(),"/api/communities/12/channels/34/messages");
+        assert!(message_path(ChannelKey{community:0,channel:34}).is_err());
+        assert!(message_path(ChannelKey{community:1,channel:MAX_ID+1}).is_err());
+        let norm=message_text("  Привет 😃\r\nснова\t!").unwrap();
+        assert_eq!(norm,"  Привет 😃\nснова\t!");
+        assert!(message_text(&"😃".repeat(500)).is_ok());
+        assert!(message_text(&"😃".repeat(501)).is_err());
+        for bad in ["", "\t \n", "x\rY", "x\u{0}", "x\u{85}", "x\u{202e}", "x\u{2028}"] {
+            assert_eq!(message_text(bad),Err(Error::InvalidMessage));
+        }
+        let nonce="0a".repeat(16);
+        let raw=send_body(key,"quote \" slash \\ \r\n",&nonce).unwrap();
+        let j=account_json::parse(raw.as_bytes()).unwrap();
+        assert_eq!(j.get("action").and_then(Json::text),Some("message.send"));
+        assert_eq!(j.get("communityId").and_then(Json::number),Some(12));
+        assert_eq!(j.get("channelId").and_then(Json::number),Some(34));
+        assert_eq!(j.get("text").and_then(Json::text),Some("quote \" slash \\ \n"));
+        assert_eq!(j.get("clientNonce").and_then(Json::text),Some(nonce.as_str()));
+        assert!(send_body(key,"text",&nonce.to_uppercase()).is_err());
+        assert!(send_body(key,"text","short").is_err());
+        assert!(valid_nonce(&message_nonce().unwrap()));
+        assert!(!actual_member("admin"));
+        for role in ["owner","moderator","member"] { assert!(actual_member(role)); }
+    }
+
+    #[test]
+    fn server_history_is_bounded_sorted_and_safe_plain_text() {
+        let row=|id|format!(r#"{{"id":{id},"senderId":1,"username":"alice","text":"hi","createdAt":100}}"#);
+        let rows=|ids:Vec<u64>|format!(r#"{{"messages":[{}]}}"#,ids.into_iter().map(row).collect::<Vec<_>>().join(","));
+        let good=account_json::parse(rows((1..=50).collect()).as_bytes()).unwrap();
+        let data=history(&good).unwrap();
+        assert_eq!(data.len(),50);
+        assert_eq!(data[0].username,"alice");
+        assert_eq!(data[49].id,50);
+        for bad in [rows(vec![1,1]), rows(vec![2,1]), rows((1..=51).collect()), rows(vec![0])] {
+            assert!(history(&account_json::parse(bad.as_bytes()).unwrap()).is_err());
+        }
+        let bad=account_json::parse(br#"{"id":1,"senderId":1,"username":"bob","text":"x\u0000","createdAt":101}"#).unwrap();
+        assert!(message(&bad).is_none());
+        for (code,status,expected) in [("nonce_conflict",409,Error::NonceConflict),("message_expired",409,Error::MessageExpired),
+            ("message_limited",429,Error::MessageLimited),("history_limited",429,Error::HistoryLimited)] {
+            let j=account_json::parse(format!(r#"{{"error":"{code}"}}"#).as_bytes()).unwrap();
+            assert_eq!(Error::from_response(status,&j),expected);
+        }
     }
 }

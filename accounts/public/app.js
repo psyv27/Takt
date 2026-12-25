@@ -8,6 +8,36 @@ const roles = {owner:'Владелец', admin:'Администратор', mod
 const dates = new Intl.DateTimeFormat('ru-RU', {dateStyle:'medium', timeStyle:'short'});
 const date = seconds => dates.format(new Date(seconds * 1000));
 let user, communities = [], selected, section, revision = 0, registration = false, toastTimer;
+let activeChat = null;
+const chatDrafts = new Map(); // Bounded, memory-only; never localStorage/sessionStorage.
+
+// Keep installation optional. The regular HTTPS interface stays usable if the
+// browser suppresses the installation prompt or disables service workers.
+const installButtons = document.querySelectorAll('.install');
+let installPrompt;
+function setInstallPrompt(event) {
+  installPrompt = event;
+  for (const item of installButtons) item.hidden = !event;
+}
+window.addEventListener('beforeinstallprompt', event => {
+  event.preventDefault();
+  setInstallPrompt(event);
+});
+window.addEventListener('appinstalled', () => setInstallPrompt(null));
+for (const item of installButtons) item.onclick = async () => {
+  const prompt = installPrompt;
+  if (!prompt) return;
+  setInstallPrompt(null);
+  try { await prompt.prompt(); }
+  catch { notify('Не удалось начать установку. Откройте меню браузера.'); }
+};
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register('/sw.js', {scope:'/',updateViaCache:'none'}).catch(() => {});
+}
+window.addEventListener('pageshow', event => {
+  // Do not display a restored authenticated view before checking the session.
+  if (event.persisted) location.reload();
+});
 
 function el(tag, css, ...children) {
   const node = document.createElement(tag);
@@ -44,23 +74,37 @@ function notify(message) {
   toastTimer = setTimeout(() => byId('notice').replaceChildren(), 3500);
 }
 
-async function api(path, body) {
+async function api(path, body, signal) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const timeout = setTimeout(cancel,20000);
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener('abort',cancel,{once:true});
   const options = {credentials:'same-origin', cache:'no-store', mode:'same-origin', redirect:'error',
-    signal:AbortSignal.timeout(20000)};
+    signal:controller.signal};
   if (body) Object.assign(options, {
     method:'POST', headers:{'Content-Type':'application/json', 'X-Takt':'1'}, body:JSON.stringify(body)
   });
-  let response;
-  try { response = await fetch('/api/' + path, options); }
+  let response, data;
+  try {
+    response = await fetch('/api/' + path, options);
+    data = await response.json().catch(() => null);
+  }
   catch {
     throw new Error(body
       ? 'Не удалось подтвердить результат запроса. Проверьте подключение и обновите данные перед повторной попыткой.'
       : 'Сервер не ответил. Проверьте подключение и повторите попытку.');
   }
-  const data = await response.json().catch(() => null);
+  finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort',cancel);
+  }
   if (!response.ok) {
     const error = new Error(data?.message || 'Не удалось выполнить запрос.');
     error.status = response.status;
+    error.code = data?.error;
+    const retry = response.headers.get('Retry-After');
+    if (retry && /^\d+$/.test(retry)) error.retryAfter = Math.min(900,Number(retry));
     throw error;
   }
   if (!data) throw new Error(body
@@ -94,6 +138,8 @@ byId('switch-auth').onclick = () => authMode(!registration);
 
 function signOut(reason = '') {
   revision++;
+  closeChat();
+  chatDrafts.clear();
   clearTimeout(toastTimer);
   user = selected = section = null;
   communities = [];
@@ -328,6 +374,7 @@ const administration = () => user.isOwner && ['users','audit'].includes(section)
 
 async function load(id = selected, tab = section) {
   const ticket = ++revision;
+  closeChat();
   drawer.close();
   selected = id;
   section = tab;
@@ -338,6 +385,9 @@ async function load(id = selected, tab = section) {
     const list = await api('communities');
     if (ticket !== revision) return;
     communities = list.communities;
+    // A removed member must not retain an old in-memory draft on navigation.
+    const memberIds = new Set(communities.filter(c => c.role !== 'admin').map(c => c.id));
+    for (const [key,draft] of chatDrafts) if (!memberIds.has(draft.communityId)) chatDrafts.delete(key);
     if (administration()) {
       const admin = await api('admin');
       if (ticket === revision) renderAdmin(admin);
@@ -375,8 +425,10 @@ function heading(title,subtitle,tabs,render) {
 }
 
 function renderCommunity(c) {
+  closeChat();
   const owner = user.isOwner || c.role === 'owner';
   const manage = owner || c.role === 'moderator';
+  const member = c.members.some(m => m.id === user.id);
   const data = {communityId:c.id};
   const tabs = {channels:'Каналы',members:'Участники'};
   if (manage) tabs.invites = 'Приглашения';
@@ -390,17 +442,21 @@ function renderCommunity(c) {
     const title = el('div','line',el('h2','','Каналы · ' + c.channels.length));
     if (manage) title.append(button('Создать канал',() => promptAction('Новый канал','Создать','channel.create',{...data},
       {field:'Название канала',kind:true}),'primary','plus'));
-    content.append(title,el('p','scope','Здесь можно создавать каналы и управлять их метаданными. Переписка и голосовые комнаты этих сообществ пока не подключены к Takt.'));
+    content.append(title,el('p','scope',member
+      ? 'Откройте текстовый канал для переписки. Голосовые комнаты пока не подключены.'
+      : 'Вы видите метаданные сообщества как владелец Takt. Для чтения и отправки сообщений необходимо состоять в сообществе.'));
     if (!c.channels.length) list.append(empty('В сообществе пока нет каналов.'));
     for (const ch of c.channels) {
       const ids = {...data,channelId:ch.id};
       const voice = ch.kind === 'voice';
-      const item = row(el('span','glyph',icon(voice ? 'sound' : 'hash')),textBlock(ch.name,voice ? 'Голосовой' : 'Текстовый'));
+      const item = row(el('span','glyph',icon(voice ? 'sound' : 'hash')),textBlock(ch.name,voice ? 'Голосовой · пока недоступен' : 'Текстовый'));
+      item.classList.add('channel-row');
+      if (!voice && member) item.append(button('Открыть чат',() => openChat(c,ch),'open-chat','arrow'));
       if (manage) item.append(
         button('Переименовать канал ' + ch.name,() => promptAction('Переименовать канал','Сохранить','channel.rename',{...ids},
           {field:'Название канала',value:ch.name}),'icon-button','edit'),
         button('Удалить канал ' + ch.name,() => promptAction('Удалить канал?','Удалить','channel.delete',ids,
-          {description:'Канал «' + ch.name + '» будет удалён без возможности восстановления.',danger:true}),'icon-button warning','trash'));
+          {description:'Канал «' + ch.name + '» и его история будут удалены без возможности восстановления.',danger:true}),'icon-button warning','trash'));
       list.append(item);
     }
   }
@@ -438,10 +494,302 @@ function renderCommunity(c) {
     list.append(row(textBlock('Название',c.name),button('Изменить',() => promptAction('Переименовать сообщество',
       'Сохранить','community.rename',{...data},{field:'Название сообщества',value:c.name}),'','edit')),
       row(textBlock('Удалить сообщество','Это действие нельзя отменить.'),button('Удалить',() => promptAction('Удалить сообщество?',
-        'Удалить','community.delete',data,{description:'Сообщество «' + c.name + '», все его каналы и приглашения будут удалены.',danger:true}),'warning','trash')));
+        'Удалить','community.delete',data,{description:'Сообщество «' + c.name + '», его каналы, сообщения и приглашения будут удалены.',danger:true}),'warning','trash')));
   }
   content.append(list);
 }
+
+// Account chats are server-stored plaintext (protected in transit by TLS), not
+// the existing E2EE direct relay. Never trust the UI membership check as auth.
+const pollInterval = 5000;
+const minPollInterval = 2000;
+const currentChat = s => activeChat === s && user?.id === s.userId;
+const canPoll = s => currentChat(s) && !s.denied && !document.hidden;
+const chatKey = (c,ch) => `${c.id}:${ch.id}`;
+
+function closeChat() {
+  const s = activeChat;
+  activeChat = null;
+  if (!s) return;
+  content.classList.remove('chat');
+  if (history.state?.taktChat) history.replaceState(null,'');
+  clearTimeout(s.timer);
+  s.controller?.abort();
+  s.log.replaceChildren();
+  s.messages = [];
+  s.nodes.clear();
+}
+
+function getDraft(c,ch) {
+  const key = chatKey(c,ch);
+  let draft = chatDrafts.get(key);
+  if (draft) chatDrafts.delete(key); // Touch LRU on opening.
+  else {
+    if (chatDrafts.size >= 16) {
+      const oldest = [...chatDrafts].find(([,d]) => !d.sending);
+      if (!oldest) return null;
+      chatDrafts.delete(oldest[0]);
+    }
+    draft = {key,communityId:c.id,text:'',attempt:null,blocked:false,sending:false,status:'',error:false};
+  }
+  chatDrafts.set(key,draft);
+  return draft;
+}
+
+function textError(text) {
+  if (!text || !/[^\s\p{Default_Ignorable_Code_Point}\p{M}]/u.test(text)) return 'Введите непустое сообщение.';
+  if (/[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(text)) return 'В сообщении есть недопустимые символы.';
+  if ([...text].length > 500 || new TextEncoder().encode(text).length > 2000) return 'Не более 500 символов и 2000 байт.';
+  return '';
+}
+
+function syncDraft(s) {
+  if (!currentChat(s) || s.denied) return;
+  const d = s.draft;
+  if (s.input.value !== d.text) s.input.value = d.text;
+  const problem = textError(d.text);
+  s.count.textContent = `${[...d.text].length}/500${d.text && problem ? ' · ' + problem : ''}`;
+  s.count.classList.toggle('invalid',Boolean(d.text && problem));
+  s.input.setAttribute('aria-invalid',String(Boolean(d.text && problem)));
+  s.input.disabled = d.sending;
+  s.send.disabled = d.sending || Boolean(problem) || d.blocked;
+  const retry = d.attempt?.text === d.text;
+  s.send.textContent = d.sending ? 'Отправляем…' : retry ? 'Повторить отправку' : 'Отправить';
+  s.sendStatus.textContent = d.status;
+  s.sendStatus.classList.toggle('invalid',d.error);
+  s.form.setAttribute('aria-busy',String(d.sending));
+}
+
+function openChat(c,ch) {
+  if (ch.kind !== 'text' || !c.members.some(m => m.id === user.id)) return;
+  closeChat();
+  const draft = getDraft(c,ch);
+  if (!draft) return notify('Дождитесь завершения предыдущих отправок.');
+  // Android's system Back button returns to the channel list. No chat name,
+  // IDs or message data go into the URL or browser history state.
+  history.pushState({taktChat:true},'');
+  const back = button('К каналам',() => history.back());
+  const refresh = button('Обновить сообщения',() => refreshMessages(s),'icon-button','refresh');
+  const log = el('div','chat-log',empty('Загрузка сообщений…'));
+  log.setAttribute('role','log');
+  log.setAttribute('aria-label','Сообщения канала');
+  log.setAttribute('aria-live','polite');
+  log.setAttribute('aria-relevant','additions');
+  log.tabIndex = 0;
+  const pollStatus = el('p','hint chat-poll-status','Загрузка истории…');
+  pollStatus.setAttribute('role','status');
+  const form = el('form','chat-form');
+  form.method = 'post';
+  const input = el('textarea','');
+  input.id = 'chat-message';
+  input.rows = 2;
+  input.maxLength = 1000; // 500 scalar values can occupy 1000 UTF-16 code units.
+  input.placeholder = 'Напишите сообщение';
+  input.autocomplete = 'off';
+  input.setAttribute('aria-describedby','chat-count chat-send-status');
+  const label = el('label','','Сообщение');
+  label.htmlFor = input.id;
+  const count = el('p','hint');
+  count.id = 'chat-count';
+  const send = el('button','primary','Отправить');
+  send.type = 'submit';
+  const sendStatus = el('p','hint chat-send-status');
+  sendStatus.id = 'chat-send-status';
+  sendStatus.setAttribute('role','status');
+  form.append(label,input,el('div','chat-actions',count,send),sendStatus);
+  const s = {communityId:c.id,channelId:ch.id,userId:user.id,draft,log,pollStatus,form,input,count,send,sendStatus,refresh,
+    messages:[],nodes:new Map(),loaded:false,denied:false,controller:null,lastPoll:0,retryAt:0,failures:0,timer:null};
+  activeChat = s;
+  input.oninput = () => {
+    if (!currentChat(s)) return;
+    draft.text = input.value.replace(/\r\n/g,'\n');
+    if (draft.attempt && draft.attempt.text !== draft.text) {
+      draft.blocked = false;
+      draft.status = 'При изменении текста это будет новое сообщение. Предыдущая отправка могла завершиться.';
+      draft.error = false;
+    }
+    // Preserve caret and Android keyboard composition during input.
+    syncDraft(s);
+  };
+  input.onkeydown = event => {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      if (!send.disabled) form.requestSubmit();
+    }
+  };
+  form.onsubmit = event => { event.preventDefault(); sendMessage(s); };
+  content.classList.add('chat');
+  content.replaceChildren(el('div','line',el('div','',el('small','eyebrow',c.name),el('h1','','# ' + ch.name)),el('div','chat-header-actions',back,refresh)),
+    el('p','scope chat-privacy','TLS защищает передачу. Сервер хранит читаемый текст без сквозного шифрования. Здесь видны последние 50 сообщений.'),
+    log,pollStatus,form);
+  syncDraft(s);
+  if (compact.matches) {
+    window.scrollTo(0,0);
+    content.focus({preventScroll:true});
+  } else input.focus();
+  refreshMessages(s);
+}
+
+window.addEventListener('popstate', () => {
+  if (activeChat) load(activeChat.communityId,'channels');
+});
+
+function validMessage(m) {
+  return m && Number.isSafeInteger(m.id) && m.id > 0 && Number.isSafeInteger(m.senderId) && m.senderId > 0 &&
+    typeof m.username === 'string' && typeof m.text === 'string' && !textError(m.text) &&
+    Number.isSafeInteger(m.createdAt) && m.createdAt >= 0 && m.createdAt < 8640000000000;
+}
+
+function paintMessages(s,messages,forceBottom = false) {
+  if (!currentChat(s) || s.denied) return;
+  const atBottom = !s.loaded || s.log.scrollHeight - s.log.scrollTop - s.log.clientHeight < 50;
+  const anchor = !atBottom && [...s.nodes.values()].find(node => node.getBoundingClientRect().bottom > s.log.getBoundingClientRect().top);
+  const anchorTop = anchor && anchor.getBoundingClientRect().top;
+  const ids = new Set(messages.map(m => m.id));
+  for (const [id,node] of s.nodes) if (!ids.has(id)) { node.remove(); s.nodes.delete(id); }
+  s.log.querySelector('.empty')?.remove();
+  for (const m of messages) {
+    if (s.nodes.has(m.id)) continue;
+    const body = el('p','message-text',m.text);
+    body.dir = 'auto';
+    const time = el('time','message-time',date(m.createdAt));
+    time.dateTime = new Date(m.createdAt * 1000).toISOString();
+    const item = el('article','message',avatar(m.username),el('div','message-content',el('div','message-meta',el('strong','',m.username),time),body));
+    item.dataset.messageId = String(m.id);
+    if (m.senderId === s.userId) item.classList.add('own');
+    const next = [...s.log.children].find(node => Number(node.dataset.messageId) > m.id);
+    s.log.insertBefore(item,next || null);
+    s.nodes.set(m.id,item);
+  }
+  if (!messages.length) s.log.append(empty('Здесь пока нет сообщений. Начните разговор.'));
+  s.messages = messages;
+  s.loaded = true;
+  if (forceBottom || atBottom) s.log.scrollTop = s.log.scrollHeight;
+  else if (anchor?.isConnected) s.log.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+}
+
+function denyChat(s) {
+  if (!currentChat(s)) return;
+  s.denied = true;
+  clearTimeout(s.timer);
+  s.controller?.abort();
+  chatDrafts.delete(s.draft.key);
+  s.draft.text = '';
+  s.draft.attempt = null;
+  s.input.value = '';
+  s.messages = [];
+  s.nodes.clear();
+  s.log.replaceChildren(empty('Канал недоступен или вы больше не состоите в сообществе.'));
+  s.pollStatus.textContent = 'Доступ к сообщениям закрыт.';
+  s.form.hidden = true;
+  s.refresh.disabled = true;
+}
+
+function schedulePoll(s,delay = pollInterval) {
+  clearTimeout(s.timer);
+  if (canPoll(s)) s.timer = setTimeout(() => refreshMessages(s),Math.max(delay,s.retryAt-Date.now(),s.lastPoll+minPollInterval-Date.now()));
+}
+
+async function refreshMessages(s) {
+  if (!canPoll(s) || s.controller) return;
+  if (Date.now() < Math.max(s.retryAt,s.lastPoll+minPollInterval)) return schedulePoll(s,0);
+  clearTimeout(s.timer);
+  const controller = new AbortController();
+  s.controller = controller;
+  s.lastPoll = Date.now();
+  s.refresh.disabled = true;
+  try {
+    const data = await api(`communities/${s.communityId}/channels/${s.channelId}/messages`,null,controller.signal);
+    if (!canPoll(s) || controller.signal.aborted) return;
+    if (!Array.isArray(data.messages) || data.messages.length > 50 || !data.messages.every((m,i,a) => validMessage(m) && (!i || a[i-1].id < m.id))) {
+      throw new Error('Не удалось прочитать историю сообщений.');
+    }
+    paintMessages(s,data.messages);
+    s.failures = 0;
+    s.retryAt = 0;
+    s.pollStatus.textContent = 'История обновляется автоматически.';
+  } catch (e) {
+    if (!currentChat(s) || controller.signal.aborted) return;
+    if (e.status === 401) return signOut('Сеанс завершён. Войдите снова.');
+    if (e.status === 403 || e.status === 404) return denyChat(s);
+    s.failures++;
+    const seconds = e.status === 429 ? Math.max(60,e.retryAfter || 0) : Math.min(30,5 * 2 ** Math.min(3,s.failures-1));
+    s.retryAt = Date.now() + seconds * 1000;
+    s.pollStatus.textContent = `${e.status === 429 ? 'Превышен лимит обновлений.' : 'Не удалось обновить историю.'} ${s.loaded ? 'Показаны ранее загруженные сообщения. ' : ''}Повтор через ${seconds} сек.`;
+  } finally {
+    if (s.controller === controller) s.controller = null;
+    if (currentChat(s) && !s.denied) {
+      s.refresh.disabled = false;
+      schedulePoll(s,controller.signal.aborted ? 0 : pollInterval);
+    }
+  }
+}
+
+async function sendMessage(s) {
+  if (!currentChat(s) || s.denied) return;
+  const d = s.draft;
+  const text = d.text.replace(/\r\n/g,'\n');
+  if (d.sending || d.blocked || textError(text)) return;
+  if (d.attempt?.text !== text) {
+    const nonce = [...crypto.getRandomValues(new Uint8Array(16))].map(n => n.toString(16).padStart(2,'0')).join('');
+    d.attempt = {text,nonce};
+  }
+  const attempt = d.attempt;
+  d.sending = true;
+  d.error = false;
+  d.status = '';
+  syncDraft(s);
+  const stillOwnDraft = () => user?.id === s.userId && chatDrafts.get(d.key) === d;
+  try {
+    const result = await api('action',{action:'message.send',communityId:s.communityId,channelId:s.channelId,text,clientNonce:attempt.nonce});
+    if (!stillOwnDraft()) return;
+    if (result.communityId !== s.communityId || result.channelId !== s.channelId || !validMessage(result.message) || result.message.senderId !== s.userId || result.message.text !== text) throw new Error('Не удалось подтвердить отправку сообщения.');
+    d.text = '';
+    d.attempt = null;
+    d.status = 'Сообщение отправлено.';
+    const visible = activeChat;
+    if (visible?.draft === d && !visible.denied) {
+      const messages = new Map(visible.messages.map(m => [m.id,m]));
+      messages.set(result.message.id,result.message);
+      paintMessages(visible,[...messages.values()].sort((a,b) => a.id-b.id).slice(-50),true);
+      // A GET started before the send may have stale data. Abort it, then refresh.
+      if (visible.controller) visible.controller.abort();
+      else schedulePoll(visible,0);
+    }
+  } catch (e) {
+    if (!stillOwnDraft()) return;
+    if (e.status === 401) return signOut('Сеанс завершён. Войдите снова.');
+    if (e.status === 403 || e.status === 404) {
+      if (activeChat?.draft === d) denyChat(activeChat);
+      else { chatDrafts.delete(d.key); d.text = ''; d.attempt = null; }
+      return;
+    }
+    d.error = true;
+    if (e.status === 409 && ['message_expired','nonce_conflict'].includes(e.code)) {
+      d.blocked = true;
+      d.status = e.code === 'message_expired'
+        ? 'Это сообщение уже было принято, но удалено из ограниченной истории. Повтор заблокирован. Измените текст для нового сообщения.'
+        : 'Конфликт идентификатора отправки. Проверьте историю. Измените текст для нового сообщения.';
+    } else if (e.status === 400 || e.status === 413 || e.status === 415) {
+      d.attempt = null;
+      d.status = e.message;
+    } else if (e.status === 429) {
+      d.status = `Лимит отправки. Повторите тот же текст через ${Math.max(60,e.retryAfter || 0)} сек.`;
+    } else {
+      d.status = `${e.message} Повторите отправку того же текста: идентификатор останется прежним. Сервер мог уже принять сообщение.`;
+    }
+  } finally {
+    d.sending = false;
+    if (activeChat?.draft === d) syncDraft(activeChat);
+  }
+}
+
+document.addEventListener('visibilitychange',() => {
+  const s = activeChat;
+  if (!s || s.denied) return;
+  if (document.hidden) { clearTimeout(s.timer); s.controller?.abort(); }
+  else refreshMessages(s);
+});
 
 const events = {
   'community.create':'Создание сообщества','community.rename':'Переименование сообщества','community.delete':'Удаление сообщества',

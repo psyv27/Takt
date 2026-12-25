@@ -1,0 +1,94 @@
+package app.takt.mobile;
+
+import org.json.JSONObject;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import javax.net.ssl.HttpsURLConnection;
+
+// One instance per origin. Only the single network worker reads/writes its cookie.
+final class Api {
+    final String origin;
+    private String cookie;
+    Api(String origin) { this.origin = Protocol.origin(origin); }
+
+    static final class Failure extends IOException {
+        final int status;
+        final String code;
+        Failure(int status, String code) { this.status = status; this.code = code; }
+    }
+
+    static JSONObject object(Object... pairs) {
+        JSONObject data = new JSONObject();
+        try {
+            for (int i = 0; i < pairs.length; i += 2) data.put((String)pairs[i], pairs[i+1]);
+        } catch (org.json.JSONException ex) { throw new IllegalArgumentException(ex); }
+        return data;
+    }
+
+    JSONObject call(String path, JSONObject body) throws Exception {
+        boolean auth = path.equals("login") || path.equals("register");
+        if (!auth && cookie == null) throw new Failure(401, "session");
+        HttpsURLConnection c = (HttpsURLConnection)new URL(origin + "/api/" + path).openConnection();
+        try {
+            c.setConnectTimeout(6000);
+            c.setReadTimeout(10000);
+            c.setInstanceFollowRedirects(false);
+            c.setUseCaches(false);
+            c.setRequestProperty("Accept", "application/json");
+            if (!auth) c.setRequestProperty("Cookie", cookie);
+            if (body != null) {
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setRequestProperty("Origin", origin);
+                c.setRequestProperty("X-Takt", "1");
+                c.setRequestProperty("Content-Type", "application/json");
+                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > 4096) throw new Failure(413, "large");
+                c.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
+                finally { java.util.Arrays.fill(bytes, (byte)0); }
+            }
+            int status = c.getResponseCode();
+            if (status == 401) cookie = null;
+            if (status != 200 && (status < 400 || status > 599)) throw new IOException();
+            String type = c.getContentType();
+            if (type == null || !type.split(";")[0].trim().equalsIgnoreCase("application/json"))
+                throw new Failure(status, "protocol");
+            ByteArrayOutputStream data = new ByteArrayOutputStream();
+            try (InputStream in = status == 200 ? c.getInputStream() : c.getErrorStream()) {
+                if (in == null) throw new Failure(status,"empty");
+                byte[] buffer = new byte[8192];
+                int n;
+                while ((n = in.read(buffer)) != -1) {
+                    if (data.size() + n > 2 * 1024 * 1024) throw new IOException();
+                    data.write(buffer,0,n);
+                }
+            }
+            JSONObject result = new JSONObject(data.toString("UTF-8"));
+            if (status != 200) throw new Failure(status, result.optString("error"));
+            if (auth) {
+                String header = null;
+                for (Map.Entry<String,List<String>> entry : c.getHeaderFields().entrySet()) {
+                    if (!"Set-Cookie".equalsIgnoreCase(entry.getKey())) continue;
+                    if (header != null || entry.getValue().size() != 1) throw new IOException();
+                    header = entry.getValue().get(0);
+                }
+                JSONObject user = result.getJSONObject("user");
+                if (user.getLong("id") <= 0 || !user.getString("username").equalsIgnoreCase(body.getString("username"))
+                        || (path.equals("register") && user.getBoolean("isOwner"))) throw new IOException();
+                cookie = Protocol.cookie(header);
+            }
+            if (path.equals("logout")) {
+                if (!result.getBoolean("ok")) throw new IOException();
+                cookie = null;
+            }
+            return result;
+        } finally { c.disconnect(); }
+    }
+}

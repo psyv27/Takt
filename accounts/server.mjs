@@ -1,4 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { X509Certificate } from 'node:crypto';
+import { isIPv4 } from 'node:net';
 import { isAbsolute } from 'node:path';
 import { Writable } from 'node:stream';
 import { createInterface } from 'node:readline/promises';
@@ -6,8 +8,34 @@ import { once } from 'node:events';
 import { accountServer, openAccounts } from './service.mjs';
 import { RequestError } from './identity.mjs';
 
-if (process.platform !== 'win32') process.umask(0o077);
-const usage = 'Нужны TAKT_ACCOUNTS_DB и команда init-owner <имя> или serve. Подробности в accounts/README.md.';
+const usage = 'Нужны TAKT_ACCOUNTS_DB и команда init-owner <имя> или serve. Подробности в deploy/ACCOUNTS.md.';
+// No name resolution or wildcard fallback. LAN access needs an explicit
+// single RFC 1918 address and an IP SAN matching that address.
+export function listenConfig(env) {
+  const portText = env.TAKT_ACCOUNTS_PORT ?? '8443';
+  const port = Number(portText);
+  if (!/^[1-9][0-9]{3,4}$/.test(portText) || port < 1024 || port > 65535) {
+    throw new Error('Invalid port');
+  }
+  const lan = env.TAKT_ACCOUNTS_LAN_IPV4;
+  if (lan !== undefined) {
+    if (!isIPv4(lan)) throw new Error('Invalid LAN address');
+    const [a,b] = lan.split('.').map(Number);
+    if (!(a===10 || (a===172 && b>=16 && b<=31) || (a===192 && b===168))) {
+      throw new Error('Invalid LAN address');
+    }
+  }
+  const host = lan ?? '127.0.0.1';
+  return {host,port,origin:'https://' + host + ':' + port};
+}
+
+export function checkCertificate(cert, host) {
+  const leaf = new X509Certificate(cert);
+  const now = Date.now();
+  if (leaf.checkIP(host) !== host || !(leaf.validFromDate.getTime() <= now && now < leaf.validToDate.getTime())) {
+    throw new Error('TLS certificate validity or IP SAN mismatch');
+  }
+}
 async function setup(store, username) {
   if (store.ready()) throw new Error('Already initialized');
   if (!process.stdin.isTTY || !process.stderr.isTTY) throw new Error('Interactive terminal required');
@@ -33,6 +61,7 @@ async function setup(store, username) {
 }
 
 async function main() {
+  if (process.platform !== 'win32') process.umask(0o077);
   const args = process.argv.slice(2);
   const dbPath = process.env.TAKT_ACCOUNTS_DB;
   const initialize = args.length === 2 && args[0] === 'init-owner';
@@ -42,21 +71,22 @@ async function main() {
     process.exitCode=2;
     return;
   }
+  const config = initialize ? null : listenConfig(process.env);
   const store = openAccounts(dbPath);
   let running = false;
   try {
     if (initialize) return await setup(store,args[1]);
-    const port = Number(process.env.TAKT_ACCOUNTS_PORT ?? '8443');
-    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid port');
-    const origin = 'https://127.0.0.1:' + port;
+    const {host, port, origin} = config;
+    const cert = readFileSync(process.env.TAKT_ACCOUNTS_CERT);
+    checkCertificate(cert,host);
     const server = accountServer(store, {
       key:readFileSync(process.env.TAKT_ACCOUNTS_KEY),
-      cert:readFileSync(process.env.TAKT_ACCOUNTS_CERT), origin,
+      cert, origin,
     });
-    server.listen(port,'127.0.0.1');
+    server.listen(port,host);
     await once(server,'listening');
     running = true;
-    console.log('Локальная панель Takt  ' + origin);
+    console.log((host === '127.0.0.1' ? 'Локальная панель Takt  ' : 'Панель Takt в локальной сети  ') + origin);
     const stop = () => {
       server.close(() => store.close());
       server.closeAllConnections();
@@ -66,8 +96,8 @@ async function main() {
   } finally { if (!running) store.close(); }
 }
 
-main().catch(err => {
+if (import.meta.main) main().catch(err => {
   const reason = err instanceof RequestError ? err.message : 'setup';
-  console.error('Takt Accounts — ошибка (' + reason + '). Проверьте путь к базе, наличие владельца, терминал, сертификат и порт.');
+  console.error('Takt Accounts — ошибка (' + reason + '). Проверьте путь к базе, наличие владельца, терминал, IPv4, сертификат с IP SAN и порт.');
   process.exitCode = 1;
 });

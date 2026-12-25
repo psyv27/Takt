@@ -19,6 +19,8 @@ export const sessionLifetime = 12 * 3600;
 const idleLifetime = 30 * 60;
 const actionWindow = 60;
 const actionsPerWindow = 120;
+const messageSendsPerWindow = 30;
+const messageReadsPerWindow = 180;
 const digest = text => createHash('sha256').update(text).digest('hex');
 const hash = promisify(argon2);
 const profile = 'argon2id-v19-m32768-t3-p1';
@@ -78,7 +80,7 @@ const asActor = row => ({ id: row.id, username: row.username, isOwner: Boolean(r
 
 // No public registration can initialize the owner. All instances, including CLI,
 // serialize schema and role decisions with the database's own write lock.
-export function openStore(path, communitySchema, now = () => Math.floor(Date.now() / 1000)) {
+export function openStore(path, communitySchema, messageSchema, now = () => Math.floor(Date.now() / 1000)) {
   const db = new DatabaseSync(path, {
     enableForeignKeyConstraints: true, enableDoubleQuotedStringLiterals: false,
     allowExtension: false, defensive: true, timeout: 3000,
@@ -103,8 +105,14 @@ export function openStore(path, communitySchema, now = () => Math.floor(Date.now
       if (version === 0 && id === 0 && !db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get()) {
         db.exec(schema);
         db.exec(communitySchema);
-        db.exec(`PRAGMA application_id=${applicationId}; PRAGMA user_version=1;`);
-      } else if (version !== 1 || id !== applicationId) {
+        db.exec(messageSchema);
+        db.exec(`PRAGMA application_id=${applicationId}; PRAGMA user_version=2;`);
+      } else if (version === 1 && id === applicationId) {
+        // Additive, transactional migration: do not rewrite users, sessions,
+        // community metadata, invitations or existing audit history.
+        db.exec(messageSchema);
+        db.exec('PRAGMA user_version=2;');
+      } else if (version !== 2 || id !== applicationId) {
         throw new Error('Unsupported account database');
       }
     });
@@ -137,20 +145,20 @@ export function openStore(path, communitySchema, now = () => Math.floor(Date.now
   function consumeBuckets(buckets) {
     const at = now();
     db.prepare('DELETE FROM attempts WHERE expires<=?').run(at);
-    for (const [key, max, seconds] of buckets) {
+    for (const [key, max, seconds, error = 'limited'] of buckets) {
       const row = db.prepare(`INSERT INTO attempts(bucket,expires,hits) VALUES(?,?,1)
         ON CONFLICT(bucket) DO UPDATE SET hits=min(hits+1,?) RETURNING hits`)
         .get(digest(key), at + seconds, max + 1);
-      if (row.hits > max) return false;
+      if (row.hits > max) return error;
     }
-    return true;
+    return null;
   }
   function limit(buckets) {
     // A capacity refusal is not a login attempt. No await occurs between this
     // check and reserving an Argon2 slot on this process's event loop.
     if (busy >= 2) fail(503, 'busy');
-    const allowed = transaction(() => consumeBuckets(buckets));
-    if (!allowed) fail(429, 'limited');
+    const blocked = transaction(() => consumeBuckets(buckets));
+    if (blocked) fail(429, blocked);
   }
   function issue(id, previous) {
     const at = now();
@@ -215,17 +223,26 @@ export function openStore(path, communitySchema, now = () => Math.floor(Date.now
     if (touch && row.last_seen < at) db.prepare('UPDATE sessions SET last_seen=? WHERE token_hash=?').run(at,key);
     return asActor(row);
   }
-  function limitAction(token) {
+  function limitAuthenticated(token, buckets) {
     // Charge authenticated mutation attempts, including rejected actions, in
     // a separate commit so a failed operation cannot roll back its quota.
-    // The mutation then re-authenticates in its own transaction: revocation
-    // between these transactions can never grant access. Reads and logout are
-    // deliberately not throttled by the mutation budget.
-    const allowed = transaction(() => {
+    // The operation then re-authenticates in its own transaction: revocation
+    // between these transactions can never grant access.
+    const blocked = transaction(() => {
       const actor = authenticate(token, false);
-      return consumeBuckets([['action-user:' + actor.id, actionsPerWindow, actionWindow]]);
+      return consumeBuckets(buckets.map(([prefix, ...limits]) => [prefix + actor.id, ...limits]));
     });
-    if (!allowed) fail(429, 'action_limited');
+    if (blocked) fail(429, blocked);
+  }
+  function limitAction(token, message = false) {
+    // Message sends use both the general mutation quota and a lower send
+    // quota. Other reads and logout do not consume either budget.
+    const buckets = [['action-user:', actionsPerWindow, actionWindow, 'action_limited']];
+    if (message) buckets.push(['message-send-user:', messageSendsPerWindow, actionWindow, 'message_limited']);
+    limitAuthenticated(token, buckets);
+  }
+  function limitHistory(token) {
+    limitAuthenticated(token, [['message-read-user:', messageReadsPerWindow, actionWindow, 'history_limited']]);
   }
   function revoke(id) {
     db.prepare('UPDATE users SET generation=generation+1 WHERE id=?').run(id);
@@ -271,7 +288,7 @@ export function openStore(path, communitySchema, now = () => Math.floor(Date.now
     return {ok:true};
   }
   return {
-    db, now, audit, ready, transaction, login, authenticate, limitAction, logout, admin, manage,
+    db, now, audit, ready, transaction, login, authenticate, limitAction, limitHistory, logout, admin, manage,
     initialize: credentials => createAccount(credentials, true),
     register: (credentials, ip, previous) => createAccount(credentials, false, ip, previous),
     close: () => db.close(),

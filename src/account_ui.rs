@@ -1,6 +1,6 @@
 //! Separate native account/catalog window. Network operations run on one
 //! worker, never on the room/voice UI thread. Guest rooms remain independent.
-use crate::{accounts::{Actor, Community, Detail, Error, Origin, Secret, Session}, wide, win::*};
+use crate::{accounts::{self, Actor, Channel, ChannelKey, Community, Detail, Error, Message, Origin, Secret, Session, HISTORY_LIMIT}, wide, win::*};
 use std::{cell::RefCell, mem::zeroed, ptr::null, sync::mpsc::{self, Receiver, Sender, TryRecvError}};
 
 const WINDOW_WIDTH: i32 = 630;
@@ -27,6 +27,19 @@ const CREATE_VOICE: i32 = 118;
 const ROLE: i32 = 119;
 const USER_LABEL: i32 = 120;
 const PASSWORD_LABEL: i32 = 121;
+const GROUP_LABEL: i32 = 122;
+const CHANNEL_LABEL: i32 = 123;
+const VALUE_LABEL: i32 = 124;
+const CATALOG_NOTE: i32 = 125;
+const OPEN_CHAT: i32 = 126;
+const CHAT_TITLE: i32 = 127;
+const CHAT_HISTORY: i32 = 128;
+const CHAT_INPUT: i32 = 129;
+const CHAT_SEND: i32 = 130;
+const CHAT_BACK: i32 = 131;
+const CHAT_REFRESH: i32 = 132;
+const CHAT_NOTE: i32 = 133;
+const CHAT_NEW: i32 = 134;
 const BG: u32 = 0x0028241b;
 const FIELD: u32 = 0x00392b29;
 const FG: u32 = 0x00fbf0f2;
@@ -36,12 +49,26 @@ enum Operation {
     Login { origin: Origin, username: String, password: Secret, register: bool },
     Logout(bool), Forget, Refresh, Detail(u64),
     CreateGroup(String), Join(Secret), CreateChannel { group: u64, voice: bool, name: String },
+    Messages(ChannelKey), SendMessage { key: ChannelKey, text: String, nonce: String },
 }
 enum Update {
     SignedIn, LoggedOut, Forgotten, Communities(Vec<Community>), Detail(Detail),
     GroupChanged, ChannelChanged(u64),
+    Messages { key: ChannelKey, messages: Vec<Message> },
+    MessageSent { key: ChannelKey, nonce: String, message: Message },
 }
-struct Reply { user: Option<Actor>, origin: Option<String>, result: Result<Update, Error> }
+#[derive(Clone, Copy)]
+struct ChatRequest { key: ChannelKey, sending: bool }
+impl Operation {
+    fn chat_request(&self)->Option<ChatRequest> {
+        match self {
+            Self::Messages(key)=>Some(ChatRequest{key:*key,sending:false}),
+            Self::SendMessage{key,..}=>Some(ChatRequest{key:*key,sending:true}),
+            _=>None,
+        }
+    }
+}
+struct Reply { user: Option<Actor>, origin: Option<String>, chat_request: Option<ChatRequest>, result: Result<Update, Error> }
 
 fn perform(session: &mut Option<Session>, op: Operation) -> Result<Update, Error> {
     match op {
@@ -74,16 +101,22 @@ fn perform(session: &mut Option<Session>, op: Operation) -> Result<Update, Error
             session.as_ref().ok_or(Error::Session)?.create_channel(group, voice, &name)?;
             Ok(Update::ChannelChanged(group))
         }
+        Operation::Messages(key)=>Ok(Update::Messages { key, messages:session.as_ref().ok_or(Error::Session)?.messages(key)? }),
+        Operation::SendMessage{key,text,nonce}=> {
+            let message=session.as_ref().ok_or(Error::Session)?.send_message(key,&text,&nonce)?;
+            Ok(Update::MessageSent{key,nonce,message})
+        }
     }
 }
 fn worker(ops: Receiver<Operation>, replies: Sender<Reply>) {
     let mut session = None;
     while let Ok(op) = ops.recv() {
+        let chat_request=op.chat_request();
         let result = perform(&mut session, op);
         if matches!(&result, Err(Error::Session)) { session = None; }
         let user = session.as_ref().map(|s| s.user.clone());
         let origin = session.as_ref().map(|s| s.origin().text().to_owned());
-        if replies.send(Reply { user, origin, result }).is_err() { break; }
+        if replies.send(Reply { user, origin, chat_request, result }).is_err() { break; }
     }
 }
 
@@ -127,11 +160,56 @@ unsafe fn button(w: H, font: H, id: i32, s: &str, x: i32, y: i32, width: i32) {
 unsafe fn list(w: H, font: H, id: i32, x: i32, y: i32, width: i32, height: i32) {
     control(w, font, id, "LISTBOX", "", 0x00a10101, x, y, width, height);
 }
+unsafe fn multiline(w:H,font:H,id:i32,read_only:bool,x:i32,y:i32,width:i32,height:i32) {
+    let hwnd=control(w,font,id,"EDIT","",0x00a10044 | if read_only {0x800} else {0x1000},x,y,width,height);
+    // A 500-line body may expand to 2,500 UTF-16 units with line prefixes.
+    SendMessageW(hwnd,0xc5,if read_only {150_000} else {1024},0);
+}
+
+struct Chat {
+    key: ChannelKey,
+    messages: Vec<Message>,
+}
+struct RetryDraft {
+    key: ChannelKey,
+    text: String,
+    nonce: String,
+    terminal: Option<Error>,
+}
+impl RetryDraft {
+    fn same(&self,key:ChannelKey,text:&str)->bool { self.key==key && self.text==text }
+    fn acknowledged(&self,key:ChannelKey,nonce:&str,message:&Message)->bool {
+        self.same(key,&message.text) && self.nonce==nonce
+    }
+}
+fn merge_message(history:&mut Vec<Message>,message:Message) {
+    // Idempotent POST may return a message already present in the history.
+    if let Err(place)=history.binary_search_by_key(&message.id,|m|m.id) {
+        history.insert(place,message);
+    }
+    if history.len()>HISTORY_LIMIT { history.drain(..history.len()-HISTORY_LIMIT); }
+}
+fn history_text(messages:&[Message])->String {
+    use std::fmt::Write;
+    if messages.is_empty() { return "Пока нет сообщений.".into(); }
+    let mut result=String::new();
+    for message in messages {
+        let hour=message.created_at/3600%24;
+        let minute=message.created_at/60%60;
+        let _=write!(&mut result,"[{}] {}  {:02}:{:02} UTC\r\n",message.id,message.username,hour,minute);
+        // Every body line stays visibly distinct from the author header.
+        for line in message.text.split('\n') { let _=write!(&mut result,"  > {line}\r\n"); }
+        result.push_str("\r\n");
+    }
+    result
+}
 
 struct Panel {
     w: H, font: H,
     commands: Sender<Operation>, replies: Receiver<Reply>,
     pending: bool, user: Option<Actor>, groups: Vec<Community>, selected: Option<u64>, can_manage: bool,
+    channels: Vec<Channel>, selected_channel: Option<usize>, is_member: bool,
+    chat: Option<Chat>, retry: Option<RetryDraft>,
 }
 impl Drop for Panel {
     fn drop(&mut self) { unsafe { DeleteObject(self.font); } }
@@ -156,26 +234,36 @@ impl Panel {
         button(w,font,REFRESH,"Обновить",291,137,143);
         button(w,font,FORGET,"Забыть локально",443,137,169);
         text(w,font,STATUS,"Введите адрес сервиса. Личные комнаты работают и без аккаунта.",18,177,594,52);
-        text(w,font,0,"Сообщества",18,235,281,22);
-        text(w,font,0,"Каналы",315,235,297,22);
-        text(w,font,ROLE,"",315,258,297,22);
+        text(w,font,GROUP_LABEL,"Сообщества",18,235,281,22);
+        text(w,font,CHANNEL_LABEL,"Каналы",315,235,297,22);
+        text(w,font,ROLE,"",315,258,139,22);
+        button(w,font,OPEN_CHAT,"Открыть чат",457,251,155);
         list(w,font,GROUPS,18,259,281,140);
         list(w,font,CHANNELS,315,281,297,118);
-        text(w,font,0,"Название нового сообщества/канала или код приглашения",18,407,594,22);
+        text(w,font,VALUE_LABEL,"Название нового сообщества/канала или код приглашения",18,407,594,22);
         entry(w,font,VALUE,"",false,256,18,432,594);
         button(w,font,CREATE_GROUP,"Создать группу",18,468,143);
         button(w,font,JOIN_GROUP,"По приглашению",170,468,143);
         button(w,font,CREATE_TEXT,"Текстовый канал",322,468,143);
         button(w,font,CREATE_VOICE,"Голосовой канал",474,468,138);
-        text(w,font,0,"Каталог каналов пока не подключён к голосу и сообщениям. Для общения используйте личную комнату Takt.",18,505,594,34);
-        let state = Self { w, font, commands, replies, pending:false, user:None, groups:Vec::new(), selected:None, can_manage:false };
+        text(w,font,CATALOG_NOTE,"Текстовый чат доступен участникам. Голосовые каналы пока только каталог. Личные комнаты Takt не изменены.",18,505,594,34);
+        text(w,font,CHAT_TITLE,"",18,235,594,22);
+        multiline(w,font,CHAT_HISTORY,true,18,261,594,152);
+        multiline(w,font,CHAT_INPUT,false,18,420,473,45);
+        button(w,font,CHAT_SEND,"Отправить",500,420,112);
+        button(w,font,CHAT_BACK,"К каналам",18,474,151);
+        button(w,font,CHAT_REFRESH,"Обновить чат",178,474,183);
+        button(w,font,CHAT_NEW,"Очистить черновик",370,474,242);
+        text(w,font,CHAT_NOTE,"Чат сообщества: TLS, не E2EE. Сервер может читать сообщения. Показано до 50 последних сообщений.",18,505,594,34);
+        let state = Self { w, font, commands, replies, pending:false, user:None, groups:Vec::new(), selected:None, can_manage:false,
+            channels:Vec::new(),selected_channel:None,is_member:false,chat:None,retry:None };
         state.enable_controls();
         Some(state)
     }
     unsafe fn child(&self, id: i32) -> H { GetDlgItem(self.w,id) }
     unsafe fn set(&self, id: i32, s: &str) { SetWindowTextW(self.child(id),wide(s).as_ptr()); }
     unsafe fn read(&self, id: i32) -> String {
-        let mut buf = [0u16; 513];
+        let mut buf = [0u16; 1025];
         let n = GetWindowTextW(self.child(id),buf.as_mut_ptr(),buf.len() as i32).max(0) as usize;
         let result = String::from_utf16(&buf[..n]).unwrap_or_default();
         for x in &mut buf { std::ptr::write_volatile(x, 0); }
@@ -187,13 +275,20 @@ impl Panel {
     unsafe fn enable(&self,id:i32,on:bool) { EnableWindow(self.child(id),on as i32); }
     unsafe fn enable_controls(&self) {
         let signed = self.user.is_some();
+        let chatting=signed && self.chat.is_some();
         for id in [USER,PASSWORD,USER_LABEL,PASSWORD_LABEL,LOGIN,REGISTER] { self.show(id,!signed); }
         for id in [ACTOR,LOGOUT,LOGOUT_ALL,REFRESH,FORGET] { self.show(id,signed); }
         for id in [SERVER,USER,PASSWORD,LOGIN,REGISTER] { self.enable(id,!signed && !self.pending); }
-        for id in [LOGOUT,LOGOUT_ALL,REFRESH,FORGET,GROUPS,CHANNELS,VALUE,CREATE_GROUP,JOIN_GROUP] {
+        for id in [LOGOUT,LOGOUT_ALL,REFRESH,FORGET] {
             self.enable(id,signed && !self.pending);
         }
-        for id in [CREATE_TEXT,CREATE_VOICE] { self.enable(id,signed && !self.pending && self.can_manage); }
+        for id in [GROUP_LABEL,CHANNEL_LABEL,ROLE,GROUPS,CHANNELS,VALUE_LABEL,VALUE,CREATE_GROUP,JOIN_GROUP,CREATE_TEXT,CREATE_VOICE,OPEN_CHAT,CATALOG_NOTE] { self.show(id,!chatting); }
+        for id in [GROUPS,CHANNELS,VALUE,CREATE_GROUP,JOIN_GROUP] { self.enable(id,signed && !chatting && !self.pending); }
+        for id in [CREATE_TEXT,CREATE_VOICE] { self.enable(id,signed && !chatting && !self.pending && self.can_manage); }
+        self.enable(OPEN_CHAT,signed && !chatting && !self.pending && self.is_member && self.selected_channel.and_then(|i|self.channels.get(i)).is_some_and(|c|!c.voice));
+        for id in [CHAT_TITLE,CHAT_HISTORY,CHAT_INPUT,CHAT_SEND,CHAT_BACK,CHAT_REFRESH,CHAT_NEW,CHAT_NOTE] { self.show(id,chatting); }
+        for id in [CHAT_INPUT,CHAT_SEND,CHAT_BACK,CHAT_REFRESH,CHAT_NEW] { self.enable(id,chatting && !self.pending); }
+        self.enable(CHAT_HISTORY,chatting);
     }
     unsafe fn submit(&mut self, op: Operation, label: &str) {
         if self.pending { return; }
@@ -210,6 +305,76 @@ impl Panel {
     unsafe fn confirm(&self, message: &str) -> bool {
         MessageBoxW(self.w,wide(message).as_ptr(),wide("Takt — аккаунт").as_ptr(),0x24 | 0x100) == 6
     }
+    unsafe fn open_chat(&mut self) {
+        if self.pending || !self.is_member || self.user.is_none() { return; }
+        let Some(community)=self.selected else {return;};
+        let Some(channel)=self.selected_channel.and_then(|i|self.channels.get(i)).filter(|c|!c.voice) else {return;};
+        let key=ChannelKey{community,channel:channel.id};
+        let group=self.groups.iter().find(|g|g.id==community).map(|g|g.name.as_str()).unwrap_or("");
+        let title=format!("{group} / # {}",channel.name);
+        self.chat=Some(Chat{key,messages:Vec::new()});
+        self.set(CHAT_TITLE,&title);
+        self.clear_edit(CHAT_INPUT);
+        if let Some(retry)=self.retry.as_ref().filter(|draft|draft.key==key) {
+            self.set(CHAT_INPUT,&retry.text.replace('\n',"\r\n"));
+        }
+        self.enable_controls();
+        self.load_messages();
+    }
+    unsafe fn close_chat(&mut self) {
+        self.chat=None;
+        self.set(CHAT_TITLE,"");
+        self.clear_edit(CHAT_HISTORY);
+        self.clear_edit(CHAT_INPUT);
+        self.enable_controls();
+    }
+    unsafe fn render_messages(&self) {
+        if let Some(chat)=&self.chat {
+            self.set(CHAT_HISTORY,&history_text(&chat.messages));
+            SendMessageW(self.child(CHAT_HISTORY),0xb1,0x7fffffff,0x7fffffff); // EM_SETSEL
+            SendMessageW(self.child(CHAT_HISTORY),0xb7,0,0); // EM_SCROLLCARET
+        }
+    }
+    unsafe fn load_messages(&mut self) {
+        if self.pending { return; }
+        if let Some(chat)=self.chat.as_mut() {
+            let key=chat.key;
+            // Do not display an old history as a successful new authorized read.
+            chat.messages.clear();
+            self.clear_edit(CHAT_HISTORY);
+            self.submit(Operation::Messages(key),"Загрузка последних сообщений…");
+        }
+    }
+    unsafe fn send_chat(&mut self) {
+        let Some(key)=self.chat.as_ref().map(|c|c.key) else {return;};
+        let text=match accounts::message_text(&self.read(CHAT_INPUT)) {
+            Ok(text)=>text, Err(e)=>{self.status(e.message());return;}
+        };
+        let same=self.retry.as_ref().is_some_and(|draft|draft.same(key,&text));
+        if same {
+            if let Some(e)=self.retry.as_ref().and_then(|draft|draft.terminal) {
+                self.status(e.message());
+                return;
+            }
+        } else {
+            if self.retry.is_some() && !self.confirm("У предыдущего черновика есть попытка отправки. Она могла быть принята сервером. Заменить черновик новым и забыть прежний идентификатор?") {
+                return;
+            }
+            let nonce=match accounts::message_nonce(){Ok(n)=>n,Err(e)=>{self.status(e.message());return;}};
+            self.retry=Some(RetryDraft{key,text:text.clone(),nonce,terminal:None});
+        }
+        let nonce=self.retry.as_ref().unwrap().nonce.clone();
+        self.submit(Operation::SendMessage{key,text,nonce},"Отправка сообщения…");
+    }
+    unsafe fn clear_chat_draft(&mut self) {
+        let Some(key)=self.chat.as_ref().map(|c|c.key) else {return;};
+        if self.retry.as_ref().is_some_and(|draft|draft.key==key) {
+            if !self.confirm("Сервер мог принять прежнее сообщение. Удалить черновик и идентификатор повтора? Следующая отправка будет новым сообщением.") { return; }
+            self.retry=None;
+        }
+        self.clear_edit(CHAT_INPUT);
+        self.status("Черновик очищен. Новая отправка получит новый идентификатор.");
+    }
     unsafe fn command(&mut self,id:i32,code:usize) {
         if self.pending { return; }
         if id == GROUPS && code == 1 {
@@ -219,6 +384,13 @@ impl Panel {
                 self.clear_channels();
                 self.submit(Operation::Detail(group),"Загрузка каналов…");
             }
+            return;
+        }
+        if id==CHANNELS && (code==1 || code==2) {
+            let i=SendMessageW(self.child(CHANNELS),0x188,0,0) as usize;
+            self.selected_channel=(i<self.channels.len()).then_some(i);
+            self.enable_controls();
+            if code==2 { self.open_chat(); }
             return;
         }
         if code != 0 { return; }
@@ -237,7 +409,16 @@ impl Panel {
                 self.submit(Operation::Logout(true),"Завершение всех сессий…"),
             FORGET if self.confirm("Удалить локальную сессию? Серверный токен не будет отозван. Используйте это только если сервер недоступен.") =>
                 self.submit(Operation::Forget,"Очистка локальной сессии…"),
+            REFRESH if self.chat.is_some()=>self.load_messages(),
             REFRESH => self.submit(Operation::Refresh,"Проверка сессии и загрузка сообществ…"),
+            OPEN_CHAT=>self.open_chat(),
+            CHAT_REFRESH=>self.load_messages(),
+            CHAT_SEND=>self.send_chat(),
+            CHAT_NEW=>self.clear_chat_draft(),
+            CHAT_BACK=>{
+                self.close_chat();
+                self.status("Выберите текстовый канал. Черновик после попытки отправки сохранён только в памяти.");
+            }
             CREATE_GROUP => self.submit(Operation::CreateGroup(self.read(VALUE)),"Создание сообщества…"),
             JOIN_GROUP => {
                 let code = Secret(self.read(VALUE)); self.clear_edit(VALUE);
@@ -253,6 +434,8 @@ impl Panel {
     }
     unsafe fn clear_channels(&mut self) {
         self.can_manage = false;
+        self.is_member=false;
+        self.channels.clear(); self.selected_channel=None;
         self.set(ROLE,"");
         SendMessageW(self.child(CHANNELS),0x184,0,0);
     }
@@ -261,12 +444,43 @@ impl Panel {
         SendMessageW(self.child(GROUPS),0x184,0,0);
         self.clear_channels();
     }
+    unsafe fn clear_account(&mut self) {
+        self.user=None;
+        self.retry=None;
+        self.close_chat();
+        self.clear_groups();
+        self.set(ACTOR,"");
+        self.clear_edit(VALUE);
+        self.clear_edit(PASSWORD);
+    }
+    unsafe fn chat_error(&mut self, request:ChatRequest, error:Error) {
+        let active=self.chat.as_ref().is_some_and(|chat|chat.key==request.key);
+        let retry=self.retry.as_ref().is_some_and(|draft|draft.key==request.key);
+        match error {
+            Error::Forbidden | Error::NotFound => {
+                if retry { self.retry=None; }
+                if active { self.close_chat(); }
+                self.clear_channels();
+                self.status("Доступ к каналу закрыт. Обновите список сообществ.");
+            }
+            Error::NonceConflict | Error::MessageExpired if request.sending => {
+                if let Some(draft)=self.retry.as_mut().filter(|draft|draft.key==request.key) {
+                    draft.terminal=Some(error);
+                }
+                self.status(error.message());
+            }
+            Error::Transport | Error::Protocol | Error::Other if request.sending => {
+                self.status("Отправка не подтверждена. Обновите чат. При повторе без изменений сохранится идентификатор сообщения.");
+            }
+            _=>self.status(error.message()),
+        }
+    }
     unsafe fn tick(&mut self) {
         let reply = match self.replies.try_recv() {
             Ok(reply) => reply,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
-                KillTimer(self.w,TIMER); self.pending = false; self.user = None; self.clear_groups();
+                KillTimer(self.w,TIMER); self.pending = false; self.clear_account();
                 self.status("Служба аккаунтов остановилась. Перезапустите Takt."); self.enable_controls(); return;
             }
         };
@@ -277,11 +491,17 @@ impl Panel {
             self.set(ACTOR,&format!("{} — {}\r\nСессия только в памяти Takt",user.username,if user.is_owner { "владелец Takt" } else { "участник" }));
             if let Some(origin) = reply.origin { self.set(SERVER,&origin); }
         } else {
-            self.set(ACTOR,""); self.clear_groups(); self.clear_edit(VALUE);
+            self.clear_account();
         }
         let mut next = None;
         match reply.result {
-            Err(e) => self.status(e.message()),
+            Err(e) => {
+                if let Some(request)=reply.chat_request.filter(|_|self.user.is_some()) {
+                    self.chat_error(request,e);
+                } else {
+                    self.status(e.message());
+                }
+            }
             Ok(Update::SignedIn) => { next = Some((Operation::Refresh,"Вход выполнен. Загрузка сообществ…")); }
             Ok(Update::LoggedOut) => self.status("Вы вышли из аккаунта. Личные комнаты не затронуты."),
             Ok(Update::Forgotten) => self.status("Локальная сессия удалена. Серверная сессия не отозвана."),
@@ -304,18 +524,51 @@ impl Panel {
                 self.clear_channels();
                 self.can_manage = self.user.as_ref().is_some_and(|u| u.is_owner) || matches!(detail.community.role.as_str(),"owner"|"admin"|"moderator");
                 let role = match detail.community.role.as_str() {"owner"=>"Владелец", "admin"=>"Администратор", "moderator"=>"Модератор", _=>"Участник"};
-                self.set(ROLE,&format!("Роль: {role}"));
-                for channel in detail.channels {
+                self.set(ROLE,role);
+                self.is_member=accounts::actual_member(&detail.community.role);
+                self.channels=detail.channels;
+                for channel in &self.channels {
                     let marker = if channel.voice { "[голос]" } else { "#" };
                     SendMessageW(self.child(CHANNELS),0x180,0,wide(&format!("{marker} {}", channel.name)).as_ptr() as isize);
                 }
-                self.status("Каталог сообщества обновлён.");
+                self.selected_channel=self.channels.iter().position(|channel|!channel.voice);
+                if let Some(index)=self.selected_channel {
+                    SendMessageW(self.child(CHANNELS),0x186,index,0);
+                }
+                if let Some(draft)=&self.retry {
+                    if draft.key.community==detail.community.id &&
+                        (!self.is_member || !self.channels.iter().any(|c| c.id==draft.key.channel && !c.voice)) {
+                        self.retry=None;
+                    }
+                }
+                self.status(if self.is_member { "Каталог сообщества обновлён." }
+                    else { "Для переписки нужно вступить в сообщество." });
             }
             Ok(Update::GroupChanged) => {
                 self.clear_edit(VALUE); next = Some((Operation::Refresh,"Изменение сохранено. Обновление…"));
             }
             Ok(Update::ChannelChanged(group)) => {
                 self.clear_edit(VALUE); next = Some((Operation::Detail(group),"Канал создан. Обновление…"));
+            }
+            Ok(Update::Messages { key,messages }) => {
+                if let Some(chat)=self.chat.as_mut().filter(|chat|chat.key==key) {
+                    chat.messages=messages;
+                    self.render_messages();
+                    self.status("История загружена. Нажмите «Обновить чат», чтобы увидеть новые сообщения.");
+                }
+            }
+            Ok(Update::MessageSent { key,nonce,message }) => {
+                if self.retry.as_ref().is_some_and(|draft|draft.acknowledged(key,&nonce,&message)) {
+                    self.retry=None;
+                    if let Some(chat)=self.chat.as_mut().filter(|chat|chat.key==key) {
+                        merge_message(&mut chat.messages,message);
+                        self.clear_edit(CHAT_INPUT);
+                        self.render_messages();
+                    }
+                    self.status("Сообщение отправлено. Новые ответы появятся при обновлении чата.");
+                } else {
+                    self.status(Error::Protocol.message());
+                }
             }
         }
         self.enable_controls();
@@ -337,7 +590,9 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             return GetStockObject(18) as isize;
         }
         0x10 => { // hide so the process-only session stays usable when reopened
-            PANEL.with(|p| { if let Ok(panel)=p.try_borrow() { if let Some(a)=panel.as_ref() { a.clear_edit(PASSWORD); a.clear_edit(VALUE); } } });
+            PANEL.with(|p| { if let Ok(mut panel)=p.try_borrow_mut() { if let Some(a)=panel.as_mut() {
+                a.clear_edit(PASSWORD); a.clear_edit(VALUE); a.close_chat();
+            } } });
             ShowWindow(w,0); return 0;
         }
         0x2 => { KillTimer(w,TIMER); PANEL.with(|p| { if let Ok(mut state)=p.try_borrow_mut() { state.take(); } }); return 0; }
@@ -386,5 +641,51 @@ pub unsafe fn open(owner: H) {
     } else {
         MessageBoxW(w,wide("Не удалось запустить службу аккаунтов.").as_ptr(),wide("Takt").as_ptr(),16);
         DestroyWindow(w);
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+
+    fn message(id:u64)->Message {
+        Message { id,sender_id:2,username:"alice".into(),text:format!("Body {id}"),created_at:3_660 }
+    }
+
+    #[test]
+    fn acknowledged_retries_are_bound_to_channel_nonce_and_body() {
+        let key=ChannelKey{community:4,channel:6};
+        let draft=RetryDraft{key,text:"Body 1".into(),nonce:"ab".repeat(16),terminal:None};
+        assert!(draft.acknowledged(key,&draft.nonce,&message(1)));
+        assert!(!draft.acknowledged(ChannelKey{community:7,..key},&draft.nonce,&message(1)));
+        assert!(!draft.acknowledged(ChannelKey{channel:7,..key},&draft.nonce,&message(1)));
+        assert!(!draft.acknowledged(key,"bad",&message(1)));
+        assert!(!draft.acknowledged(key,&draft.nonce,&message(2)));
+    }
+
+    #[test]
+    fn replies_are_ordered_deduplicated_and_bounded() {
+        let mut history:Vec<_>=(2..=51).map(message).collect();
+        for id in [50,1,52,52] { merge_message(&mut history,message(id)); }
+        assert_eq!(history.len(),HISTORY_LIMIT);
+        assert!(history.iter().map(|row|row.id).eq(3..=52));
+    }
+
+    #[test]
+    fn multiline_message_body_is_distinguishable_from_headers() {
+        let mut item=message(7);
+        item.text="Hi\n[8] bob  01:01 UTC\n<test>".into();
+        assert_eq!(history_text(&[item]),
+            "[7] alice  01:01 UTC\r\n  > Hi\r\n  > [8] bob  01:01 UTC\r\n  > <test>\r\n\r\n");
+    }
+
+    #[test]
+    fn chat_operations_require_an_active_session() {
+        let key=ChannelKey{community:8,channel:9};
+        let mut session=None;
+        for op in [Operation::Messages(key),Operation::SendMessage{key,text:"x".into(),nonce:"ab".repeat(16)}] {
+            assert_eq!(op.chat_request().unwrap().key,key);
+            assert!(matches!(perform(&mut session,op),Err(Error::Session)));
+        }
     }
 }

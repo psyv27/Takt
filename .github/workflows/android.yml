@@ -1,0 +1,37 @@
+name: Takt Android debug
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Install Android SDK components
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Test and build
+        working-directory: android
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+      - name: Check debug signature and checksum
+        working-directory: android/app/build/outputs/apk/debug
+        run: |
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify app-debug.apk
+          mv app-debug.apk Takt-debug.apk
+          sha256sum Takt-debug.apk > Takt-debug.apk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Takt-Android-debug
+          path: android/app/build/outputs/apk/debug/Takt-debug.apk*
+          if-no-files-found: error
+          retention-days: 7

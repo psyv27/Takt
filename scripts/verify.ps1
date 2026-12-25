@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [string]$NodePath,
+    [string]$CargoPath,
     [switch]$RequireClientBuild
 )
 
@@ -9,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 # Keep native exit-code handling consistent on Windows PowerShell and pwsh.
 $PSNativeCommandUseErrorActionPreference = $false
 $root = Split-Path -Parent $PSScriptRoot
+$originalPath = $env:PATH
 
 function Find-TestNode {
     $paths = if ($NodePath) { @($NodePath) } else {
@@ -41,7 +43,18 @@ try {
     & $node --test @tests
     if ($LASTEXITCODE -ne 0) { throw 'Accounts tests failed' }
 
-    $cargo = Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue
+    # Portable toolchains can be selected explicitly; no permanent PATH edits
+    # or downloading/installing tools in this verification script.
+    $cargo = if ($CargoPath) {
+        $path = Get-Item -LiteralPath $CargoPath
+        if ($path -isnot [IO.FileInfo] -or $path.Extension -ne '.exe') {
+            throw 'CargoPath must identify an existing Windows cargo.exe.'
+        }
+        $env:PATH = $path.DirectoryName + [IO.Path]::PathSeparator + $originalPath
+        $path.FullName
+    } else {
+        (Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue).Source
+    }
     if (!$cargo) {
         $message = 'Rust client/relay NOT VERIFIED: cargo is unavailable. No executable was built.'
         if ($RequireClientBuild) { throw $message }
@@ -49,11 +62,14 @@ try {
         return
     }
     Write-Host 'Rust client and relay (using the existing dependency cache only)'
-    & $cargo.Source test --release --offline --locked -- --nocapture
+    & $cargo --version
+    if ($LASTEXITCODE -ne 0) { throw 'Cargo toolchain cannot start' }
+    & $cargo test --release --offline --locked -- --nocapture
     if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed' }
-    & $cargo.Source build --release --offline --locked --bins
+    & $cargo build --release --offline --locked --bins
     if ($LASTEXITCODE -ne 0) { throw 'Rust build failed' }
     Write-Host 'Standard Rust tests and release build passed. Ignored/hardware tests remain separate.'
 } finally {
+    $env:PATH = $originalPath
     Pop-Location
 }

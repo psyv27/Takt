@@ -60,13 +60,19 @@ Assert-PlainPath $out $root
 $allow = @(
     'accounts/communities.mjs',
     'accounts/identity.mjs',
+    'accounts/messages.mjs',
     'accounts/package.json',
     'accounts/public/app.js',
     'accounts/public/index.html',
+    'accounts/public/manifest.webmanifest',
     'accounts/public/style.css',
+    'accounts/public/sw.js',
+    'accounts/public/takt-192.png',
+    'accounts/public/takt-512.png',
     'accounts/server.mjs',
     'accounts/service.mjs',
     'deploy/ACCOUNTS.md',
+    'deploy/ANDROID.md',
     'deploy/backup-accounts.sh',
     'deploy/takt-accounts.service'
 )

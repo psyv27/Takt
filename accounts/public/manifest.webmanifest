@@ -1,0 +1,17 @@
+{
+  "id": "/",
+  "name": "Takt · Сообщества",
+  "short_name": "Takt",
+  "description": "Текстовые каналы, сообщества и приглашения Takt.",
+  "lang": "ru",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#17191e",
+  "theme_color": "#111318",
+  "icons": [
+    {"src": "/takt-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/takt-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/takt-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}

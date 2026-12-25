@@ -2,9 +2,14 @@ import { createServer } from 'node:https';
 import { readFileSync } from 'node:fs';
 import { openStore, fail, fields, RequestError, sessionLifetime } from './identity.mjs';
 import { communitySchema, communities } from './communities.mjs';
+import { messageSchema, textMessages } from './messages.mjs';
 
-export const openAccounts = (path, now) => openStore(path, communitySchema, now);
+export const openAccounts = (path, now) => openStore(path, communitySchema, messageSchema, now);
 const messages = {
+  message_limited: 'Слишком много отправок. Повторите через минуту.',
+  history_limited: 'Слишком много запросов истории. Повторите через минуту.',
+  nonce_conflict: 'Повторная отправка содержит другой текст.',
+  message_expired: 'Сообщение было отправлено ранее, но уже удалено из ограниченной истории.',
   owner_setup: 'Сначала необходимо настроить владельца сервера.',
   action_limited: 'Слишком много действий. Повторите через минуту.',
   invalid_request: 'Проверьте данные запроса.',
@@ -27,6 +32,10 @@ const assets = new Map([
   ['/', ['index.html','text/html']],
   ['/style.css', ['style.css','text/css']],
   ['/app.js', ['app.js','text/javascript']],
+  ['/sw.js', ['sw.js','text/javascript']],
+  ['/manifest.webmanifest', ['manifest.webmanifest','application/manifest+json']],
+  ['/takt-192.png', ['takt-192.png','image/png']],
+  ['/takt-512.png', ['takt-512.png','image/png']],
 ]);
 const cookieName = '__Host-takt';
 function cookie(req) {
@@ -66,13 +75,14 @@ export function accountServer(store, {key, cert, origin}) {
   const url = new URL(origin);
   if (url.protocol !== 'https:' || url.origin !== origin) throw new Error('Invalid HTTPS origin');
   const groups = communities(store.db, {fail, audit:store.audit, now:store.now});
+  const chat = textMessages(store.db, {fail, now:store.now});
   const server = createServer({
     key, cert, minVersion:'TLSv1.3', maxHeaderSize: 8192, handshakeTimeout: 5000,
     headersTimeout: 8000, requestTimeout: 12000, connectionsCheckingInterval: 2000,
     keepAliveTimeout: 3000, requireHostHeader: true,
   }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     res.setHeader('Referrer-Policy','no-referrer');
     res.setHeader('X-Content-Type-Options','nosniff');
     res.setHeader('Cross-Origin-Resource-Policy','same-origin');
@@ -85,7 +95,7 @@ export function accountServer(store, {key, cert, origin}) {
       if (req.method === 'GET' && assets.has(req.url)) {
         const [file, mime] = assets.get(req.url);
         const bytes = readFileSync(new URL('public/' + file, import.meta.url));
-        res.writeHead(200, {'Content-Type':mime + '; charset=utf-8'});
+        res.writeHead(200, {'Content-Type':mime === 'image/png' ? mime : mime + '; charset=utf-8'});
         return res.end(bytes);
       }
       if (!req.url.startsWith('/api/') || req.url.includes('?')) fail(404, 'not_found');
@@ -106,13 +116,18 @@ export function accountServer(store, {key, cert, origin}) {
         return json(res,200,{user:session.user});
       }
 
-      if (post && req.url === '/api/action') store.limitAction(token);
+      const history = !post && /^\/api\/communities\/([1-9][0-9]{0,15})\/channels\/([1-9][0-9]{0,15})\/messages$/.exec(req.url);
+      if (post && req.url === '/api/action') store.limitAction(token, data.action === 'message.send');
+      if (history) store.limitHistory(token);
       const result = store.transaction(() => {
-        const actor = store.authenticate(token);
+        // Automatic foreground polling is not interaction. Keep the idle
+        // deadline tied to sign-in, navigation and explicit user actions.
+        const actor = store.authenticate(token, !history);
         if (!post) {
           if (req.url === '/api/me') return {user: actor};
           if (req.url === '/api/admin') return store.admin(actor);
           if (req.url === '/api/communities') return {communities:groups.list(actor)};
+          if (history) return chat.history(actor, Number(history[1]), Number(history[2]));
           const match = /^\/api\/communities\/([1-9][0-9]{0,15})$/.exec(req.url);
           if (match) return groups.detail(actor, Number(match[1]));
         } else if (req.url === '/api/logout' || req.url === '/api/logout-all') {
@@ -122,6 +137,7 @@ export function accountServer(store, {key, cert, origin}) {
         } else if (req.url === '/api/action') {
           const {action, ...params} = data;
           if (typeof action !== 'string') fail(400, 'invalid_request');
+          if (action === 'message.send') return chat.send(actor, params);
           if (action.startsWith('user.')) return store.manage(actor, action, params, groups);
           return groups.perform(actor, action, params);
         }
@@ -136,7 +152,7 @@ export function accountServer(store, {key, cert, origin}) {
       const code = known ? err.message : 'internal';
       if (!req.complete) res.setHeader('Connection','close');
       if (code === 'limited') res.setHeader('Retry-After','900');
-      if (code === 'action_limited') res.setHeader('Retry-After','60');
+      if (['action_limited','message_limited','history_limited'].includes(code)) res.setHeader('Retry-After','60');
       json(res, known ? err.status : 500, {error:code,message:messages[code]});
     }
   });

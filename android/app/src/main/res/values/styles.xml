@@ -1,0 +1,10 @@
+<resources>
+    <style name="TaktTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#72E4C2</item>
+        <item name="android:windowBackground">#11191C</item>
+        <item name="android:navigationBarColor">#11191C</item>
+        <item name="android:statusBarColor">#11191C</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

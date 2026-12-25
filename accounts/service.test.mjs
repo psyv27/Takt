@@ -152,3 +152,124 @@ test('failed authenticated mutation attempts consume quota; reads and logout sta
   await call('/api/logout',{cookie:member.cookie,body:{}});
   await call('/api/me',{cookie:member.cookie,expected:401});
 });
+
+test('HTTPS text chat is member-only, channel-scoped, idempotent and immediately revocable', async t=>{
+  const {call,act,owner,store}=await start(t);
+  const root=await call('/api/login',{body:owner});
+  const a=await call('/api/register',{body:credentials('creator')});
+  const guest=credentials('guest');
+  const b=await call('/api/register',{body:guest});
+  const {communityId}=await act(a.cookie,'community.create',{name:'chat'});
+  const other=(await act(a.cookie,'community.create',{name:'other'})).communityId;
+  const details=(await call('/api/communities/'+communityId,{cookie:a.cookie})).data;
+  const channelId=details.channels.find(c=>c.kind==='text').id;
+  const voice=details.channels.find(c=>c.kind==='voice').id;
+  const otherChannel=(await call('/api/communities/'+other,{cookie:a.cookie})).data.channels.find(c=>c.kind==='text').id;
+  const route=(group=communityId,channel=channelId)=>`/api/communities/${group}/channels/${channel}/messages`;
+  const clientNonce=randomBytes(16).toString('hex');
+  const text='  привет 🌍 e\u0301\r\nline\ttext  ';
+  const payload={communityId,channelId,text,clientNonce};
+  const send=(cookie,body=payload,expected)=>act(cookie,'message.send',body,expected);
+
+  await call(route(),{expected:401});
+  await send(undefined,payload,401);
+  assert.equal((await call('/api/communities/'+communityId,{cookie:root.cookie})).data.role,'admin');
+  for(const nonmember of [root,b]) {
+    await call(route(),{cookie:nonmember.cookie,expected:404});
+    await send(nonmember.cookie,payload,404);
+  }
+  for(const [group,channel] of [[other,channelId],[communityId,otherChannel],[communityId,voice]]) {
+    await call(route(group,channel),{cookie:a.cookie,expected:404});
+    await send(a.cookie,{...payload,communityId:group,channelId:channel},404);
+  }
+  assert.deepEqual((await call(route(),{cookie:a.cookie})).data,{messages:[]});
+  const first=await send(a.cookie);
+  assert.deepEqual(Object.keys(first).sort(),['channelId','communityId','message']);
+  assert.deepEqual(Object.keys(first.message).sort(),['createdAt','id','senderId','text','username']);
+  assert.equal(first.message.text,text.replace(/\r\n/g,'\n'));
+  assert.equal(first.message.senderId,a.data.user.id);
+  assert.equal(first.message.username,a.data.user.username);
+  assert.ok(Number.isSafeInteger(first.message.id) && first.message.id>0);
+  assert.ok(Number.isSafeInteger(first.message.createdAt));
+  assert.deepEqual(await send(a.cookie,{...payload,text:first.message.text}),first);
+  assert.equal((await send(a.cookie,{...payload,text:'changed'},409)).error,'nonce_conflict');
+
+  const invite=async user=>{
+    const {code}=await act(a.cookie,'invite.create',{communityId});
+    await act(user.cookie,'invite.accept',{code});
+  };
+  await invite(b);
+  assert.deepEqual((await call(route(),{cookie:b.cookie})).data,{messages:[first.message]});
+  const second=await send(b.cookie);
+  const foreign=await send(a.cookie,{...payload,communityId:other,channelId:otherChannel});
+  assert.notEqual(first.message.id,second.message.id);
+  assert.notEqual(first.message.id,foreign.message.id);
+  assert.deepEqual((await call(route(),{cookie:b.cookie})).data.messages,[first.message,second.message]);
+  assert.deepEqual((await call(route(other,otherChannel),{cookie:a.cookie})).data.messages,[foreign.message]);
+  await call(route(other,otherChannel),{cookie:b.cookie,expected:404});
+  await invite(root); // global owner is allowed after actually joining
+  assert.equal((await call(route(),{cookie:root.cookie})).data.messages.length,2);
+  await act(a.cookie,'member.remove',{communityId,userId:root.data.user.id});
+  await call(route(),{cookie:root.cookie,expected:404});
+  await send(root.cookie,payload,404);
+  await act(a.cookie,'member.remove',{communityId,userId:b.data.user.id});
+  await call(route(),{cookie:b.cookie,expected:404});
+  await send(b.cookie,payload,404); // even a duplicate retry is denied
+  await invite(b);
+  assert.deepEqual(await send(b.cookie),second);
+  await act(root.cookie,'user.revoke',{userId:b.data.user.id});
+  await call(route(),{cookie:b.cookie,expected:401});
+  await send(b.cookie,payload,401);
+  const again=await call('/api/login',{body:guest});
+  await act(root.cookie,'user.disable',{userId:b.data.user.id,disabled:true});
+  await call(route(),{cookie:again.cookie,expected:401});
+
+  const report=await call('/api/admin',{cookie:root.cookie});
+  assert.ok(!report.text.includes(clientNonce));
+  assert.ok(!report.text.includes('привет'));
+  assert.ok(report.data.audit.every(event=>event.action!=='message.send'));
+  await act(a.cookie,'channel.delete',{communityId,channelId});
+  await call(route(),{cookie:a.cookie,expected:404});
+  await send(a.cookie,payload,404);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM message_receipts WHERE channel_id=?').get(channelId).n,0);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM channel_messages').get().n,1);
+  await act(a.cookie,'community.delete',{communityId:other});
+  assert.equal(store.db.prepare('SELECT count(*) n FROM channel_messages').get().n,0);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM message_receipts').get().n,0);
+  assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
+});
+
+test('HTTPS message text and nonce validation, distinct send and history quotas', async t=>{
+  const {call,act,owner,store}=await start(t);
+  const root=await call('/api/login',{body:owner});
+  const {communityId}=await act(root.cookie,'community.create',{name:'limits'});
+  const channelId=(await call('/api/communities/'+communityId,{cookie:root.cookie})).data.channels[0].id;
+  const route=`/api/communities/${communityId}/channels/${channelId}/messages`;
+  const payload={communityId,channelId,text:'🙂'.repeat(500),clientNonce:'1'.repeat(32)};
+  const valid=await act(root.cookie,'message.send',payload);
+  assert.equal(valid.message.text,payload.text);
+  let attempts=1;
+  for (const text of ['', ' \t\n', '\u200b\u200d', '\u0301', '🙂'.repeat(501), 'x\rtext', 'x\u0000', 'x\u0085', 'x\u202e', 'x\u2028', '\ud800', 7]) {
+    assert.equal((await act(root.cookie,'message.send',{...payload,text},400)).error,'invalid_request');
+    attempts++;
+  }
+  for (const clientNonce of ['A'.repeat(32),'f'.repeat(31),'g'.repeat(32),7]) {
+    assert.equal((await act(root.cookie,'message.send',{...payload,clientNonce},400)).error,'invalid_request');
+    attempts++;
+  }
+  assert.equal((await act(root.cookie,'message.send',{...payload,senderId:999},400)).error,'invalid_request');
+  attempts++;
+  const token=root.cookie.slice('__Host-takt='.length);
+  for(;attempts<30;attempts++) store.limitAction(token,true);
+  const blocked=await call('/api/action',{cookie:root.cookie,body:{action:'message.send',...payload},expected:429});
+  assert.equal(blocked.data.error,'message_limited');
+  assert.equal(blocked.headers['retry-after'],'60');
+  assert.deepEqual((await call(route,{cookie:root.cookie})).data.messages,[valid.message]);
+  for(let i=1;i<180;i++) store.limitHistory(token);
+  const blockedRead=await call(route,{cookie:root.cookie,expected:429});
+  assert.equal(blockedRead.data.error,'history_limited');
+  assert.equal(blockedRead.headers['retry-after'],'60');
+  await act(root.cookie,'channel.create',{communityId,name:'still permitted',kind:'text'});
+  await call('/api/me',{cookie:root.cookie});
+  await call('/api/logout',{cookie:root.cookie,body:{}});
+});

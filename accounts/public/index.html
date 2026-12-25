@@ -2,9 +2,12 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <meta name="color-scheme" content="dark">
-  <title>Takt · Учётная запись</title>
+  <meta name="theme-color" content="#111318">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/takt-192.png" sizes="192x192" type="image/png">
+  <title>Takt · Сообщества</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
@@ -100,6 +103,7 @@
         <p class="error" id="auth-error" role="alert"></p>
         <button class="primary" id="submit-auth"><span>Войти</span><svg class="icon"><use href="#arrow"/></svg></button>
         <div class="switch"><span>Нет аккаунта?</span> <button class="flat" type="button" id="switch-auth">Зарегистрироваться</button></div>
+        <button class="install wide" type="button" hidden>Установить Takt</button>
       </form>
     </div>
   </main>
@@ -107,6 +111,7 @@
     <header class="mobile">
       <button class="icon-button" id="open-menu" aria-label="Открыть меню"><svg class="icon"><use href="#menu"/></svg></button>
       <div class="brand"><svg class="icon"><use href="#wave"/></svg>Takt</div>
+      <button class="install" type="button" hidden>Установить</button>
     </header>
     <aside id="sidebar">
       <div class="brand"><svg class="icon"><use href="#wave"/></svg>Takt

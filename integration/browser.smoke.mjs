@@ -139,6 +139,21 @@ test('browser: registration, channels, one-use invite, membership and administra
       await clickText('#content button','Создать канал');
       await formWithText('Browser smoke channel');
       await hasText('#content','Browser smoke channel');
+      // Exercise a narrow Android-sized viewport before returning to desktop.
+      await send('Emulation.setDeviceMetricsOverride',{width:360,height:780,deviceScaleFactor:2,mobile:true});
+      await click('#content .open-chat');
+      await visible('#chat-message');
+      await hasText('.chat-privacy','без сквозного шифрования');
+      const sample = 'Salam 🌊 <example> & Привет';
+      await fill('#chat-message',sample);
+      await evaluate('document.querySelector("#chat-message").dispatchEvent(new Event("input",{bubbles:true}))');
+      await click('.chat-form button[type=submit]');
+      await hasText('.chat-log',sample);
+      assert.equal(await evaluate('document.querySelectorAll(".message-text example").length'),0);
+      assert.ok(await evaluate('document.documentElement.scrollWidth<=window.innerWidth+1'));
+      await clickText('#content button','К каналам');
+      await hasText('#content','Browser smoke channel');
+      await send('Emulation.clearDeviceMetricsOverride');
       await clickText('#content button','Приглашения');
       await clickText('#content button','Пригласить');
       await click('#modal form button.primary');
@@ -154,6 +169,10 @@ test('browser: registration, channels, one-use invite, membership and administra
       await formWithText(code);
       await hasText('#content','Browser smoke channel');
       assert.equal(await evaluate('[...document.querySelectorAll("#content button")].some(b=>b.textContent.trim()==="Создать канал")'),false);
+      await click('#content .open-chat');
+      await hasText('.chat-log',sample);
+      await clickText('#content button','К каналам');
+      await hasText('#content','Browser smoke channel');
       await logout(member);
 
       await auth(owner,false);
