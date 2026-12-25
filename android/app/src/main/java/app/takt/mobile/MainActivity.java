@@ -110,7 +110,7 @@ public final class MainActivity extends Activity {
         AvatarTile(SocialData.Profile profile,FrameLayout host){this.profile=profile;this.host=host;}
     }
     private final java.util.List<AvatarTile> avatarTiles=new java.util.ArrayList<>();
-    private boolean avatarTileLoading;
+    private boolean avatarTileLoading,friendMessagesTab;
     private final Runnable visibleAvatars=this::loadVisibleAvatars;
     private TextView avatarInfo,socialDisplay;
     private LinearLayout contactRows,conversationRows,lookupRows,dmRows;
@@ -650,8 +650,30 @@ public final class MainActivity extends Activity {
         refreshAvatarButtons();
     }
     private void showFriends(){socialEnter(this::friendsPane);}
-    private void friendsPane(){
+    private void friendsPane(){friendsPane(false);}
+    private void friendsPane(boolean messagesTab){
         socialScreen(SocialPane.FRIENDS,"Друзья и сообщения",this::home);
+        friendMessagesTab=messagesTab;
+        LinearLayout options=box(LinearLayout.HORIZONTAL);
+        add(options,button("Мой профиль",false,()->{boolean backTab=friendMessagesTab;ownProfile(()->friendsPane(backTab));}),0,true);
+        add(options,button("Обновить",false,()->{if(!busy)friendsPane(friendMessagesTab);}),6,true);add(page,options,0,false);
+        LinearLayout tabs=box(LinearLayout.HORIZONTAL);
+        Button friendsTab=button("Друзья",false,null),dmTab=button("Сообщения",false,null);
+        add(tabs,friendsTab,0,true);add(tabs,dmTab,6,true);add(page,tabs,9,false);
+        LinearLayout friendsArea=box(LinearLayout.VERTICAL),dmArea=box(LinearLayout.VERTICAL);
+        add(page,friendsArea,10,false);add(page,dmArea,10,false);
+        Runnable showTabs=()->{
+            friendsArea.setVisibility(friendMessagesTab?View.GONE:View.VISIBLE);
+            dmArea.setVisibility(friendMessagesTab?View.VISIBLE:View.GONE);
+            friendsTab.setSelected(!friendMessagesTab);dmTab.setSelected(friendMessagesTab);
+            buttonSurface(friendsTab,friendMessagesTab?SELECT:ACCENT,10);
+            buttonSurface(dmTab,friendMessagesTab?ACCENT:SELECT,10);
+            friendsTab.setTextColor(friendMessagesTab?WHITE:INK);dmTab.setTextColor(friendMessagesTab?INK:WHITE);
+            scroll.scrollTo(0,0);main.removeCallbacks(visibleAvatars);main.post(visibleAvatars);
+        };
+        friendsTab.setContentDescription("Друзья и запросы");dmTab.setContentDescription("Личные сообщения");
+        friendsTab.setOnClickListener(v->{friendMessagesTab=false;showTabs.run();});
+        dmTab.setOnClickListener(v->{friendMessagesTab=true;showTabs.run();});
         scroll.setOnScrollChangeListener((v,x,y,oldX,oldY)->{main.removeCallbacks(visibleAvatars);main.postDelayed(visibleAvatars,160);});
         LinearLayout intro=card(CARD);
         add(intro,label("Связь с близкими",20,WHITE,true),0,false);
@@ -669,17 +691,15 @@ public final class MainActivity extends Activity {
             },e->{lookupRows.removeAllViews();note(socialProblem(e));});
         }),8,false);
         lookupRows=box(LinearLayout.VERTICAL);add(intro,lookupRows,10,false);
-        add(page,intro,0,false);
-        LinearLayout options=box(LinearLayout.HORIZONTAL);
-        add(options,button("Мой профиль",false,()->ownProfile(this::friendsPane)),0,true);
-        add(options,button("Обновить",false,()->{if(!busy)friendsPane();}),6,true);add(page,options,10,false);
-        section(page,"ДРУЗЬЯ И ЗАПРОСЫ");
-        contactRows=box(LinearLayout.VERTICAL);add(page,contactRows,0,false);
+        add(friendsArea,intro,0,false);
+        section(friendsArea,"ДРУЗЬЯ И ЗАПРОСЫ");
+        contactRows=box(LinearLayout.VERTICAL);add(friendsArea,contactRows,0,false);
         add(contactRows,label("Загрузка…",14,MUTED,false),10,false);
-        section(page,"ЛИЧНЫЕ СООБЩЕНИЯ");
-        conversationRows=box(LinearLayout.VERTICAL);add(page,conversationRows,0,false);
+        section(dmArea,"ЛИЧНЫЕ СООБЩЕНИЯ");
+        conversationRows=box(LinearLayout.VERTICAL);add(dmArea,conversationRows,0,false);
         add(conversationRows,label("Загрузка…",14,MUTED,false),10,false);
-        add(page,label("Личные сообщения: TLS, история доступна серверу. Нет сквозного шифрования или отметок о прочтении.",12,MUTED,false),16,false);
+        add(dmArea,label("Личные сообщения: TLS, история доступна серверу. Нет сквозного шифрования или отметок о прочтении.",12,MUTED,false),16,false);
+        showTabs.run();
         socialCall("contacts",null,false,r->{
             renderContacts(SocialData.contacts(r,userId));loadConversations();
         },e->{
@@ -777,7 +797,7 @@ public final class MainActivity extends Activity {
     }
     private void openDm(long peer,String handle){
         if(peer==userId||peer<=0||peer>VoiceWire.MAX_ID||!SocialData.username(handle))return;
-        socialScreen(SocialPane.DM,"@"+handle,()->leaveDm(this::friendsPane));
+        socialScreen(SocialPane.DM,"@"+handle,()->leaveDm(()->friendsPane(true)));
         dmPeer=peer;dmUsername=handle;dmWindow=new SocialData.Window();
         LinearLayout header=card(CARD);add(header,memberRow(handle,peer,"Личная переписка",false),0,false);
         add(header,label("TLS · история хранится на сервере",12,MUTED,false),6,false);add(page,header,0,false);
@@ -836,7 +856,7 @@ public final class MainActivity extends Activity {
             paintDmControls();dmSchedule();
         },e->{
             if(e instanceof Api.Failure&&(((Api.Failure)e).status==403||((Api.Failure)e).status==404)){
-                friendsPane();note("Эта переписка больше недоступна.");return;
+                friendsPane(true);note("Эта переписка больше недоступна.");return;
             }
             dmCanSend=false;dmFailures=Math.min(4,dmFailures+1);
             note(socialProblem(e));paintDmControls();dmSchedule();
