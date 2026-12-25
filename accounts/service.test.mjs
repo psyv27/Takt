@@ -25,14 +25,14 @@ async function start(t) {
     store.close();
   });
 
-  async function call(path,{cookie,body,headers,expected=200,maxVersion}={}) {
+  async function call(path,{cookie,body,headers,expected=200,maxVersion,omitOrigin=false}={}) {
     const post = body !== undefined;
     const req = request(base + path,{
       ca:tls.cert, agent:false, maxVersion, timeout:4000,
       method: post?'POST':'GET',
       headers:{
         ...(cookie?{Cookie:cookie}:{}),
-        ...(post?{'Content-Type':'application/json','X-Takt':'1',Origin:base}:{}),
+        ...(post?{'Content-Type':'application/json','X-Takt':'1',...(omitOrigin?{}:{Origin:base})}:{}),
         ...headers,
       },
     });
@@ -56,7 +56,7 @@ async function start(t) {
   }
   const act = async (cookie,action,params,expected) =>
     (await call('/api/action',{cookie,body:{action,...params},expected})).data;
-  return {call,act,owner,store};
+  return {call,act,owner,store,base};
 }
 
 test('verified TLS 1.3, protected POST, strict origin, static whitelist and bounded input',async t=>{
@@ -272,4 +272,42 @@ test('HTTPS message text and nonce validation, distinct send and history quotas'
   await act(root.cookie,'channel.create',{communityId,name:'still permitted',kind:'text'});
   await call('/api/me',{cookie:root.cookie});
   await call('/api/logout',{cookie:root.cookie,body:{}});
+});
+
+test('Safari same-origin POST policy preserves Origin without loosening CSRF',async t=>{
+  const {call,store,base}=await start(t);
+  // A representative iPhone Safari UA is fixture data only, never an auth
+  // signal. This test uses real HTTPS and synthetic credentials.
+  const headers={'User-Agent':'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1'};
+  const signup=credentials('safari_fixture');
+  const page=await call('/',{headers});
+  assert.equal(page.headers['referrer-policy'],'same-origin');
+  // The former no-referrer page can trigger Origin:null on WebKit. Do not
+  // accept null or missing Origin based on UA, Referer, or Fetch Metadata.
+  const foreignVariants=[
+    {...headers,Origin:'null','Sec-Fetch-Site':'same-origin'},
+    {...headers,Origin:'https://foreign.invalid',Referer:base+'/'},
+    {...headers,Origin:'null',Referer:base+'/'},
+    {...headers,'Sec-Fetch-Site':'cross-site'},
+    {...headers,'Sec-Fetch-Site':'same-site'},
+    {...headers,'Sec-Fetch-Site':'none'},
+    {...headers,'X-Takt':'0'},
+  ];
+  for (const attempt of foreignVariants) {
+    const denied=await call('/api/register',{body:signup,headers:attempt,expected:403});
+    assert.equal(denied.data.error,'forbidden');assert.equal(denied.cookie,undefined);
+  }
+  const missing=await call('/api/register',{body:signup,omitOrigin:true,
+    headers:{...headers,Referer:base+'/','Sec-Fetch-Site':'same-origin'},expected:403});
+  assert.equal(missing.data.error,'forbidden');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM users WHERE username=?').get(signup.username).n,0);
+  // Exact Origin and custom header are sufficient even when an older
+  // browser omits optional Sec-Fetch-Site/Referer altogether.
+  const created=await call('/api/register',{body:signup,headers});
+  assert.equal(created.data.user.username,signup.username);
+  assert(created.cookie);
+  assert.equal(created.headers['referrer-policy'],'same-origin');
+  const logged=await call('/api/login',{body:signup,headers:{...headers,'Sec-Fetch-Site':'same-origin'}});
+  assert.equal(logged.data.user.id,created.data.user.id);
+  assert(logged.cookie);
 });

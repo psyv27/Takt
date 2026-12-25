@@ -101,14 +101,19 @@ export function accountServer(store, {key, cert, origin}) {
     const host = url.port === '0' ? url.hostname + ':' + req.socket.localPort : url.host;
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss://" + host + "; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-    res.setHeader('Referrer-Policy','no-referrer');
+    // Fetch mode same-origin POST + no-referrer can cause WebKit to send
+    // Origin:null. Keep strict CSRF validation; use same-origin policy, which
+    // preserves the browser's own origin without sending external referrers.
+    // https://fetch.spec.whatwg.org/#append-a-request-origin-header
+    // https://bugs.webkit.org/show_bug.cgi?id=211122
+    res.setHeader('Referrer-Policy','same-origin');
     res.setHeader('X-Content-Type-Options','nosniff');
     res.setHeader('Cross-Origin-Resource-Policy','same-origin');
     res.setHeader('Permissions-Policy','camera=(self), microphone=(self), speaker-selection=(self), display-capture=(self), geolocation=()');
     try {
       // Derive the accepted site from startup configuration only. Loopback tests
       // may ask the OS for an ephemeral port; it never comes from a request.
-      if (req.headers.host !== host) fail(403,'forbidden');
+      if (singleVoiceHeader(req,'host') !== host) fail(403,'forbidden');
       if (req.method === 'GET' && assets.has(req.url)) {
         const [file, mime] = assets.get(req.url);
         const bytes = readFileSync(new URL('public/' + file, import.meta.url));
@@ -118,10 +123,10 @@ export function accountServer(store, {key, cert, origin}) {
       if (!req.url.startsWith('/api/') || req.url.includes('?')) fail(404, 'not_found');
       const post = req.method === 'POST';
       if (!post && req.method !== 'GET') fail(405, 'invalid_request');
-      if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') {
+      if (req.headers['sec-fetch-site'] !== undefined && singleVoiceHeader(req,'sec-fetch-site') !== 'same-origin') {
         fail(403, 'forbidden');
       }
-      if (post && (req.headers.origin !== 'https://' + host || req.headers['x-takt'] !== '1')) {
+      if (post && (singleVoiceHeader(req,'origin') !== 'https://' + host || singleVoiceHeader(req,'x-takt') !== '1')) {
         fail(403, 'forbidden');
       }
       const webVoiceTicket = post && webTicketPath.exec(req.url);
