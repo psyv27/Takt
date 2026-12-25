@@ -127,6 +127,11 @@ const voice = new TaktVoice.VoiceClient({
   onSessionExpired:()=>signOut('Сеанс завершён. Войдите снова.'),
 });
 
+const media = new TaktMedia.MediaClient({
+  api,onChange:mediaChanged,onNotice:notify,
+  onSessionExpired:()=>signOut('Сеанс завершён. Войдите снова.'),
+});
+
 function showPassword(visible) {
   password.type = visible ? 'text' : 'password';
   const toggle = byId('reveal');
@@ -157,14 +162,15 @@ function signOut(reason = '') {
   clearTimeout(toastTimer);
   user = selected = section = currentCommunity = voiceView = audioUI = null;
   voice.accountChanged(null);
+  media.accountChanged(null);
   communities = [];
   modal.close();
   modal.replaceChildren();
   drawer.close();
   byId('start').hidden = panel.hidden = true;
   auth.hidden = false;
-  for (const id of ['navigation','account','content','notice','members-panel','voice-strip','mobile-voice']) byId(id).replaceChildren();
-  roster.hidden = byId('voice-strip').hidden = byId('mobile-voice').hidden = true;
+  for (const id of ['navigation','account','content','notice','members-panel','voice-strip','mobile-voice','media-strip','mobile-media']) byId(id).replaceChildren();
+  roster.hidden = byId('voice-strip').hidden = byId('mobile-voice').hidden = byId('media-strip').hidden = byId('mobile-media').hidden = true;
   content.classList.remove('voice-room');
   panel.classList.remove('has-roster');
   username.value = '';
@@ -175,6 +181,7 @@ function signOut(reason = '') {
 function signIn(account) {
   user = account;
   voice.accountChanged(account.id);
+  media.accountChanged(account.id);
   password.value = '';
   byId('start').hidden = auth.hidden = true;
   panel.hidden = false;
@@ -222,6 +229,7 @@ compact.onchange = () => drawer.close();
 
 function dialog(title, ...children) {
   audioUI = null;
+  if(voiceView)media.setViewVisible(false);
   drawer.close();
   const h = el('h2', '', title);
   h.id = 'modal-title';
@@ -229,7 +237,7 @@ function dialog(title, ...children) {
   if (!modal.open) modal.showModal();
 }
 
-modal.onclose = () => { if (!modal.open) { audioUI=null; modal.replaceChildren(); } };
+modal.onclose = () => { if (!modal.open) { audioUI=null; modal.replaceChildren(); if(voiceView)media.setViewVisible(true); } };
 modal.oncancel = event => { if (modal.hasAttribute('aria-busy')) event.preventDefault(); };
 
 // All mutations run in a modal so the context cannot change while the request is pending.
@@ -505,6 +513,7 @@ function navigation() {
   profile.append(icon('settings'));
   account.append(profile);
   renderPersistentVoice();
+  renderPersistentMedia();
 }
 
 const administration = () => user.isOwner && ['users','audit'].includes(section);
@@ -514,6 +523,9 @@ async function load(id = selected, tab = section) {
   const call=voice.snapshot();
   if(call && (id!==call.communityId||tab==='users'||tab==='audit'))voice.leave();
   voiceView=null;
+  media.setViewVisible(false);
+  const video=media.snapshot().target;
+  if(video&&(id!==video.communityId||tab==='users'||tab==='audit'))media.disconnect();
   content.classList.remove('voice-room');
   closeChat();
   drawer.close();
@@ -543,6 +555,9 @@ async function load(id = selected, tab = section) {
         const call=voice.snapshot();
         if(call&&(call.communityId!==community.id||!community.members.some(m=>m.id===user.id)||
             !community.channels.some(ch=>ch.id===call.channelId&&ch.kind==='voice')))voice.leave('Доступ к голосовому каналу закрыт.');
+        const video=media.snapshot().target;
+        if(video&&(video.communityId!==community.id||!community.members.some(m=>m.id===user.id)||
+            !community.channels.some(ch=>ch.id===video.channelId&&ch.kind==='voice')))media.disconnect('Доступ к видео закрыт.');
         renderCommunity(community);
       }
     } else {
@@ -573,7 +588,7 @@ function heading(title,subtitle,tabs,render) {
 
 function renderCommunity(c) {
   closeChat();
-  voiceView=null;content.classList.remove('voice-room');
+  voiceView=null;media.setViewVisible(false);content.classList.remove('voice-room');
   currentCommunity = c;
   const owner = user.isOwner || c.role === 'owner';
   const manage = owner || c.role === 'moderator';
@@ -675,7 +690,7 @@ function micButton(call,css='') {
   return b;
 }
 function endVoiceButton(css='') {
-  return button('Отключиться от голоса',()=>voice.leave(),'icon-button voice-control hangup '+css,'phone');
+  return button('Отключиться от звонка',()=>{media.disconnect();voice.leave();},'icon-button voice-control hangup '+css,'phone');
 }
 function revealVoice() {
   const call=voice.snapshot();
@@ -701,9 +716,157 @@ function openVoice(c,ch) {
   if(ch.kind!=='voice'||!c.members.some(m=>m.id===user.id))return;
   closeChat();drawer.close();currentCommunity=c;
   voiceView={communityId:c.id,channelId:ch.id,name:ch.name};
+  media.setViewVisible(true);
   renderVoiceRoom();
+  media.open({...voiceView,selfId:user.id});
   void voice.join({...voiceView,selfId:user.id});
 }
+function mediaChanged(type) {
+  if(!user||panel.hidden)return;
+  if(type==='stats') {
+    const src=media.snapshot().source,info=byId('media-stats');
+    if(src&&info)info.textContent=mediaStats(src);
+    return;
+  }
+  renderPersistentMedia();
+  if(voiceView&&currentCommunity) {
+    const old=byId('media-workspace');
+    if(old)old.replaceWith(renderMediaSection());
+  }
+}
+function revealMediaRoom() {
+  const target=media.snapshot().target,c=currentCommunity;
+  if(!target||!c||target.communityId!==c.id)return;
+  const ch=c.channels.find(ch=>ch.id===target.channelId&&ch.kind==='voice');
+  if(!ch)return;
+  closeChat();drawer.close();voiceView={communityId:c.id,channelId:ch.id,name:ch.name};
+  media.setViewVisible(true);renderVoiceRoom();
+}
+const mediaName=k=>k==='screen'?'Экран':'Камера';
+function mediaStats(src) {
+  return src.phase==='active'?src.width+'×'+src.height+' · до '+src.fps+' кадр/с · JPEG '+src.quality+'% · отправлено '+src.sent+', пропущено '+src.dropped:
+    src.phase==='permission'?'Ожидание разрешения выбора источника…':src.phase==='preview'?'Локальный предпросмотр…':'Сервер подтверждает трансляцию…';
+}
+function renderPersistentMedia() {
+  const strip=byId('media-strip'),mobile=byId('mobile-media'),state=media.snapshot(),src=state.source;
+  strip.replaceChildren();mobile.replaceChildren();
+  const active=Boolean(src||state.watchers.length||state.incoming||state.outgoing||state.grant);
+  strip.hidden=mobile.hidden=!active;
+  if(!active)return;
+  let label=src?(mediaName(src.kind)+(src.phase==='active'?' · трансляция':' · подготовка')):'Видео · просмотр';
+  if(state.incoming)label='Запрос указателя: '+state.incoming.requesterName;
+  if(state.grant)label='Совместный указатель разрешён';
+  strip.append(button(label,revealMediaRoom,'media-strip-open',src?.kind==='screen'?'screen':'camera'));
+  const actions=el('div','media-strip-actions');
+  if(src)actions.append(button('Остановить '+(src.kind==='screen'?'экран':'камеру'),()=>media.stop(),'media-stop','stop'));
+  if(state.grant)actions.append(button('Отозвать указатель',()=>media.cancelControl(),'media-stop','pointer'));
+  strip.append(actions);
+  if(src)mobile.append(button('Остановить '+(src.kind==='screen'?'экран':'камеру'),()=>media.stop(),'icon-button media-stop-mobile','stop'));
+  else mobile.append(button(label,revealMediaRoom,'icon-button media-open-mobile','camera'));
+}
+function showMediaSettings() {
+  const state=media.snapshot(),prefs=state.settings;
+  const resolution=el('select','',new Option('360p','360'),new Option('480p','480'),new Option('540p · до 960×540','540'));
+  const rate=el('select','',...[1,2,3,4,5].map(v=>new Option(v+' кадр/с',String(v))));
+  const quality=el('select','',new Option('Авто (подстраивается под сеть)','auto'),new Option('Экономия','low'),
+    new Option('Баланс','balanced'),new Option('Выше детализация','high'));
+  resolution.value=String(prefs.resolution);rate.value=String(prefs.fps);quality.value=prefs.quality;
+  const save=()=>media.setSettings({resolution:Number(resolution.value),fps:Number(rate.value),quality:quality.value});
+  resolution.onchange=rate.onchange=quality.onchange=save;
+  dialog('Качество видео',
+    el('p','description','Пилотные JPEG-трансляции: до 960×540 при 1–5 кадрах/с. Auto меняет сжатие и пропускает кадры при ограничении сети.'),
+    el('label','','Разрешение',resolution),el('label','','Частота кадров',rate),el('label','','Сжатие JPEG',quality),
+    el('p','hint','Размер и частота применяются при следующем включении камеры или экрана. Сжатие можно менять во время трансляции.'));
+}
+function renderMediaSection() {
+  const state=media.snapshot(),section=el('section','media-workspace');
+  section.id='media-workspace';
+  const caps=media.capabilities(),src=state.source;
+  const top=el('div','media-heading',el('div','',el('h2','','Видео и демонстрация'),el('small','','JPEG · до 540p / 5 кадр/с')),
+    button('Качество видео',showMediaSettings,'icon-button','settings'));
+  const toolbar=el('div','media-toolbar');
+  if(state.phase==='connecting')toolbar.append(el('p','hint','Подключение к видео…'));
+  else if(state.phase!=='ready')toolbar.append(button('Подключить видео',()=>{if(voiceView)media.open({...voiceView,selfId:user.id});},'primary','camera'));
+  else if(src)toolbar.append(button('Остановить '+(src.kind==='screen'?'экран':'камеру'),()=>media.stop(),'media-stop source-stop','stop'));
+  else {
+    const camera=button('Включить камеру',()=>{void media.start('camera');},'media-start camera-start','camera');
+    const screen=button('Показать экран',()=>{void media.start('screen');},'media-start screen-start','screen');
+    camera.disabled=!caps.camera||state.transition||state.streams.length>=2;
+    screen.disabled=!caps.screen||state.transition||state.streams.length>=2||state.streams.some(x=>x.kind==='screen');
+    toolbar.append(camera,screen);
+    if(!caps.screen)toolbar.append(el('p','hint','В этом браузере демонстрация экрана не поддерживается.'));
+    if(!caps.camera)toolbar.append(el('p','hint','В этом браузере камера недоступна.'));
+  }
+  if(state.phase==='ready')toolbar.append(button('Выйти из видео',()=>media.disconnect(),'media-leave','close'));
+  section.append(top,toolbar);
+  const grid=el('div','media-grid');
+  if(src) {
+    const title=el('div','media-card-heading',el('strong','',mediaName(src.kind)+' · Вы'),el('small','',src.phase==='active'?'В эфире':'Подготовка'));
+    const preview=media.localElements();
+    const surface=el('div','media-surface');
+    if(preview?.video) {
+      const frame=preview.frame||preview.video;
+      frame.className='media-frame';
+      frame.setAttribute('aria-label','Локальный предпросмотр '+mediaName(src.kind).toLowerCase());
+      surface.append(frame);
+      if(preview.overlay){preview.overlay.className='media-pointer-overlay';surface.append(preview.overlay);}
+    } else surface.append(el('p','empty','Выберите источник в окне браузера.'));
+    const info=el('small','media-info',mediaStats(src));info.id='media-stats';
+    grid.append(el('article','media-card media-local',title,surface,info));
+  }
+  for(const stream of state.streams.filter(x=>x.ownerId!==user?.id)) {
+    const owner=state.participants.find(x=>x.userId===stream.ownerId)?.username||'Участник';
+    const watcher=state.watchers.find(x=>x.streamId===stream.streamId);
+    const title=el('div','media-card-heading',el('strong','',owner+' · '+mediaName(stream.kind)),el('small','',stream.width+'×'+stream.height+' · до '+stream.fps+' кадр/с'));
+    const surface=el('div','media-surface media-remote');
+    const canvas=media.viewerElement(stream.streamId);
+    if(canvas){
+      canvas.className='media-frame';
+      canvas.setAttribute('aria-label','Трансляция '+owner);
+      surface.append(canvas);
+      if(!watcher?.frames)surface.append(el('p','media-wait','Ожидание первого кадра…'));
+    }else surface.append(icon(stream.kind==='screen'?'screen':'camera'),el('p','description','Доступна трансляция'));
+    const controls=el('div','media-card-controls');
+    const watch=button(watcher?'Остановить просмотр':'Смотреть',()=>media.watch(stream.streamId,!watcher),
+      watcher?'':'primary',watcher?'stop':'screen');
+    watch.disabled=!watcher&&!caps.viewer;
+    watch.dataset.streamId=String(stream.streamId);
+    controls.append(watch);
+    if(watcher&&watcher.phase==='watching'&&stream.kind==='screen'&&stream.controlCapable) {
+      const granted=state.grant?.streamId===stream.streamId&&state.grant.role==='viewer';
+      const pending=state.outgoing?.streamId===stream.streamId;
+      if(granted)controls.append(button('Прекратить указатель',()=>media.cancelControl(),'media-stop','pointer'));
+      else {
+        const req=button(pending?'Запрос отправлен':'Запросить указатель',()=>media.requestControl(stream.streamId),'pointer-request-button','pointer');
+        req.disabled=Boolean(pending||stream.controllerId||state.grant||state.outgoing);
+        controls.append(req);
+      }
+    }
+    grid.append(el('article','media-card',title,surface,controls));
+  }
+  if(grid.children.length)section.append(grid);
+  else section.append(el('p','media-empty','Пока никто не показывает камеру или экран.'));
+  if(state.incoming) {
+    const req=state.incoming;
+    const allow=button('Разрешить указатель',()=>media.answerControl(true),'primary pointer-allow');
+    const deny=button('Отклонить',()=>media.answerControl(false),'pointer-deny');
+    allow.disabled=deny.disabled=req.answered;
+    section.append(el('div','pointer-consent',el('strong','',req.requesterName+' запрашивает совместный указатель'),
+      el('p','description','Только видимый указатель в вашем предпросмотре, без управления мышью, клавиатурой или ПК. Разрешение действует до двух минут.'),
+      el('div','media-card-controls',deny,allow)));
+  }
+  if(state.grant) {
+    const g=state.grant;
+    const other=state.participants.find(p=>p.userId===(g.role==='owner'?g.controllerId:g.ownerId))?.username||'Участник';
+    section.append(el('div','pointer-consent pointer-active',
+      el('strong','',g.role==='owner'?'Указатель разрешён: '+other:'Указатель разрешил '+other),
+      el('p','description',g.role==='owner'?'Указатель виден поверх вашего предпросмотра.':'Двигайте указатель по кадру. Клики и клавиатура не передаются.'),
+      button('Отозвать разрешение',()=>media.cancelControl(),'media-stop pointer-revoke','pointer')));
+  }
+  section.append(el('p','media-privacy','Камера и экран включаются только вашим действием. Передача по TLS, без записи в Takt и без сквозного шифрования.'));
+  return section;
+}
+
 function personVolume(peer) {
   const current=voice.level(peer.userId);
   const range=el('input','volume-range');
@@ -758,7 +921,7 @@ function renderVoiceRoom() {
   const back=button('К каналам',()=>load(c.id,'channels'),'chat-back');
   content.replaceChildren(el('div','line chat-heading',el('div','chat-title',icon('sound'),
     el('div','',el('small','eyebrow truncate',c.name),el('h1','truncate',view.name))),back),
-    el('div','voice-room-body',intro,cards,controls,
+    el('div','voice-room-body',intro,renderMediaSection(),cards,controls,
       el('p','voice-room-privacy','Голос передаётся через сервер по TLS, без сквозного шифрования. Takt не сохраняет звук.')));
 }
 function renderAudioPeers(container) {
@@ -876,7 +1039,7 @@ function syncDraft(s) {
 }
 
 function openChat(c,ch) {
-  voiceView=null;content.classList.remove('voice-room');
+  voiceView=null;media.setViewVisible(false);content.classList.remove('voice-room');
   if (ch.kind !== 'text' || !c.members.some(m => m.id === user.id)) return;
   if (activeChat?.communityId === c.id && activeChat.channelId === ch.id && !activeChat.denied) {
     drawer.close();

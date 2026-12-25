@@ -10,6 +10,7 @@
   <title>Takt · Сообщества</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/voice-web.js" defer></script>
+  <script src="/media-web.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -38,6 +39,10 @@
       <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-4 0h8"/></symbol>
       <symbol id="mic-off" viewBox="0 0 24 24"><path d="M9 9V5a3 3 0 0 1 6 0v4M9 12a3 3 0 0 0 3 3h1M5 11v1a7 7 0 0 0 12 5m2-6v1M12 19v3m-4 0h8M3 3l18 18"/></symbol>
       <symbol id="phone" viewBox="0 0 24 24"><path d="M3 15v-3c5-6 13-6 18 0v3l-5 1-1-3a9 9 0 0 0-6 0l-1 3z" fill="currentColor"/></symbol>
+      <symbol id="camera" viewBox="0 0 24 24"><rect x="3" y="5" width="13" height="14" rx="3"/><path d="m16 9 5-3v12l-5-3"/></symbol>
+      <symbol id="screen" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10m-5-7V7m-3 3 3-3 3 3"/></symbol>
+      <symbol id="pointer" viewBox="0 0 24 24"><path d="m5 3 14 13-6 1-3 5z"/></symbol>
+      <symbol id="stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></symbol>
       <symbol id="horizon" viewBox="0 0 320 142">
         <defs><linearGradient id="horizon-sky" x2="0" y2="1"><stop stop-color="#55518d"/><stop offset=".72" stop-color="#a16b9b"/></linearGradient></defs>
         <path fill="url(#horizon-sky)" stroke="none" d="M0 0h320v142H0z"/>
@@ -130,12 +135,14 @@
       <div class="brand"><svg class="icon" aria-hidden="true"><use href="#wave"/></svg>Takt</div>
       <span class="app-context">Сообщества</span>
       <div id="mobile-voice" aria-label="Управление голосом" hidden></div>
+      <div id="mobile-media" aria-label="Управление видео" hidden></div>
       <button class="install" type="button" hidden>Установить</button>
     </header>
     <aside id="sidebar" aria-label="Сообщества и каналы">
       <button class="icon-button close-menu" id="close-menu" aria-label="Закрыть меню"><svg class="icon"><use href="#close"/></svg></button>
       <nav id="navigation" aria-label="Сообщества и каналы"></nav>
       <section id="voice-strip" aria-label="Голосовой канал" hidden></section>
+      <section id="media-strip" aria-label="Видео и демонстрация" hidden></section>
       <div id="account"></div>
     </aside>
     <main id="content" tabindex="-1"></main>
