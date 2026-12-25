@@ -3,17 +3,19 @@
 // Visual media uses a separate, same-origin, account-scoped WSS session.
 // All camera/display frames and collaboration pointers are ephemeral.
 (() => {
-  const PROTOCOL='takt.media.jpeg.v1', PREFIX='takt.media.ticket.';
-  const MAX_JPEG=49152, MAX_AREA=518400, MAX_DIM=960, MAX_BUFFER=65536;
-  const RATE=75*1024, BURST=49152, MAX_WATCH=2;
+  const LEGACY=Object.freeze({version:1,codec:'jpeg1',protocol:'takt.media.jpeg.v1'}),ENHANCED=Object.freeze({version:2,codec:'jpeg2',protocol:'takt.media.jpeg.v2'});
+  const PREFIX='takt.media.ticket.',MAX_WATCH=2;
+  const PROFILES=Object.freeze({legacy:{edge:960,area:518400,fps:5,jpeg:49152,rate:75*1024},motion:{edge:960,area:518400,fps:12,jpeg:65536,rate:150*1024},screen:{edge:1280,area:921600,fps:8,jpeg:98304,rate:150*1024}});
+  const validProfile=(p,k)=>Object.hasOwn(PROFILES,p)&&(p!=='screen'||k==='screen');
+  const maxBuffer=p=>PROFILES[p].jpeg+32768;
   const TICKET=/^[A-Za-z0-9_-]{43}$/;
   const validId=n=>Number.isSafeInteger(n)&&n>0;
   const u32=n=>Number.isInteger(n)&&n>=0&&n<=0xffffffff;
   const nonzero=n=>u32(n)&&n>0;
   const u16=n=>Number.isInteger(n)&&n>=0&&n<=65535;
   const kind=k=>k==='camera'||k==='screen';
-  const dimensions=(w,h)=>Number.isInteger(w)&&Number.isInteger(h)&&w>0&&h>0&&w<=MAX_DIM&&h<=MAX_DIM&&w*h<=MAX_AREA;
-  const fps=n=>Number.isInteger(n)&&n>=1&&n<=5;
+  const dimensions=(w,h,p='legacy')=>Object.hasOwn(PROFILES,p)&&Number.isInteger(w)&&Number.isInteger(h)&&w>0&&h>0&&w<=PROFILES[p].edge&&h<=PROFILES[p].edge&&w*h<=PROFILES[p].area;
+  const fps=(n,p='legacy')=>Object.hasOwn(PROFILES,p)&&Number.isInteger(n)&&n>=1&&n<=PROFILES[p].fps;
   const keys=(o,...k)=>o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).length===k.length&&k.every(x=>Object.hasOwn(o,x));
   const stopStream=s=>{for(const t of s?.getTracks()||[])try{t.enabled=false;t.stop();}catch{}};
   const safe=(fn)=>{try{fn();}catch{}};
@@ -55,19 +57,21 @@
     media_unavailable:'Видео сейчас недоступно.',not_found:'Трансляция или канал недоступны.',
     not_granted:'Указатель не разрешён.',invalid_request:'Запрос видео не принят.',limited:'Слишком много запросов. Повторите позже.'
   };
-  const PRESETS={360:[640,360],480:[854,480],540:[960,540]};
+  const PRESETS={360:[640,360],480:[854,480],540:[960,540],720:[1280,720]};
   const QUALITY={low:.36,balanced:.55,high:.72};
-  function fit(width,height,resolution) {
+  function fit(width,height,resolution,profile='legacy') {
     if(!Number.isFinite(width)||!Number.isFinite(height)||width<1||height<1)return null;
     const base=PRESETS[resolution]||PRESETS[480], bounds=width>=height?base:[base[1],base[0]];
-    const scale=Math.min(1,bounds[0]/width,bounds[1]/height,Math.sqrt(MAX_AREA/(width*height)));
+    if(!Object.hasOwn(PROFILES,profile))return null;
+    const limits=PROFILES[profile];
+    const scale=Math.min(1,bounds[0]/width,bounds[1]/height,limits.edge/width,limits.edge/height,Math.sqrt(limits.area/(width*height)));
     const w=Math.max(1,Math.floor(width*scale)),h=Math.max(1,Math.floor(height*scale));
-    return dimensions(w,h)?{width:w,height:h}:null;
+    return dimensions(w,h,profile)?{width:w,height:h}:null;
   }
   // Inspect the bounded JPEG before decoding. Only baseline SOF0, no
   // EXIF/comment metadata. Browser encoder metadata is removed before upload.
-  function inspectJpeg(bytes,strip=false) {
-    if(!(bytes instanceof Uint8Array)||bytes.length<12||bytes[0]!==255||bytes[1]!==216||
+  function inspectJpeg(bytes,strip=false,profile='legacy') {
+    if(!Object.hasOwn(PROFILES,profile)||!(bytes instanceof Uint8Array)||bytes.length<12||bytes.length>PROFILES[profile].jpeg+(strip?8192:0)||bytes[0]!==255||bytes[1]!==216||
        bytes.at(-2)!==255||bytes.at(-1)!==217)return null;
     const parts=[bytes.subarray(0,2)];
     let at=2,w=0,h=0,sof=0,sos=false,quant=false,huffman=false;
@@ -102,7 +106,7 @@
       if(marker===0xc0) {
         if(sof++||n<8||bytes[at+2]!==8)return null;
         h=(bytes[at+3]<<8)|bytes[at+4];w=(bytes[at+5]<<8)|bytes[at+6];
-        if(!dimensions(w,h)||![1,3].includes(bytes[at+7])||n!==8+3*bytes[at+7])return null;
+        if(!dimensions(w,h,profile)||![1,3].includes(bytes[at+7])||n!==8+3*bytes[at+7])return null;
       } else if(marker===0xdb)quant=true;
       else if(marker===0xc4)huffman=true;
       else if(marker!==0xdd&&marker!==0xfe&&!(marker>=0xe0&&marker<=0xef))return null;
@@ -116,11 +120,12 @@
     if(!sos||!sof)return null;
     if(!strip)return {width:w,height:h,bytes};
     const length=parts.reduce((n,p)=>n+p.length,0);
+    if(length>PROFILES[profile].jpeg)return null;
     const clean=new Uint8Array(length);let offset=0;
     for(const p of parts){clean.set(p,offset);offset+=p.length;}
     return {width:w,height:h,bytes:clean};
   }
-  function validRoster(participants,streams,selfId) {
+  function validRoster(participants,streams,selfId,version=1) {
     if(!Array.isArray(participants)||participants.length<1||participants.length>32||!Array.isArray(streams)||streams.length>2)return null;
     const ids=new Set(),owners=new Set(),streamIds=new Set(),people=[],sources=[];
     for(const p of participants) {
@@ -130,18 +135,28 @@
     if(!ids.has(selfId))return null;
     let screens=0;
     for(const s of streams) {
-      if(!keys(s,'streamId','ownerId','kind','width','height','fps','controlCapable','controllerId')||
+      const profile=version===2?s.profile:'legacy';
+      const shape=version===2?keys(s,'streamId','ownerId','kind','width','height','fps','controlCapable','controllerId','profile'):keys(s,'streamId','ownerId','kind','width','height','fps','controlCapable','controllerId');
+      if(!shape||!validProfile(profile,s.kind)||
          !nonzero(s.streamId)||streamIds.has(s.streamId)||!ids.has(s.ownerId)||owners.has(s.ownerId)||!kind(s.kind)||
-         !dimensions(s.width,s.height)||!fps(s.fps)||typeof s.controlCapable!=='boolean'||
+         !dimensions(s.width,s.height,profile)||!fps(s.fps,profile)||typeof s.controlCapable!=='boolean'||
          (s.kind==='camera'&&s.controlCapable)||
          !(s.controllerId===0||(s.controlCapable&&ids.has(s.controllerId)&&s.controllerId!==s.ownerId)))return null;
       if(s.kind==='screen'&&++screens>1)return null;
       owners.add(s.ownerId);streamIds.add(s.streamId);
-      sources.push({...s});
+      sources.push({...s,profile});
     }
     return {participants:people,streams:sources};
   }
-  const settingsDefault=()=>({resolution:480,fps:3,quality:'auto'});
+  const settingsDefault=()=>({profile:'auto',resolution:0,fps:0,quality:'auto'});
+  function effectiveSettings(which,settings,version){
+    let profile=version===1?'legacy':settings.profile==='auto'?(which==='screen'?'screen':'motion'):settings.profile;
+    if(profile==='screen'&&which!=='screen')profile='motion';
+    if(!validProfile(profile,which))profile='legacy';
+    const resolution=Math.min(profile==='screen'?720:540,settings.resolution||(profile==='screen'?720:profile==='motion'?360:480));
+    const rate=Math.min(PROFILES[profile].fps,settings.fps||(profile==='screen'?6:profile==='motion'?8:3));
+    return {profile,resolution,fps:rate,quality:QUALITY[settings.quality]||(profile==='screen'?.72:.58)};
+  }
   function statusError(code){return ERRORS[code]||'Запрос видео не принят.';}
 
   class MediaClient {
@@ -193,22 +208,25 @@
     }
     snapshot() {
       const s=this.session,src=s?.source;
-      return {target:this.target?{...this.target}:null,phase:this.phase,issue:this.issue,settings:{...this.settings},
+      return {target:this.target?{...this.target}:null,phase:this.phase,issue:this.issue,version:s?.format.version||0,settings:{...this.settings},
+        camera:effectiveSettings('camera',this.settings,s?.format.version||1),screen:effectiveSettings('screen',this.settings,s?.format.version||1),
         source:src?{kind:src.kind,phase:src.phase,streamId:src.streamId||null,width:src.width||0,height:src.height||0,
-          fps:src.fps||0,sent:src.sent||0,dropped:src.dropped||0,quality:Math.round((src.quality||0)*100)}:null,
+          profile:src.profile||'legacy',fps:src.fps||0,effectiveFps:src.effectiveFps||0,actualFps:src.actualFps||0,kbps:src.kbps||0,
+          sent:src.sent||0,dropped:src.dropped||0,quality:Math.round((src.quality||0)*100)}:null,
         transition:Boolean(s?.cancelledStart||s?.stopPending),
         participants:s?.participants.map(p=>({...p}))||[],streams:s?.streams.map(p=>({...p}))||[],
-        watchers:s?[...s.watchers].map(([streamId,w])=>({streamId,phase:w.phase,frames:w.frames})):[],
+        watchers:s?[...s.watchers].map(([streamId,w])=>({streamId,phase:w.phase,frames:w.frames,actualFps:w.actualFps||0,kbps:w.kbps||0,dropped:w.dropped||0})):[],
         incoming:s?.incoming?{...s.incoming}:null,outgoing:s?.outgoing?{...s.outgoing}:null,
         grant:s?.grant?{streamId:s.grant.streamId,grantId:s.grant.grantId,ownerId:s.grant.ownerId,
           controllerId:s.grant.controllerId,role:s.grant.role,expiresAt:s.grant.expiresAt}:null};
     }
-    setSettings({resolution,fps:rate,quality}) {
-      if(Object.hasOwn(PRESETS,resolution))this.settings.resolution=Number(resolution);
-      if(fps(rate))this.settings.fps=rate;
+    setSettings({profile,resolution,fps:rate,quality}) {
+      if(profile==='auto'||Object.hasOwn(PROFILES,profile))this.settings.profile=profile;
+      if(resolution===0||Object.hasOwn(PRESETS,resolution))this.settings.resolution=Number(resolution);
+      if(rate===0||Number.isInteger(rate)&&rate>=1&&rate<=12)this.settings.fps=rate;
       if(quality==='auto'||Object.hasOwn(QUALITY,quality))this.settings.quality=quality;
       const src=this.session?.source;
-      if(src?.phase==='active')src.quality=QUALITY[this.settings.quality]||.58;
+      if(src?.phase==='active'){src.quality=QUALITY[this.settings.quality]||(src.profile==='screen'?.72:.58);src.autoQuality=this.settings.quality==='auto';src.maxQuality=src.autoQuality?(src.profile==='screen'?.88:.78):src.quality;}
       this.changed();
     }
     open(target) {
@@ -220,6 +238,15 @@
       void this.connect();
     }
     retry(){if(this.target&&this.phase!=='ready'&&this.phase!=='connecting')void this.connect();}
+    async ticket(s){
+      const path='communities/'+s.communityId+'/channels/'+s.channelId+'/media-web-ticket';
+      let data,format=ENHANCED;
+      try{data=await this.api(path,{version:2},s.abort.signal);}
+      catch(e){if(!this.current(s)||e?.status!==400||e?.code!=='invalid_request')throw e;format=LEGACY;data=await this.api(path,{},s.abort.signal);}
+      const shape=format.version===2?keys(data,'ticket','expiresIn','version')&&data.version===2:keys(data,'ticket','expiresIn');
+      if(!shape||typeof data.ticket!=='string'||!TICKET.test(data.ticket)||data.expiresIn!==15)throw new Error('invalid media ticket');
+      s.format=format;return data;
+    }
     async connect() {
       const t=this.target;
       if(!t||t.selfId!==this.account)return;
@@ -227,18 +254,17 @@
       this.issue='';this.phase='connecting';
       const s={...t,participants:[],streams:[],watchers:new Map(),source:null,ws:null,abort:new AbortController(),
         generation:++this.generation,grant:null,incoming:null,outgoing:null,nextRequestTimer:null,
-        budget:BURST,budgetAt:performance.now(),stopPending:null,cancelledStart:null};
+        format:LEGACY,budget:0,budgetAt:performance.now(),stopPending:null,cancelledStart:null};
       this.session=s;this.changed();
       try {
-        const data=await this.api('communities/'+t.communityId+'/channels/'+t.channelId+'/media-web-ticket',{},s.abort.signal);
+        const data=await this.ticket(s);
         if(!this.current(s))return;
-        if(!data||typeof data.ticket!=='string'||!TICKET.test(data.ticket)||data.expiresIn!==15)throw new Error('invalid media ticket');
         const ws=new WebSocket('wss://'+location.host+'/api/communities/'+t.communityId+'/channels/'+t.channelId+'/media-web',
-          [PROTOCOL,PREFIX+data.ticket]);
+          [s.format.protocol,PREFIX+data.ticket]);
         data.ticket='';
         s.ws=ws;ws.binaryType='arraybuffer';
         s.readyTimer=setTimeout(()=>this.fail(s,'Видео-сервер не ответил.'),12000);
-        ws.onopen=()=>{if(this.current(s)&&ws.protocol!==PROTOCOL)this.fail(s,'Неверный видео-протокол.');};
+        ws.onopen=()=>{if(this.current(s)&&ws.protocol!==s.format.protocol)this.fail(s,'Неверный видео-протокол.');};
         ws.onmessage=e=>this.receive(s,e);
         ws.onerror=()=>this.fail(s,'Не удалось открыть защищённое видео-соединение (WSS). Проверьте сеть и подключитесь снова.');
         ws.onclose=e=>{
@@ -259,7 +285,7 @@
       }
     }
     send(s,body) {
-      if(!this.current(s)||s.ws?.readyState!==WebSocket.OPEN||s.ws.bufferedAmount>MAX_BUFFER){
+      if(!this.current(s)||s.ws?.readyState!==WebSocket.OPEN||s.ws.bufferedAmount>maxBuffer(s.source?.profile||'legacy')){
         this.fail(s,'Видео-соединение перегружено.');return false;
       }
       try{s.ws.send(JSON.stringify(body));return true;}catch{this.fail(s,'Видео-соединение завершено.');return false;}
@@ -275,20 +301,24 @@
       let m;try{m=JSON.parse(event.data);}catch{return this.fail(s,'Неверный ответ видео-сервера.');}
       if(this.phase==='connecting'){
         if(!keys(m,'type','version','communityId','channelId','selfId','codec','participants','streams')||
-           m.type!=='ready'||m.version!==1||m.communityId!==s.communityId||m.channelId!==s.channelId||
-           m.selfId!==s.selfId||m.codec!=='jpeg1'||s.ws.protocol!==PROTOCOL)return this.fail(s,'Неверный видео-протокол.');
-        const roster=validRoster(m.participants,m.streams,s.selfId);
+           m.type!=='ready'||m.version!==s.format.version||m.communityId!==s.communityId||m.channelId!==s.channelId||
+           m.selfId!==s.selfId||m.codec!==s.format.codec||s.ws.protocol!==s.format.protocol)return this.fail(s,'Неверный видео-протокол.');
+        const roster=validRoster(m.participants,m.streams,s.selfId,s.format.version);
         if(!roster)return this.fail(s,'Неверный список видео-участников.');
-        clearTimeout(s.readyTimer);this.phase='ready';this.issue='';this.applyRoster(s,roster);return;
+        clearTimeout(s.readyTimer);this.phase='ready';this.issue='';s.statsTimer=setInterval(()=>this.updateStats(s),1000);this.applyRoster(s,roster);return;
       }
       if(keys(m,'type','n')&&m.type==='ping'&&u32(m.n)){this.send(s,{type:'pong',n:m.n});return;}
       if(keys(m,'type','participants','streams')&&m.type==='roster') {
-        const roster=validRoster(m.participants,m.streams,s.selfId);
+        const roster=validRoster(m.participants,m.streams,s.selfId,s.format.version);
         if(!roster)return this.fail(s,'Неверный список трансляций.');
         return this.applyRoster(s,roster);
       }
-      if(keys(m,'type','streamId','kind','width','height','fps')&&m.type==='started'&&nonzero(m.streamId)&&kind(m.kind)&&dimensions(m.width,m.height)&&fps(m.fps))
-        return this.started(s,m);
+      if(m.type==='started'){
+        const profile=s.format.version===2?m.profile:'legacy';
+        const shape=s.format.version===2?keys(m,'type','streamId','kind','width','height','fps','profile'):keys(m,'type','streamId','kind','width','height','fps');
+        if(shape&&nonzero(m.streamId)&&kind(m.kind)&&validProfile(profile,m.kind)&&dimensions(m.width,m.height,profile)&&fps(m.fps,profile))return this.started(s,{...m,profile});
+        return this.fail(s,'Видео-сервер подтвердил неверный поток.');
+      }
       if(keys(m,'type','streamId')&&m.type==='stopped'&&nonzero(m.streamId)){
         if(s.stopPending===m.streamId){s.stopPending=null;clearTimeout(s.stopTimer);}
         this.changed();return;
@@ -323,16 +353,17 @@
     async start(which) {
       const s=this.session,caps=this.capabilities();
       if(!s||this.phase!=='ready'||s.source||s.cancelledStart||s.stopPending||!kind(which)||!caps[which])return;
+      const effective=effectiveSettings(which,this.settings,s.format.version);
       const src={kind:which,phase:'permission',generation:++this.generation,stream:null,video:null,canvas:null,overlay:null,
-        timer:null,streamId:null,sent:0,dropped:0,seq:0,quality:QUALITY[this.settings.quality]||.58};
+        ...effective,effectiveFps:effective.fps,autoQuality:this.settings.quality==='auto',maxQuality:this.settings.quality==='auto'?(effective.profile==='screen'?.88:.78):effective.quality,timer:null,streamId:null,sent:0,dropped:0,bytesSent:0,seq:0,pressure:0,stable:0};
       this.issue='';s.source=src;this.changed();
       let stream,stage='permission';
       try {
-        const size=PRESETS[this.settings.resolution];
+        const size=PRESETS[src.resolution];
         // Invoke the capture/chooser immediately in the user's click. No mic
         // or system audio is requested by the visual feature.
-        if(which==='screen')stream=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:this.settings.fps}},audio:false});
-        else stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:size[0]},height:{ideal:size[1]},frameRate:{ideal:this.settings.fps}},audio:false});
+        if(which==='screen')stream=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:src.fps}},audio:false});
+        else stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:size[0]},height:{ideal:size[1]},frameRate:{ideal:src.fps}},audio:false});
         if(!this.current(s)||s.source!==src){stopStream(stream);return;}
         if(document.hidden){stopStream(stream);this.disconnect('Разрешение получено в скрытой вкладке. Откройте Takt и включите источник снова.');return;}
         clearTimeout(s.permissionHiddenTimer);s.permissionHidden=false;
@@ -349,13 +380,13 @@
         src.phase='preview';this.changed();
         await playPreview(video);
         if(!this.current(s)||s.source!==src)return;
-        const fitted=fit(video.videoWidth,video.videoHeight,this.settings.resolution);
+        const fitted=fit(video.videoWidth,video.videoHeight,src.resolution,src.profile);
         if(!fitted)throw new Error('invalid preview');
-        Object.assign(src,fitted);src.fps=this.settings.fps;
+        Object.assign(src,fitted);
         src.canvas=document.createElement('canvas');src.canvas.width=src.width;src.canvas.height=src.height;
         src.overlay=document.createElement('canvas');src.overlay.width=src.width;src.overlay.height=src.height;
         src.phase='starting';
-        if(!this.send(s,{type:'start',kind:src.kind,width:src.width,height:src.height,fps:src.fps,controlCapable:src.kind==='screen'}))return;
+        if(!this.send(s,{type:'start',kind:src.kind,width:src.width,height:src.height,fps:src.fps,controlCapable:src.kind==='screen',...(s.format.version===2?{profile:src.profile}:{})}))return;
         s.startTimer=setTimeout(()=>this.fail(s,'Видео-сервер не подтвердил трансляцию.'),6000);
         this.changed();
       }catch(e){
@@ -379,68 +410,111 @@
         clearTimeout(s.startTimer);s.cancelledStart=null;
         this.requestStop(s,m.streamId);this.changed();return;
       }
-      if(!src||src.phase!=='starting'||src.kind!==m.kind||src.width!==m.width||src.height!==m.height||src.fps!==m.fps)
+      if(!src||src.phase!=='starting'||src.kind!==m.kind||src.width!==m.width||src.height!==m.height||src.fps!==m.fps||src.profile!==m.profile)
         return this.fail(s,'Видео-сервер подтвердил неверный поток.');
       clearTimeout(s.startTimer);
       src.streamId=m.streamId;src.phase='active';src.lastStats=performance.now();src.seq=0;
+      s.budget=PROFILES[src.profile].jpeg+9;s.budgetAt=performance.now();
       this.changed();void this.encode(s,src);
     }
-    replenish(s) {
-      const now=performance.now();
-      s.budget=Math.min(BURST,s.budget+Math.max(0,now-s.budgetAt)*RATE/1000);s.budgetAt=now;
+    replenish(s,src) {
+      const limits=PROFILES[src.profile],now=performance.now();
+      s.budget=Math.min(limits.jpeg+9,s.budget+Math.max(0,now-s.budgetAt)*limits.rate/1000);s.budgetAt=now;
+    }
+    adapt(src,poor,size=0,elapsed=0) {
+      const limits=PROFILES[src.profile],target=limits.rate/Math.max(1,src.effectiveFps);
+      if(poor){
+        src.stable=0;src.pressure++;
+        // Screen readability prefers fewer frames over heavy JPEG artifacts;
+        // camera motion first reduces compression quality, then frame rate.
+        if(src.profile==='screen'&&src.effectiveFps>2&&src.pressure>=2){
+          src.effectiveFps--;src.pressure=0;
+        }else if(src.autoQuality&&src.quality>.32){
+          src.quality=Math.max(.28,src.quality-.045);
+        }else if(src.effectiveFps>1&&src.pressure>=2){
+          src.effectiveFps--;src.pressure=0;
+        }else if(src.autoQuality)src.quality=Math.max(.20,src.quality-.025);
+        return;
+      }
+      src.pressure=0;src.stable++;
+      if(src.autoQuality&&size<target*.70&&src.stable%3===0)src.quality=Math.min(src.maxQuality,src.quality+.015);
+      if(src.stable>=8&&src.effectiveFps<src.fps&&
+         size*1.15<limits.rate/(src.effectiveFps+1)&&elapsed<.7*1000/(src.effectiveFps+1)){
+        src.effectiveFps++;src.stable=0;
+      }
+    }
+    updateStats(s) {
+      if(!this.current(s)||document.hidden)return;
+      const now=performance.now(),src=s.source;
+      if(src?.phase==='active') {
+        const elapsed=Math.max(1,now-src.lastStats);
+        src.actualFps=(src.sent-(src.statsSent||0))*1000/elapsed;
+        src.kbps=(src.bytesSent-(src.statsBytes||0))*8/elapsed;
+        src.statsSent=src.sent;src.statsBytes=src.bytesSent;src.lastStats=now;
+      }
+      for(const w of s.watchers.values()){
+        const elapsed=Math.max(1,now-w.lastStats);
+        w.actualFps=(w.frames-(w.statsFrames||0))*1000/elapsed;
+        w.kbps=(w.bytes-(w.statsBytes||0))*8/elapsed;
+        w.statsFrames=w.frames;w.statsBytes=w.bytes;w.lastStats=now;
+      }
+      this.changed('stats');
     }
     async encode(s,src) {
       if(!this.current(s)||s.source!==src||src.phase!=='active'||document.hidden)return;
-      const began=performance.now(),period=1000/src.fps;
+      const began=performance.now(),limits=PROFILES[src.profile],period=1000/src.effectiveFps;
+      let sent=false,size=0,encodeElapsed=0;
       try {
         if(s.ws?.readyState!==WebSocket.OPEN)return this.fail(s,'Видео-соединение завершено.');
         if(src.video.paused) {
           // Resume only the same, already-authorized stream; never reacquire
-          // a device or a ticket. Repeated interruption ends the source.
+          // a device or ticket. Repeated interruption ends the source.
           if(src.lastResumeAt&&began-src.lastResumeAt<5000)throw new Error('preview paused');
           src.lastResumeAt=began;await playPreview(src.video);
           if(!this.current(s)||s.source!==src||document.hidden)return;
         }
-        if(s.ws.bufferedAmount>MAX_BUFFER-MAX_JPEG||src.video.readyState<2) {src.dropped++;if(this.settings.quality==='auto')src.quality=Math.max(.25,src.quality-.04);}
-        else {
+        this.replenish(s,src);
+        if(s.ws.bufferedAmount<=32768&&s.budget>=4096&&src.video.readyState>=2) {
           const ctx=src.canvas.getContext('2d',{alpha:false});
           const vw=src.video.videoWidth,vh=src.video.videoHeight;
           if(vw<1||vh<1)throw new Error('source unavailable');
           const scale=Math.min(src.width/vw,src.height/vh),dw=vw*scale,dh=vh*scale;
           ctx.fillStyle='#0d101c';ctx.fillRect(0,0,src.width,src.height);
+          ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';
           ctx.drawImage(src.video,(src.width-dw)/2,(src.height-dh)/2,dw,dh);
           let blob=await new Promise(resolve=>src.canvas.toBlob(resolve,'image/jpeg',src.quality));
-          if(!this.current(s)||s.source!==src)return;
-          if(blob) {
-            // Re-encode once with lower JPEG quality if the first result is
-            // too large; no queue or replay on failure.
-            if(blob.size>MAX_JPEG){src.quality=Math.max(.2,src.quality-.15);blob=await new Promise(resolve=>src.canvas.toBlob(resolve,'image/jpeg',src.quality));}
-            if(!this.current(s)||s.source!==src)return;
-            if(blob&&blob.size<=MAX_JPEG+8192) {
-              const raw=new Uint8Array(await blob.arrayBuffer());
-              if(!this.current(s)||s.source!==src)return;
-              const parsed=inspectJpeg(raw,true),jpeg=parsed?.bytes;
-              this.replenish(s);
-              if(jpeg&&jpeg.length<=MAX_JPEG&&parsed.width===src.width&&parsed.height===src.height&&
-                 s.budget>=jpeg.length+9&&s.ws.bufferedAmount+jpeg.length+9<=MAX_BUFFER&&performance.now()-began<1000) {
-                if(src.seq>0xffffffff){this.stopLocal(s,true);this.changed();return;}
-                const packet=new Uint8Array(9+jpeg.length);packet[0]=1;
-                const v=new DataView(packet.buffer);v.setUint32(1,src.streamId,false);v.setUint32(5,src.seq++,false);
-                packet.set(jpeg,9);s.ws.send(packet);s.budget-=packet.length;src.sent++;
-                if(this.settings.quality==='auto'){
-                  const target=RATE/src.fps;
-                  if(jpeg.length>target)src.quality=Math.max(.25,src.quality-.04);
-                  else if(jpeg.length<target*.60)src.quality=Math.min(.75,src.quality+.012);
-                }
-              }else{src.dropped++;if(this.settings.quality==='auto')src.quality=Math.max(.25,src.quality-.05);}
-            }else src.dropped++;
-          }else src.dropped++;
+          if(!this.current(s)||s.source!==src||document.hidden)return;
+          // One bounded re-encode only. Metadata and all binary frames are
+          // still checked against the exact negotiated JPEG profile.
+          if(blob&&blob.size>limits.jpeg){
+            src.quality=Math.max(.20,src.quality-.13);
+            blob=await new Promise(resolve=>src.canvas.toBlob(resolve,'image/jpeg',src.quality));
+          }
+          if(!this.current(s)||s.source!==src||document.hidden)return;
+          if(blob&&blob.size<=limits.jpeg+8192){
+            const raw=new Uint8Array(await blob.arrayBuffer());
+            if(!this.current(s)||s.source!==src||document.hidden)return;
+            const parsed=inspectJpeg(raw,true,src.profile),jpeg=parsed?.bytes;
+            this.replenish(s,src);encodeElapsed=performance.now()-began;
+            if(jpeg&&jpeg.length<=limits.jpeg&&parsed.width===src.width&&parsed.height===src.height&&
+               s.budget>=jpeg.length+9&&s.ws.bufferedAmount+jpeg.length+9<=maxBuffer(src.profile)&&
+               encodeElapsed<Math.max(250,period*2)){
+              if(src.seq>0xffffffff){this.stopLocal(s,true);this.changed();return;}
+              const packet=new Uint8Array(9+jpeg.length);packet[0]=1;
+              const v=new DataView(packet.buffer);v.setUint32(1,src.streamId,false);v.setUint32(5,src.seq++,false);
+              packet.set(jpeg,9);s.ws.send(packet);s.budget-=packet.length;src.sent++;src.bytesSent+=packet.length;
+              src.lastSendAt=performance.now();size=packet.length;sent=true;
+            }
+          }
         }
+        if(!sent)src.dropped++;
+        this.adapt(src,!sent||encodeElapsed>period,size,encodeElapsed);
       }catch{if(this.current(s)&&s.source===src){this.stopLocal(s,true);this.issue='Видео приостановлено браузером или устройством. Включите источник снова.';this.onNotice?.(this.issue);this.changed();}return;}
-      if(!this.current(s)||s.source!==src)return;
-      if(performance.now()-src.lastStats>1000){src.lastStats=performance.now();this.changed('stats');}
-      // Never send a burst of overdue frames. A source runs one encoder only.
-      src.timer=setTimeout(()=>{void this.encode(s,src);},Math.max(1,period-(performance.now()-began)));
+      if(!this.current(s)||s.source!==src||document.hidden)return;
+      // Never send a burst of overdue frames: also pace from the last actual
+      // send. A single encoder and bounded byte bucket share the server cap.
+      const now=performance.now(),delay=1000/src.effectiveFps;
+      src.timer=setTimeout(()=>{void this.encode(s,src);},Math.max(1,delay-(now-began),src.lastSendAt?src.lastSendAt+delay-now:0));
     }
     stop(){const s=this.session;if(s){this.issue='';this.stopLocal(s,true);this.changed();}}
     requestStop(s,id) {
@@ -467,7 +541,7 @@
       const info=s.streams.find(x=>x.streamId===streamId&&x.ownerId!==s.selfId);
       if(!info)return;
       const canvas=document.createElement('canvas');canvas.width=info.width;canvas.height=info.height;
-      const watcher={phase:'pending',canvas,info,decoding:false,lastSeq:-1,frames:0,decodeFailures:0};
+      const watcher={phase:'pending',canvas,info,decoding:false,lastSeq:-1,frames:0,dropped:0,bytes:0,lastStats:performance.now(),decodeFailures:0};
       canvas.addEventListener('pointermove',e=>this.pointerMove(s,watcher,e));
       this.issue='';s.watchers.set(streamId,watcher);if(!this.send(s,{type:'watch',streamId,enabled:true}))return;
       this.changed();
@@ -481,7 +555,7 @@
     }
     viewerElement(id){return this.session?.watchers.get(id)?.canvas||null;}
     async receiveFrame(s,event) {
-      if(this.phase!=='ready'||!(event.data instanceof ArrayBuffer)||event.data.byteLength<=17||event.data.byteLength>17+MAX_JPEG)
+      if(this.phase!=='ready'||!(event.data instanceof ArrayBuffer)||event.data.byteLength<=17||event.data.byteLength>17+PROFILES[s.format.version===2?'screen':'legacy'].jpeg)
         return this.fail(s,'Неверный видео-пакет.');
       const v=new DataView(event.data);
       if(v.getUint8(0)!==2)return this.fail(s,'Неверный видео-пакет.');
@@ -490,9 +564,11 @@
       const w=s.watchers.get(streamId),info=s.streams.find(x=>x.streamId===streamId&&x.ownerId===ownerId);
       if(!w||!info||w.phase!=='watching'||seq<=w.lastSeq)return;
       w.lastSeq=seq;
-      if(w.decoding||performance.now()-event.timeStamp>500)return;
-      const parsed=inspectJpeg(new Uint8Array(event.data,17),false);
-      if(!parsed||parsed.width!==info.width||parsed.height!==info.height)return;
+      if(event.data.byteLength>17+PROFILES[info.profile].jpeg)return this.fail(s,'Неверный размер видео-кадра.');
+      w.bytes+=event.data.byteLength;
+      if(w.decoding||performance.now()-event.timeStamp>500){w.dropped++;return;}
+      const parsed=inspectJpeg(new Uint8Array(event.data,17),false,info.profile);
+      if(!parsed||parsed.width!==info.width||parsed.height!==info.height){w.dropped++;return;}
       w.decoding=true;
       let bitmap;
       try {
@@ -502,7 +578,7 @@
         const recovered=w.decodeFailures>=3;
         if(w.frames++===0||recovered){if(recovered)this.issue='';this.changed('first-frame');}
         w.decodeFailures=0;
-      }catch{if(this.current(s)&&s.watchers.get(streamId)===w&&++w.decodeFailures===3){this.issue='Кадры поступают, но браузер не смог декодировать видео. Остановите просмотр и попробуйте снова.';this.changed();}}finally{if(typeof bitmap?.close==='function')bitmap.close();else bitmap?.removeAttribute('src');w.decoding=false;}
+      }catch{w.dropped++;if(this.current(s)&&s.watchers.get(streamId)===w&&++w.decodeFailures===3){this.issue='Кадры поступают, но браузер не смог декодировать видео. Остановите просмотр и попробуйте снова.';this.changed();}}finally{if(typeof bitmap?.close==='function')bitmap.close();else bitmap?.removeAttribute('src');w.decoding=false;}
     }
     setViewVisible(visible) {
       this.viewVisible=Boolean(visible);
@@ -613,7 +689,7 @@
       const s=this.session;this.session=null;
       this.phase='idle';this.issue=message;if(!preserve)this.target=null;
       if(s){
-        s.abort.abort();for(const t of [s.readyTimer,s.startTimer,s.stopTimer,s.grantTimer,s.pointerTimer,s.inTimer,s.outTimer,s.permissionHiddenTimer])clearTimeout(t);
+        s.abort.abort();clearInterval(s.statsTimer);for(const t of [s.readyTimer,s.startTimer,s.stopTimer,s.grantTimer,s.pointerTimer,s.inTimer,s.outTimer,s.permissionHiddenTimer])clearTimeout(t);
         this.stopLocal(s,false);for(const id of [...s.watchers.keys()])this.removeWatcher(s,id,false);
         if(s.ws){s.ws.onmessage=s.ws.onopen=s.ws.onerror=s.ws.onclose=null;safe(()=>s.ws.close(1000));}
       }

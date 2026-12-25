@@ -33,3 +33,16 @@ test('bounded actual baseline JPEG and removal of EXIF/comment metadata',()=>{
   const hidden=Buffer.concat([fixture.subarray(0,-2),Buffer.from([255,225,0,4,1,2,255,217])]);
   assert.equal(inspectJpeg(hidden,true),null);
 });
+
+test('720p screen profile is bounded and legacy/motion still reject enhanced dimensions',()=>{
+  const check=(w,h,res,profile)=>JSON.stringify(fit(w,h,res,profile));
+  assert.equal(check(3840,2160,720,'screen'),'{"width":1280,"height":720}');
+  assert.equal(check(1080,1920,720,'screen'),'{"width":720,"height":1280}');
+  assert.equal(check(3840,2160,720,'motion'),'{"width":960,"height":540}');
+  assert.equal(check(3840,2160,720,'legacy'),'{"width":960,"height":540}');
+  const header=Buffer.from(fixture),sof=header.indexOf(Buffer.from([255,192]));
+  header.writeUInt16BE(720,sof+5);header.writeUInt16BE(1280,sof+7);
+  assert.equal(inspectJpeg(header,false,'legacy'),null);
+  assert.equal(inspectJpeg(header,false,'motion'),null);
+  assert.deepEqual([inspectJpeg(header,false,'screen').width,inspectJpeg(header,false,'screen').height],[1280,720]);
+});

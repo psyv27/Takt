@@ -16,6 +16,7 @@ import {testCertificate} from '../accounts/test-cert.mjs';
 
 const {WebSocket:NativeSocket}=createRequire(new URL('../accounts/package.json',import.meta.url))('ws');
 const browser=process.env.TAKT_TEST_BROWSER;
+const expectV2=process.env.TAKT_EXPECT_V2==='1';
 const screenshots=process.env.TAKT_MEDIA_SCREENSHOTS;
 if(screenshots){assert.ok(isAbsolute(screenshots));mkdirSync(screenshots,{recursive:true});}
 const creds=username=>({username,password:randomBytes(24).toString('base64url')});
@@ -62,10 +63,10 @@ for(const mobileEntry of [false,true]) test(
     const room=(await call('/api/communities/'+cid,undefined,a.cookie)).data;
     const chid=room.channels.find(ch=>ch.kind==='voice').id;
     const textid=room.channels.find(ch=>ch.kind==='text').id;
-    async function native(account) {
-      const grant=(await call('/api/communities/'+cid+'/channels/'+chid+'/media-ticket',{},account.cookie)).data;
+    async function native(account,wide=false) {
+      const grant=(await call('/api/communities/'+cid+'/channels/'+chid+'/media-ticket',wide?{version:2}:{},account.cookie)).data;
       const socket=new NativeSocket(origin.replace('https:','wss:')+'/api/communities/'+cid+'/channels/'+chid+'/media',
-        ['takt.media.jpeg.v1'],{ca:tls.cert,minVersion:'TLSv1.3',handshakeTimeout:5000,
+        [wide?'takt.media.jpeg.v2':'takt.media.jpeg.v1'],{ca:tls.cert,minVersion:'TLSv1.3',handshakeTimeout:5000,
           headers:{Origin:origin,'X-Takt':'1',Authorization:'TaktMedia '+grant.ticket}});
       const data={socket,ready:null,participants:[],streams:[],frames:[],events:[],seq:0};
       natives.push(data);
@@ -86,7 +87,7 @@ for(const mobileEntry of [false,true]) test(
       },'native '+type);
       return data;
     }
-    const p1=await native(a),p2=await native(b);
+    const p1=await native(a,expectV2),p2=await native(b);
     const webId=webAccount.data.user.id;
     let startupDiagnostics='';
     child=spawn(browser,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check',
@@ -184,7 +185,7 @@ for(const mobileEntry of [false,true]) test(
       Object.defineProperty(md,'getDisplayMedia',{configurable:true,value:async c=>{
         window.__displayCalls++;if(c.audio)throw new Error('visual audio must be false');
         if(window.__displayCalls===1)throw new DOMException('fixture','NotAllowedError');
-        const cv=document.createElement('canvas');cv.width=640;cv.height=360;const d=cv.getContext('2d');
+        const cv=document.createElement('canvas');cv.width=window.__enhancedFixture?1280:640;cv.height=window.__enhancedFixture?720:360;const d=cv.getContext('2d');if(window.__enhancedFixture)d.scale(2,2);
         let n=0;const draw=()=>{d.fillStyle='#252746';d.fillRect(0,0,640,360);d.fillStyle='#9187ff';d.fillRect(24+n%120,45,410,215);d.fillStyle='#111723';d.fillRect(70,84,280,135);d.fillStyle='#fff';d.font='24px sans-serif';d.fillText('SYNTHETIC SCREEN',82,147);n+=9;};
         draw();window.__timers.push(setInterval(draw,180));
         const stream=cv.captureStream(5);window.__streams.push(stream);return stream;
@@ -205,10 +206,12 @@ for(const mobileEntry of [false,true]) test(
       await gesture('.voice-room-controls button[aria-label="Выключить микрофон"]');
       await when('voice.snapshot()?.micOn===false','mobile touch mute');
     }
-    assert.ok(await evaluate('media.session.ws.protocol==="takt.media.jpeg.v1"&&!media.session.ws.url.includes("?")'));
+    const version=await evaluate('media.snapshot().version');if(expectV2)assert.equal(version,2);
+    assert.ok(await evaluate('media.session.ws.protocol===(media.snapshot().version===2?"takt.media.jpeg.v2":"takt.media.jpeg.v1")&&!media.session.ws.url.includes("?")'));
+    await evaluate('window.__enhancedFixture='+String(expectV2));
     await gesture('button[aria-label="Качество видео"]');
     await has('#modal','Качество видео');
-    await evaluate(`(()=>{const selects=document.querySelectorAll('#modal select');selects[0].value='360';selects[1].value='3';selects[0].dispatchEvent(new Event('change',{bubbles:true}));})()`);
+    await evaluate(`(()=>{const resolution=document.querySelector('#media-resolution'),rate=document.querySelector('#media-fps'),profile=document.querySelector('#media-profile');resolution.value='${expectV2?540:360}';rate.value='${expectV2?10:3}';profile.value='${expectV2?'motion':'legacy'}';resolution.dispatchEvent(new Event('change',{bubbles:true}));})()`);
     await click('#modal .icon-button');
     await when('!document.querySelector("#modal").open&&media.viewVisible','quality settings closed');
     await gesture('button.camera-start');
@@ -221,6 +224,7 @@ for(const mobileEntry of [false,true]) test(
     assert.ok(await evaluate('window.__cameraGrace&&voice.snapshot()?.phase==="ready"&&voice.session.playbackGate.gain.value===1&&!document.hidden'),'temporary permission prompt preserves inactive voice and media sockets');
     assert.ok(await evaluate('media.session.source.video.isConnected&&media.session.source.video.muted&&media.session.source.video.playsInline&&!media.session.source.video.paused'));
     const cam=await evaluate('media.snapshot().source.streamId');
+    if(expectV2){assert.equal(await evaluate('media.snapshot().source.profile'),'motion');assert.equal(await evaluate('media.snapshot().source.fps'),10);}
     await until(()=>p1.streams.some(x=>x.streamId===cam),'native sees camera');
     p1.send({type:'watch',streamId:cam,enabled:true});
     await p1.event('watching',x=>x.streamId===cam&&x.enabled);
@@ -228,6 +232,7 @@ for(const mobileEntry of [false,true]) test(
     assert.equal(cameraFrame.readBigUInt64BE(1),BigInt(webId));
     assert.equal(cameraFrame[17],255);assert.equal(cameraFrame[18],216);
     assert.equal(p2.frames.length,0,'nonwatching native receives no frames');
+    if(expectV2)assert.ok(!p2.streams.some(x=>x.streamId===cam),'legacy roster does not expose enhanced stream');
     await when('media.snapshot().source.sent>=2','camera encoder active');
     // A first successful JPEG is not enough: mobile users reported a frozen
     // one-frame preview. Watch actual camera clock, visual pixels and native
@@ -271,6 +276,21 @@ for(const mobileEntry of [false,true]) test(
     assert.ok(pixels.size>=3,'visible live camera pixels change');
     assert.ok(await evaluate('window.__motionVideo.currentTime>'+String(startTime+3.5)+'&&window.__videoDetach===0&&!window.__motionVideo.paused'),'preview clock advances without detach/pause');
     await evaluate('window.__motionObserver.disconnect()');
+    if(expectV2){
+      const motionFps=seenSeq.size*1000/(Date.now()-beginMotion);
+      console.log('enhanced motion native JPEG sequences',seenSeq.size,'unique payloads',jpegDigests.size,'observed fps',motionFps.toFixed(1));
+      assert.ok(motionFps>5,'enhanced observed motion exceeds legacy 5fps cap');
+      const before=await evaluate('({sent:media.session.source.sent,dropped:media.session.source.dropped,quality:media.session.source.quality,fps:media.session.source.effectiveFps})');
+      // A bounded network-pressure signal on the actual WebSocket client, not
+      // a physical network or other user traffic change. No outgoing backlog.
+      await evaluate('Object.defineProperty(media.session.ws,"bufferedAmount",{configurable:true,get:()=>40000})');
+      await delay(1000);
+      const after=await evaluate('({sent:media.session.source.sent,dropped:media.session.source.dropped,quality:media.session.source.quality,fps:media.session.source.effectiveFps})');
+      assert.ok(after.dropped>before.dropped&&after.sent<=before.sent+1,'backpressure drops rather than queues frames');
+      assert.ok(after.quality<before.quality||after.fps<before.fps,'Auto adapts compression or fps');
+      await evaluate('delete media.session.ws.bufferedAmount');
+      await when('media.session.source.sent>'+String(after.sent),'visual recovers after bounded pressure');
+    }
     if(mobileEntry)await send('Emulation.setTouchEmulationEnabled',{enabled:false});
     await send('Emulation.setDeviceMetricsOverride',{width:1536,height:1024,deviceScaleFactor:1,mobile:false});
     await capture('Takt-Web-Camera.png');
@@ -295,6 +315,20 @@ for(const mobileEntry of [false,true]) test(
     await until(()=>!p1.streams.some(x=>x.streamId===cam),'camera stopped');
     await when('!media.snapshot().transition','camera stop acknowledged');
     assert.ok(await evaluate('window.__streams.every(s=>s.getTracks().every(t=>t.readyState==="ended"))'));
+    if(expectV2){
+      // Explicit compatible profile on the same v2 session must still be
+      // visible and decodable by the old native viewer.
+      await evaluate('media.setSettings({profile:"legacy",resolution:360,fps:3,quality:"auto"})');
+      await gesture('button.camera-start');
+      await when('media.snapshot().source?.phase==="active"','explicit legacy source on enhanced session');
+      const legacy=await evaluate('media.snapshot().source.streamId');
+      await until(()=>p2.streams.some(x=>x.streamId===legacy),'old native sees compatible source');
+      p2.send({type:'watch',streamId:legacy,enabled:true});await p2.event('watching',x=>x.streamId===legacy);
+      const legacyFrame=await until(()=>p2.frames.find(x=>x.readUInt32BE(9)===legacy),'old native receives compatible JPEG');
+      assert.ok(legacyFrame.length<=17+49152);await gesture('button.source-stop');
+      await when('!media.snapshot().transition','compatible source stopped');
+      assert.ok(await evaluate('window.__streams.every(s=>s.getTracks().every(t=>t.readyState==="ended"))'));
+    }
     await evaluate('window.__grantWhileHidden=true');
     await gesture('button.camera-start');
     await when('document.hidden&&media.snapshot().phase==="idle"','hidden permission grant closes media');
@@ -302,15 +336,32 @@ for(const mobileEntry of [false,true]) test(
     await evaluate('delete document.hidden;document.dispatchEvent(new Event("visibilitychange"));');
     await gesture('#media-workspace button.primary');
     await when('media.snapshot().phase==="ready"','explicit media reconnect after hidden grant');
+    if(expectV2)await evaluate('media.setSettings({profile:"screen",resolution:720,fps:6,quality:"auto"})');
     await gesture('button.screen-start');
     await when('window.__displayCalls===1&&media.snapshot().source===null','display permission denied');
     await gesture('button.screen-start');
     await when('media.snapshot().source?.kind==="screen"&&media.snapshot().source?.phase==="active"','synthetic display stream active');
     const screen=await evaluate('media.snapshot().source.streamId');
+    if(expectV2){assert.ok(await evaluate('media.snapshot().source.profile==="screen"&&media.snapshot().source.width===1280&&media.snapshot().source.height===720&&media.snapshot().source.fps===6'));}
     await until(()=>p1.streams.some(x=>x.streamId===screen),'native sees synthetic screen');
     p1.send({type:'watch',streamId:screen,enabled:true});
     await p1.event('watching',x=>x.streamId===screen);
-    await until(()=>p1.frames.some(x=>x.readUInt32BE(9)===screen),'native receives synthetic screen JPEG');
+    const screenFrame=await until(()=>p1.frames.find(x=>x.readUInt32BE(9)===screen),'native receives synthetic screen JPEG');
+    assert.ok(screenFrame.length<=17+(expectV2?98304:49152));
+    if(expectV2){
+      const screenSamples=new Map(),digests=new Set(),began=Date.now();
+      while(Date.now()-began<5200){
+        for(const packet of p1.frames)if(packet.readUInt32BE(9)===screen){
+          screenSamples.set(packet.readUInt32BE(13),packet.length);digests.add(createHash('sha256').update(packet.subarray(17)).digest('hex'));
+          assert.ok(packet.length<=17+98304);
+        }
+        await delay(230);
+      }
+      const elapsed=(Date.now()-began)/1000,bytes=[...screenSamples.values()].reduce((a,b)=>a+b,0);
+      console.log('enhanced 720p screen unique JPEGs',digests.size,'native sequences',screenSamples.size,'observed fps',(screenSamples.size/elapsed).toFixed(1),'observed KiB/s',(bytes/elapsed/1024).toFixed(1));
+      assert.ok(screenSamples.size>=15&&digests.size>=5,'continuous 720p animated screen reaches native peer');
+      assert.ok(bytes<=elapsed*160*1024+98304*2,'screen sustained wire rate and burst remain bounded');
+    }
     // Owner sees the authenticated requester's actual account name. Explicit
     // deny followed by a new explicit allow; no pointer before grant.
     p1.send({type:'control.request',streamId:screen});await p1.event('control.pending');
@@ -341,7 +392,7 @@ for(const mobileEntry of [false,true]) test(
     await until(()=>!p1.streams.some(x=>x.streamId===screen),'native sees display stopped');
     // Now native owner starts a screen and the browser is a real viewer.
     const jpeg=await evaluate(`(()=>{const c=document.createElement('canvas');c.width=320;c.height=180;const d=c.getContext('2d');d.fillStyle='#3d347e';d.fillRect(0,0,320,180);d.fillStyle='#f4c6a2';d.fillRect(50,45,220,90);d.fillStyle='#24243a';d.font='18px sans-serif';d.fillText('NATIVE TEST',96,98);const raw=Uint8Array.from(atob(c.toDataURL('image/jpeg',.55).split(',')[1]),x=>x.charCodeAt(0));const clean=TaktMedia.inspectJpeg(raw,true);if(!clean)throw new Error('fixture JPEG');return btoa(String.fromCharCode(...clean.bytes));})()`);
-    p1.send({type:'start',kind:'screen',width:320,height:180,fps:3,controlCapable:true});
+    p1.send({type:'start',kind:'screen',width:320,height:180,fps:3,controlCapable:true,...(expectV2?{profile:'screen'}:{})});
     const nativeScreen=(await p1.event('started',x=>x.kind==='screen')).streamId;
     await when('media.snapshot().streams.some(x=>x.streamId==='+nativeScreen+')','browser sees native stream');
     // Exercise the actual bounded image-element decoder used where older

@@ -12,7 +12,7 @@ function harness(rate=48000) {
   const context=createContext({AudioWorkletProcessor:Processor,registerProcessor:(name,p)=>processors.set(name,p),
     sampleRate:rate,currentFrame:0,currentTime:0,Uint8Array,Float32Array});
   runInContext(code,context);
-  return {context,create:name=>new (processors.get(name))(),
+  return {context,create:(name,codec)=>new (processors.get(name))({processorOptions:{codec}}),
     send:(p,data)=>p.port.onmessage({data}),
     advance(n){context.currentFrame+=n;context.currentTime=context.currentFrame/rate;}};
 }
@@ -70,4 +70,43 @@ test('bounded playback mix applies per-person gain, local mute, stream identity 
   h.advance(48000*.25);
   p.process([],[[out]]);
   assert.ok(out.every(x=>x===0),'old current/queued speech dropped');
+});
+
+test('wideband captures real 5.5 kHz content at 44.1/48/96 kHz with bounded credit',()=>{
+  for(const rate of [44100,48000,96000]){
+    const h=harness(rate),p=h.create('takt-capture','pcmu16k40');
+    const decode=runInContext('pcmuDecode',h.context);
+    h.send(p,{type:'start',generation:3});
+    const samples=Float32Array.from({length:rate*.04},(_,i)=>.22*Math.sin(2*Math.PI*5500*i/rate));
+    p.process([[samples]],[[new Float32Array(samples.length)]]);
+    assert.equal(p.port.messages.length,1);
+    const data=p.port.messages[0].data;
+    assert.equal(data.length,640);
+    let sin=0,cos=0;
+    for(let i=0;i<data.length;i++){const v=decode(data[i]),phase=2*Math.PI*5500*i/16000;sin+=v*Math.sin(phase);cos+=v*Math.cos(phase);}
+    const magnitude=2*Math.hypot(sin,cos)/data.length;
+    assert.ok(magnitude>.06,'real high-band tone survived bounded decimation');
+    p.process([[samples]],[[new Float32Array(samples.length)]]);
+    assert.equal(p.port.messages.length,1,'one outstanding frame only');
+    h.send(p,{type:'credit',generation:3});
+    p.process([[samples]],[[new Float32Array(samples.length)]]);
+    assert.equal(p.port.messages.length,2);assert.equal(p.port.messages[1].dropped,1);
+  }
+});
+test('wideband playback primes two packets, caps queue and reports underrun without stale replay',()=>{
+  const h=harness(),p=h.create('takt-playback','pcmu16k40');
+  h.send(p,{type:'roster',peers:[{userId:2,streamId:5,mic:true,gain:1}]});
+  const frame=seq=>h.send(p,{type:'frame',userId:2,streamId:5,seq,at:h.context.currentTime,data:new Uint8Array(640).fill(0x80)});
+  frame(0);
+  let out=new Float32Array(128);p.process([],[[out]]);
+  assert.ok(out.every(x=>x===0),'not yet primed');
+  frame(1);p.process([],[[out]]);assert.ok(out.some(x=>x>.9),'two packets prime playback');
+  for(let i=2;i<7;i++)frame(i);
+  assert.equal(p.peers.get(2).queue.length,3,'bounded queue');
+  h.advance(48000*.25);p.process([],[[out]]);
+  assert.ok(out.every(x=>x===0),'stale speech never replayed');
+  frame(7);frame(8);
+  for(let i=0;i<34;i++){p.process([],[[out]]);h.advance(out.length);}
+  assert.ok(p.underruns>0);assert.ok(out.every(x=>Math.abs(x)<.01),'gap fades to silence');
+  h.send(p,{type:'clear'});p.process([],[[out]]);assert.ok(out.every(x=>x===0));
 });

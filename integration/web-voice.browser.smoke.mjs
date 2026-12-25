@@ -16,6 +16,7 @@ import {testCertificate} from '../accounts/test-cert.mjs';
 
 const {WebSocket:NativeSocket}=createRequire(new URL('../accounts/package.json',import.meta.url))('ws');
 const browser=process.env.TAKT_TEST_BROWSER;
+const expectV2=process.env.TAKT_EXPECT_V2==='1';
 const screenshots=process.env.TAKT_VOICE_SCREENSHOTS;
 if(screenshots){assert.ok(isAbsolute(screenshots));mkdirSync(screenshots,{recursive:true});}
 const creds=username=>({username,password:randomBytes(24).toString('base64url')});
@@ -37,7 +38,7 @@ for(const mobileEntry of [false,true]) test(
   wav.writeUInt32LE(16,16);wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);
   wav.writeUInt32LE(48000,24);wav.writeUInt32LE(96000,28);wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);
   wav.write('data',36);wav.writeUInt32LE(samples*2,40);
-  for(let i=0;i<samples;i++)wav.writeInt16LE(Math.round(6500*Math.sin(2*Math.PI*440*i/48000)),44+i*2);
+  for(let i=0;i<samples;i++)wav.writeInt16LE(Math.round(6500*Math.sin(2*Math.PI*440*i/48000)+(expectV2?4500*Math.sin(2*Math.PI*5500*i/48000):0)),44+i*2);
   writeFileSync(wave,wav);
   const tls=testCertificate();
   const spki=createHash('sha256').update(new X509Certificate(tls.cert).publicKey.export({type:'spki',format:'der'})).digest('base64');
@@ -72,12 +73,12 @@ for(const mobileEntry of [false,true]) test(
     const room=(await call('/api/communities/'+cid,undefined,a.cookie)).data;
     const chid=room.channels.find(ch=>ch.kind==='voice').id;
     const textid=room.channels.find(ch=>ch.kind==='text').id;
-    async function native(account) {
-      const grant=(await call('/api/communities/'+cid+'/channels/'+chid+'/voice-ticket',{},account.cookie)).data;
+    async function native(account,wide=false) {
+      const grant=(await call('/api/communities/'+cid+'/channels/'+chid+'/voice-ticket',wide?{version:2}:{},account.cookie)).data;
       const socket=new NativeSocket(origin.replace('https:','wss:')+'/api/communities/'+cid+'/channels/'+chid+'/voice',
-        ['takt.voice.pcmu.v1'],{ca:tls.cert,minVersion:'TLSv1.3',handshakeTimeout:5000,
+        [wide?'takt.voice.pcmu16.v2':'takt.voice.pcmu.v1'],{ca:tls.cert,minVersion:'TLSv1.3',handshakeTimeout:5000,
           headers:{Origin:origin,'X-Takt':'1',Authorization:'TaktVoice '+grant.ticket}});
-      const data={socket,ready:null,roster:[],frames:[],seq:0};
+      const data={socket,ready:null,roster:[],frames:[],seq:0,bytes:wide?640:320};
       natives.push(data);
       socket.on('error',()=>{});
       socket.on('message',(message,binary)=>{
@@ -90,7 +91,7 @@ for(const mobileEntry of [false,true]) test(
       await until(()=>data.ready,'native ready');
       return data;
     }
-    const p1=await native(a),p2=await native(b);
+    const p1=await native(a),p2=await native(b,expectV2);
     const webId=webAccount.data.user.id;
     let startupDiagnostics='';
     child=spawn(browser,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check',
@@ -202,7 +203,21 @@ for(const mobileEntry of [false,true]) test(
     await when('voice.snapshot()?.phase==="ready"&&voice.snapshot().participants.length===3&&media.snapshot().phase==="ready"','three-way real browser join');
     assert.equal(await evaluate('window.__gumCalls'),0,'join must not ask for microphone');
     assert.equal(await evaluate('voice.snapshot().micOn'),false);
-    assert.ok(await evaluate('voice.session.ws.protocol==="takt.voice.pcmu.v1"&&!voice.session.ws.url.includes("?")'));
+    const negotiated=await evaluate('voice.snapshot().codec');
+    if(expectV2)assert.equal(negotiated,'pcmu16k40');
+    assert.ok(await evaluate('voice.session.ws.protocol===(voice.snapshot().codec==="pcmu16k40"?"takt.voice.pcmu16.v2":"takt.voice.pcmu.v1")&&!voice.session.ws.url.includes("?")'));
+    if(expectV2){
+      // Disable optional hardware/browser processors for the known synthetic
+      // high-band tone, via actual settings. No permission is requested here.
+      await gesture('.voice-room-controls button[aria-label="Настройки звука"]');
+      for(const name of ['Подавление эха','Подавление шума','Автогромкость микрофона']){
+        const selector='input[aria-label='+JSON.stringify(name)+']';
+        const enabled=await evaluate('(()=>{const e=document.querySelector('+JSON.stringify(selector)+');return e&&!e.disabled&&e.checked;})()');
+        if(enabled)await gesture(selector);
+      }
+      await click('#modal .icon-button');
+      assert.equal(await evaluate('window.__gumCalls'),0,'processing settings cannot request capture');
+    }
     await gesture(micSelector);
     await when('window.__gumCalls===1&&!voice.snapshot().desiredMic','permission denial keeps mic muted');
     assert.equal(await evaluate('voice.snapshot().micOn'),false);
@@ -211,11 +226,21 @@ for(const mobileEntry of [false,true]) test(
     await gesture(micSelector);
     await when('voice.snapshot()?.micOn===true&&window.__gumCalls===2','actual fake media permission + authoritative mic ack');
     assert.ok(await evaluate('window.__voiceGrace&&media.snapshot().phase==="ready"&&voice.session.playbackGate.gain.value===1&&!document.hidden'),'temporary permission prompt preserves only inactive ready sessions');
-    const nonzero=x=>x.length===337&&x.readBigUInt64BE(1)===BigInt(webId)&&x.subarray(17).some(b=>b!==0xff&&b!==0x7f);
-    await until(()=>p1.frames.some(nonzero)&&p2.frames.some(nonzero),'both native peers receive nonzero synthetic browser PCMU');
-    const sample=p1.frames.find(nonzero);
+    const nonzero=(x,peer)=>x.length===17+peer.bytes&&x.readBigUInt64BE(1)===BigInt(webId)&&x.subarray(17).some(b=>b!==0xff&&b!==0x7f);
+    await until(()=>p1.frames.some(x=>nonzero(x,p1))&&p2.frames.some(x=>nonzero(x,p2)),'both native peers receive nonzero synthetic browser PCMU');
+    const sample=p1.frames.find(x=>nonzero(x,p1));
     assert.ok(sample);assert.equal(sample[0],2);
-    assert.ok(p2.frames.some(x=>x.equals(sample)),'three-way forwarding matches native packets');
+    if(!expectV2)assert.ok(p2.frames.some(x=>x.equals(sample)),'same legacy forwarding matches native packets');
+    else {
+      const amplitude=(packet,rate,freq)=>{let sin=0,cos=0;const data=packet.subarray(17);for(let i=0;i<data.length;i++){
+        const v=(~data[i])&255,n=(((v&15)<<3)+132)<<((v>>4)&7),sample=(v&128?132-n:n-132)/32768;
+        const phase=2*Math.PI*freq*i/rate;sin+=sample*Math.sin(phase);cos+=sample*Math.cos(phase);
+      }return 2*Math.hypot(sin,cos)/data.length;};
+      const high=await until(()=>p2.frames.find(x=>nonzero(x,p2)&&amplitude(x,16000,5500)>.018),'wideband native receives real 5.5kHz audio',5000);
+      assert.equal(high.length,657);assert.ok(amplitude(high,16000,440)>.02);assert.ok(amplitude(sample,8000,440)>.02);
+      assert.ok(p1.frames.some(x=>x.readUInt32BE(13)===high.readUInt32BE(13)),'version conversion preserves frame sequence');
+      console.log('wideband 5.5kHz amplitude',amplitude(high,16000,5500).toFixed(4));
+    }
     assert.ok(sample.subarray(17).some(x=>x!==0xff&&x!==0x7f),'browser fake audio was actually encoded');
     await when('voice.snapshot().txFrames>0&&document.querySelector("#voice-flow").textContent.includes("В сеть: ")','actual voice transmit counters');
     // Actual downlink playback graph receives two native-protocol contributors.
@@ -224,7 +249,7 @@ for(const mobileEntry of [false,true]) test(
     await evaluate(`(()=>{const s=voice.session;window.__analyser=s.ctx.createAnalyser();window.__analyser.fftSize=256;s.playback.connect(window.__analyser);})()`);
     const peak=()=>evaluate(`(()=>{const a=new Float32Array(window.__analyser.fftSize);window.__analyser.getFloatTimeDomainData(a);return Math.max(...a.map(Math.abs));})()`);
     async function pulse(peer,count=8,byte=0x85) {
-      for(let i=0;i<count;i++){const packet=Buffer.alloc(325,byte);packet[0]=1;packet.writeUInt32BE(peer.seq++,1);peer.socket.send(packet);await delay(40);}
+      for(let i=0;i<count;i++){const packet=Buffer.alloc(5+peer.bytes,byte);packet[0]=1;packet.writeUInt32BE(peer.seq++,1);peer.socket.send(packet);await delay(40);}
     }
     await Promise.all([pulse(p1),pulse(p2),until(async()=>await peak()>.03,'actual browser playback signal',4000)]);
     if(mobileEntry){

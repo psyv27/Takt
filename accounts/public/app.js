@@ -686,10 +686,17 @@ function voiceChanged(kind) {
   navigation();
   if(voiceView && !content.querySelector('input[type=range]:focus'))renderVoiceRoom();
   if(audioUI?.peers && !audioUI.peers.querySelector('input[type=range]:focus'))renderAudioPeers(audioUI.peers);
+  if(audioUI?.processing)renderMicProcessing(audioUI);
 }
 function voiceFlow(call) {
   let text='В сеть: '+call.txFrames+' аудиокадров · принято для звука: '+call.rxFrames;
-  if(call.txDropped)text+=' · пропущено: '+call.txDropped;
+  text+=' · '+(call.codec==='pcmu16k40'?'Широкополосный 16 кГц':'Совместимый 8 кГц')+' / 40 мс';
+  text+=' · '+call.txKbps.toFixed(1)+' ↑ / '+call.rxKbps.toFixed(1)+' ↓ кбит/с';
+  if(call.contextSampleRate)text+=' · аудиодвижок '+(call.contextSampleRate/1000).toFixed(1)+' кГц';
+  if(call.inputSampleRate)text+=' · ввод '+(call.inputSampleRate/1000).toFixed(1)+' кГц';
+  if(call.queuedMs)text+=' · очередь звука до '+call.queuedMs+' мс';
+  if(call.txDropped||call.rxDropped)text+=' · пропущено '+call.txDropped+' ↑ / '+call.rxDropped+' ↓';
+  if(call.underruns)text+=' · паузы при нехватке кадров: '+call.underruns;
   if(call.txStalled)text+=' · кадры микрофона не поступают: проверьте устройство и включите микрофон снова.';
   else if(!call.micOn)text+=' · для передачи голоса включите микрофон.';
   return text;
@@ -741,8 +748,9 @@ function openVoice(c,ch) {
 function mediaChanged(type) {
   if(!user||panel.hidden)return;
   if(type==='stats') {
-    const src=media.snapshot().source,info=byId('media-stats');
+    const state=media.snapshot(),src=state.source,info=byId('media-stats');
     if(src&&info)info.textContent=mediaStats(src);
+    for(const watcher of state.watchers){const info=byId('media-viewer-stats-'+watcher.streamId);if(info)info.textContent=viewerStats(watcher);}
     return;
   }
   renderPersistentMedia();
@@ -763,8 +771,10 @@ function callDiagnostic(message) {
   const p=el('p','call-diagnostic',message);
   p.setAttribute('role','status');return p;
 }
+const profileLabel=p=>p==='legacy'?'Совместимый':p==='screen'?'Чёткий экран':'Плавное видео';
+function viewerStats(w){return 'Получено '+w.frames+' · '+w.actualFps.toFixed(1)+' кадр/с · '+w.kbps.toFixed(0)+' кбит/с'+(w.dropped?' · пропущено '+w.dropped:'');}
 function mediaStats(src) {
-  return src.phase==='active'?src.width+'×'+src.height+' · до '+src.fps+' кадр/с · JPEG '+src.quality+'% · отправлено '+src.sent+', пропущено '+src.dropped:
+  return src.phase==='active'?profileLabel(src.profile)+' · '+src.width+'×'+src.height+' · '+src.actualFps.toFixed(1)+' из '+src.effectiveFps+'/'+src.fps+' кадр/с · JPEG '+src.quality+'% · '+src.kbps.toFixed(0)+' кбит/с · отправлено '+src.sent+', пропущено '+src.dropped:
     src.phase==='permission'?'Ожидание разрешения выбора источника…':src.phase==='preview'?'Локальный предпросмотр…':'Сервер подтверждает трансляцию…';
 }
 function renderPersistentMedia() {
@@ -786,17 +796,31 @@ function renderPersistentMedia() {
 }
 function showMediaSettings() {
   const state=media.snapshot(),prefs=state.settings;
-  const resolution=el('select','',new Option('360p','360'),new Option('480p','480'),new Option('540p · до 960×540','540'));
-  const rate=el('select','',...[1,2,3,4,5].map(v=>new Option(v+' кадр/с',String(v))));
+  const resolution=el('select','',new Option('Авто','0'),new Option('360p','360'),new Option('480p','480'),new Option('540p · 960×540','540'),new Option('720p · 1280×720','720'));
+  const rate=el('select','',new Option('Авто','0'),...Array.from({length:12},(_,i)=>new Option((i+1)+' кадр/с',String(i+1))));
   const quality=el('select','',new Option('Авто (подстраивается под сеть)','auto'),new Option('Экономия','low'),
     new Option('Баланс','balanced'),new Option('Выше детализация','high'));
-  resolution.value=String(prefs.resolution);rate.value=String(prefs.fps);quality.value=prefs.quality;
-  const save=()=>media.setSettings({resolution:Number(resolution.value),fps:Number(rate.value),quality:quality.value});
-  resolution.onchange=rate.onchange=quality.onchange=save;
+  const profile=el('select','',new Option('Авто · плавная камера / чёткий экран','auto'),new Option('Совместимый со старыми клиентами','legacy'),
+    new Option('Плавное видео · до 540p / 12 fps','motion'),new Option('Чёткий экран · до 720p / 8 fps','screen'));
+  resolution.id='media-resolution';rate.id='media-fps';quality.id='media-quality';profile.id='media-profile';
+  resolution.value=String(prefs.resolution);rate.value=String(prefs.fps);quality.value=prefs.quality;profile.value=prefs.profile;
+  const summary=el('p','hint');
+  const refresh=()=>{
+    const state=media.snapshot();
+    for(const o of profile.options)o.disabled=state.version===1&&['motion','screen'].includes(o.value);
+    const mode=state.version===1?'legacy':profile.value;
+    const maxRes=mode==='legacy'||mode==='motion'?540:720,maxFps=mode==='legacy'?5:mode==='screen'?8:12;
+    for(const o of resolution.options)o.disabled=Number(o.value)>maxRes;
+    for(const o of rate.options)o.disabled=Number(o.value)>maxFps;
+    summary.textContent='Следующая камера: '+state.camera.resolution+'p / '+state.camera.fps+' кадр/с. Экран: '+state.screen.resolution+'p / '+state.screen.fps+' кадр/с.';
+  };
+  const save=()=>{media.setSettings({profile:profile.value,resolution:Number(resolution.value),fps:Number(rate.value),quality:quality.value});refresh();};
+  resolution.onchange=rate.onchange=quality.onchange=profile.onchange=save;
   dialog('Качество видео',
-    el('p','description','Пилотные JPEG-трансляции: до 960×540 при 1–5 кадрах/с. Auto меняет сжатие и пропускает кадры при ограничении сети.'),
-    el('label','','Разрешение',resolution),el('label','','Частота кадров',rate),el('label','','Сжатие JPEG',quality),
-    el('p','hint','Размер и частота применяются при следующем включении камеры или экрана. Сжатие можно менять во время трансляции.'));
+    el('p','description',state.version===1?'Сервер поддерживает только прежний режим: до 540p / 5 кадр/с.':'Новые режимы быстрее или чётче; их видят только обновлённые клиенты. Для всех участников выберите совместимый режим.'),
+    el('label','','Разрешение',resolution),el('label','','Частота кадров',rate),el('label','','Сжатие JPEG',quality),el('label','','Профиль',profile),summary,
+    el('p','hint','Размер и максимум кадров применяются при следующем включении. Реальные кадры/с и сжатие адаптируются к сети; экран отдаёт приоритет читаемости.'));
+  refresh();
 }
 function syncLocalPreview(surface,preview,src) {
   if(!preview?.video)return;
@@ -836,7 +860,7 @@ function renderMediaSection(preserveLocal=false) {
   const state=media.snapshot(),section=el('section','media-workspace');
   section.id='media-workspace';
   const caps=media.capabilities(),src=state.source;
-  const top=el('div','media-heading',el('div','',el('h2','','Видео и демонстрация'),el('small','','JPEG · до 540p / 5 кадр/с')),
+  const top=el('div','media-heading',el('div','',el('h2','','Видео и демонстрация'),el('small','',state.version===2?'JPEG · камера до 540p / 12 fps · экран до 720p / 8 fps':'JPEG · до 540p / 5 fps')),
     button('Качество видео',showMediaSettings,'icon-button','settings'));
   const toolbar=el('div','media-toolbar');
   if(state.phase==='connecting')toolbar.append(el('p','hint','Подключение к видео…'));
@@ -853,7 +877,8 @@ function renderMediaSection(preserveLocal=false) {
   }
   if(state.phase==='ready')toolbar.append(button('Выйти из видео',()=>media.disconnect(),'media-leave','close'));
   section.append(top,toolbar);
-  if(src?.phase==='active')section.append(el('p','hint','Кадры отправляются в сеть. Другие участники должны нажать «Смотреть» в этом же канале.'));
+  if(state.phase==='ready'&&!src&&state.version===2&&state.settings.profile!=='legacy')section.append(el('p','hint','Улучшенные профили видны только обновлённым клиентам. Для старых клиентов выберите совместимый профиль в настройках качества.'));
+  if(src?.phase==='active')section.append(el('p','hint','Кадры отправляются в сервер. Другие участники должны нажать «Смотреть» в этом же канале.'+(src.profile==='legacy'?'':' Этот улучшенный профиль видят только обновлённые клиенты.')));
   if(state.issue)section.append(callDiagnostic(state.issue));
   if(state.phase==='ready'&&!caps.viewer)section.append(callDiagnostic('Этот браузер не умеет показывать JPEG-трансляции.'));
   const grid=el('div','media-grid');
@@ -897,7 +922,9 @@ function renderMediaSection(preserveLocal=false) {
         controls.append(req);
       }
     }
-    grid.append(el('article','media-card',title,surface,controls));
+    const info=watcher?el('small','media-info',viewerStats(watcher)):el('small','media-info',profileLabel(stream.profile));
+    if(watcher)info.id='media-viewer-stats-'+stream.streamId;
+    grid.append(el('article','media-card',title,surface,info,controls));
   }
   if(grid.children.length)section.append(grid);
   else section.append(el('p','media-empty','Пока никто не показывает камеру или экран.'));
@@ -1027,10 +1054,19 @@ async function refreshAudioDevices(ui) {
   ui.input.disabled=!devices.available;
   ui.output.disabled=!devices.available||!devices.outputSupported;
   ui.choose.hidden=!devices.chooseOutput;
+  if(ui.processing)renderMicProcessing(ui);
   ui.status.textContent=devices.available?
     (devices.outputSupported?'Выберите устройство; названия могут появиться только после разрешения браузера.':
       'В этом браузере вывод выбирается в настройках операционной системы.'):
     'Браузер не предоставил список устройств. Используется системное устройство.';
+}
+function renderMicProcessing(ui){
+  const state=voice.processingSettings();
+  for(const [key,input] of Object.entries(ui.processing)){
+    input.checked=state.requested[key];input.disabled=!state.support[key];
+    const status=ui.processingStatus[key];
+    status.textContent=!state.support[key]?'Не поддерживается':state.applied&&state.applied[key]!==null?(state.applied[key]?'Активно по данным браузера':'Выключено по данным браузера'):'Применяется при включении микрофона';
+  }
 }
 function showAudioSettings() {
   const input=el('select',''),output=el('select',''),status=el('p','hint','Загрузка списка устройств…');
@@ -1038,14 +1074,21 @@ function showAudioSettings() {
   input.disabled=output.disabled=true;
   const choose=button('Разрешить выбор динамиков',()=>{void voice.chooseOutput();},'wide','sound');
   choose.hidden=true;
-  const peers=el('div','audio-peers');
+  const peers=el('div','audio-peers'),processing={},processingStatus={},processingBox=el('div','mic-processing');
+  for(const [key,label] of [['echoCancellation','Подавление эха'],['noiseSuppression','Подавление шума'],['autoGainControl','Автогромкость микрофона']]){
+    const checkbox=el('input','');checkbox.type='checkbox';checkbox.setAttribute('aria-label',label);
+    const hint=el('small','hint');processing[key]=checkbox;processingStatus[key]=hint;
+    checkbox.onchange=()=>voice.setProcessing(key,checkbox.checked);
+    processingBox.append(el('label','processing-row',checkbox,el('span','',label,hint)));
+  }
   dialog('Настройки звука',el('p','description','Выбор устройства не включает микрофон. После смены ввода микрофон остаётся выключенным до вашего действия.'),
     el('label','','Микрофон',input),el('label','','Динамики / наушники',output),choose,status,
+    el('h3','audio-peers-title','Обработка голоса'),processingBox,el('p','hint','Настройки только запрашивают функции браузера; фактическая поддержка зависит от устройства. Изменение выключает активный микрофон до вашего нового нажатия.'),
     el('h3','audio-peers-title','Громкость участников'),peers);
-  const ui={input,output,choose,status,peers};audioUI=ui;
+  const ui={input,output,choose,status,peers,processing,processingStatus};audioUI=ui;
   input.onchange=()=>voice.setInput(input.value);
   output.onchange=()=>{void voice.setOutput(output.value);};
-  renderAudioPeers(peers);
+  renderAudioPeers(peers);renderMicProcessing(ui);
   void refreshAudioDevices(ui);
 }
 

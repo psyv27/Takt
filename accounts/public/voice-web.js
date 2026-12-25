@@ -3,13 +3,13 @@
 // Browser-only admission and peer audio. No audio, ticket, session cookie,
 // room membership or messages are written to persistent browser storage.
 (() => {
-  const PROTOCOL = 'takt.voice.pcmu.v1';
+  const LEGACY=Object.freeze({version:1,codec:'pcmu8k40',protocol:'takt.voice.pcmu.v1',rate:8000,frame:320});
+  const WIDE=Object.freeze({version:2,codec:'pcmu16k40',protocol:'takt.voice.pcmu16.v2',rate:16000,frame:640});
   const PREFIX = 'takt.voice.ticket.';
   const TICKET = /^[A-Za-z0-9_-]{43}$/;
   const PREFERENCES = 'takt.voice.preferences.v1.';
   const MAX_LOCAL_PEERS = 64;
   const MAX_POSTED = 16;
-  const AUDIO_HIGH = 3 * 325; // at most 120 ms queued uplink
   const CONTROL_HIGH = 16384;
   const HANDSHAKE_MS = 12000;
   const MIC_ACK_MS = 5000;
@@ -18,7 +18,10 @@
   const u32 = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
   const deviceId = n => typeof n === 'string' && n.length <= 512 && !/[\u0000-\u001f\u007f]/u.test(n);
   const normalDevice = n => deviceId(n) && n !== 'default' ? n : '';
-  const defaultPrefs = () => ({input:'',output:'',levels:new Map()});
+  const PROCESSING=['echoCancellation','noiseSuppression','autoGainControl'];
+  const defaultProcessing=()=>Object.fromEntries(PROCESSING.map(k=>[k,true]));
+  const defaultPrefs = () => ({input:'',output:'',levels:new Map(),processing:defaultProcessing()});
+  function processingSupport(){let caps={};try{caps=navigator.mediaDevices?.getSupportedConstraints?.()||{};}catch{}return Object.fromEntries(PROCESSING.map(k=>[k,caps[k]===true]));}
   const canContextSink = () => typeof AC?.prototype.setSinkId === 'function';
   const canMediaSink = () => typeof globalThis.HTMLMediaElement?.prototype.setSinkId === 'function';
   const canChooseOutput = () => typeof navigator.mediaDevices?.selectAudioOutput === 'function';
@@ -41,6 +44,7 @@
       const data = JSON.parse(raw);
       prefs.input = normalDevice(data?.input);
       prefs.output = normalDevice(data?.output);
+      for(const k of PROCESSING)if(typeof data?.processing?.[k]==='boolean')prefs.processing[k]=data.processing[k];
       if (data?.levels && typeof data.levels==='object' && !Array.isArray(data.levels)) {
         for (const [id,entry] of Object.entries(data.levels).slice(0,MAX_LOCAL_PEERS)) {
           const n=Number(id);
@@ -134,7 +138,7 @@
       if (!this.account) return;
       try {
         localStorage.setItem(PREFERENCES+this.account,JSON.stringify({
-          input:this.prefs.input,output:this.prefs.output,levels:Object.fromEntries(this.prefs.levels)
+          input:this.prefs.input,output:this.prefs.output,levels:Object.fromEntries(this.prefs.levels),processing:{...this.prefs.processing}
         }));
       } catch {} // Private browsing can deny storage; keep session-local preferences.
     }
@@ -150,6 +154,15 @@
       }
       this.save();
       if(this.session) this.updateMixer(this.session);
+    }
+    processingSettings(){return {support:processingSupport(),requested:{...this.prefs.processing},applied:this.session?.processingApplied?{...this.session.processingApplied}:null};}
+    setProcessing(key,enabled){
+      if(!PROCESSING.includes(key)||typeof enabled!=='boolean'||!processingSupport()[key]||this.prefs.processing[key]===enabled)return;
+      this.prefs.processing[key]=enabled;this.save();
+      const s=this.session;if(s&&(s.desiredMic||s.captureActive||s.micPending)){
+        this.mute(s);this.onNotice?.('Обработка микрофона изменена. Включите микрофон снова.');
+      }
+      this.changed('devices');
     }
     capabilities() {
       return {secure:Boolean(globalThis.isSecureContext),audio:Boolean(AC&&globalThis.AudioWorkletNode),
@@ -167,10 +180,28 @@
       return s?{communityId:s.communityId,channelId:s.channelId,name:s.name,phase:s.phase,
         selfId:s.selfId,selfStreamId:s.selfStreamId,micOn:s.captureActive,desiredMic:s.desiredMic,
         micPending:s.micPending,micIssue:s.micIssue||'',outputIssue:s.outputIssue||'',
-        txFrames:s.txFrames||0,rxFrames:s.rxFrames||0,txDropped:s.txDropped||0,
+        codec:s.format.codec,sampleRate:s.format.rate,frameMs:40,contextSampleRate:s.ctx?.sampleRate||0,
+        inputSampleRate:s.inputSampleRate||0,txKbps:s.txKbps||0,rxKbps:s.rxKbps||0,
+        underruns:s.quality?.underruns||0,queuedMs:s.quality?.queuedMs||0,rxDropped:(s.rxDropped||0)+(s.quality?.dropped||0),
+        txFrames:s.txFrames||0,rxFrames:s.rxFrames||0,txDropped:(s.txDropped||0)+(s.captureDropped||0),
         txStalled:Boolean(s.captureActive&&performance.now()-(s.lastTxAt||s.captureStartedAt||performance.now())>2000),participants:s.participants.map(p=>({...p}))}:null;
     }
     changed(kind='state') { this.onChange?.(kind); }
+    updateStats(s){
+      if(!this.current(s)||document.hidden)return;
+      const now=performance.now(),elapsed=Math.max(1,now-(s.statsAt||now));
+      s.txKbps=(s.txBytes-(s.statsTx||0))*8/elapsed;s.rxKbps=(s.rxBytes-(s.statsRx||0))*8/elapsed;
+      s.statsTx=s.txBytes;s.statsRx=s.rxBytes;s.statsAt=now;this.changed('stats');
+    }
+    async ticket(s){
+      const path='communities/'+s.communityId+'/channels/'+s.channelId+'/voice-web-ticket';
+      let data,format=WIDE;
+      try{data=await this.api(path,{version:2},s.abort.signal);}
+      catch(e){if(!this.current(s)||e?.status!==400||e?.code!=='invalid_request')throw e;format=LEGACY;data=await this.api(path,{},s.abort.signal);}
+      const shape=format.version===2?keys(data,'ticket','expiresIn','version')&&data.version===2:keys(data,'ticket','expiresIn');
+      if(!shape||typeof data.ticket!=='string'||!TICKET.test(data.ticket)||data.expiresIn!==15)throw new Error('invalid voice ticket');
+      s.format=format;return data;
+    }
     current(s) { return this.session===s && this.account===s.selfId; }
     async enumerate() {
       const result={input:[],output:[],inputSelected:this.prefs.input,outputSelected:this.prefs.output,
@@ -335,7 +366,8 @@
         desiredMic:false,micPending:null,micIssue:'',outputIssue:'',captureActive:false,seq:0,generation:++this.generation,
         captureGeneration:0,media:null,ctx:null,ws:null,timer:null,micTimer:null,
         lastSeq:new Map(),posted:0,mixerDirty:false,mixerPending:false,sinkRequest:0,
-        abort:new AbortController(),setupStage:'audio',txFrames:0,rxFrames:0,txDropped:0,lastTxAt:0};
+        abort:new AbortController(),setupStage:'audio',format:LEGACY,txFrames:0,rxFrames:0,txDropped:0,rxDropped:0,
+        captureDropped:0,txBytes:0,rxBytes:0,lastTxAt:0,quality:null};
       this.session=s;
       s.timer=setTimeout(()=>this.fail(s,'Не удалось подготовить голосовое соединение.'),20000);
       this.changed();
@@ -373,6 +405,7 @@
           if(!this.current(s))return;
           if(m?.type==='frame-ack') s.posted=Math.max(0,s.posted-1);
           if(m?.type==='roster-ack') {s.mixerPending=false;if(s.mixerDirty)this.updateMixer(s);}
+          if(m?.type==='quality'&&Number.isSafeInteger(m.underruns)&&m.underruns>=0&&Number.isSafeInteger(m.dropped)&&m.dropped>=0&&Number.isFinite(m.queuedMs)&&m.queuedMs>=0&&m.queuedMs<=160)s.quality={underruns:m.underruns,dropped:m.dropped,queuedMs:m.queuedMs};
         };
         s.playback.onprocessorerror=()=>this.fail(s,'Ошибка воспроизведения голоса.');
         s.playbackGate=ctx.createGain();s.playbackGate.gain.value=1;
@@ -385,21 +418,20 @@
         // A settings change during setup may have queued a newer sink.
         while(this.current(s)) { const latest=s.sinkChain; if(!(await latest)||!this.current(s))return; if(latest===s.sinkChain)break; }
         s.setupStage='ticket';
-        const data=await this.api('communities/'+communityId+'/channels/'+channelId+'/voice-web-ticket',{},s.abort.signal);
+        const data=await this.ticket(s);
         if(!this.current(s))return;
-        if(!data || typeof data.ticket!=='string'||!TICKET.test(data.ticket)||data.expiresIn!==15)
-          throw new Error('Голосовой сервер вернул неверный билет.');
+        s.playback.port.postMessage({type:'format',codec:s.format.codec});
         // The one-use ticket is sent solely in the secondary subprotocol;
         // ambient secure HttpOnly cookie and Origin are sent by the browser.
         s.setupStage='socket';
         const ws=new WebSocket('wss://'+location.host+'/api/communities/'+communityId+'/channels/'+channelId+'/voice-web',
-          [PROTOCOL,PREFIX+data.ticket]);
+          [s.format.protocol,PREFIX+data.ticket]);
         data.ticket='';
         s.ws=ws;
         ws.binaryType='arraybuffer';
         clearTimeout(s.timer);
         s.timer=setTimeout(()=>this.fail(s,'Голосовой сервер не ответил.'),HANDSHAKE_MS);
-        ws.onopen=()=>{if(this.current(s)&&ws.protocol!==PROTOCOL)this.fail(s,'Неверный голосовой протокол.');};
+        ws.onopen=()=>{if(this.current(s)&&ws.protocol!==s.format.protocol)this.fail(s,'Неверный голосовой протокол.');};
         ws.onmessage=e=>this.receive(s,e);
         ws.onerror=()=>this.fail(s,'Не удалось открыть защищённое голосовое соединение (WSS). Проверьте сеть и подключитесь снова.');
         ws.onclose=e=>{
@@ -449,15 +481,15 @@
         try {m=JSON.parse(event.data);} catch{return this.fail(s,'Неверный ответ голосового сервера.');}
         if(s.phase==='connecting') {
           if(!keys(m,'type','version','communityId','channelId','selfId','selfStreamId','codec','participants') ||
-             m.type!=='ready'||m.version!==1||m.communityId!==s.communityId||m.channelId!==s.channelId||
-             m.selfId!==s.selfId||!u32(m.selfStreamId)||m.selfStreamId===0||m.codec!=='pcmu8k40'||
-             s.ws.protocol!==PROTOCOL) return this.fail(s,'Неверный голосовой протокол.');
+             m.type!=='ready'||m.version!==s.format.version||m.communityId!==s.communityId||m.channelId!==s.channelId||
+             m.selfId!==s.selfId||!u32(m.selfStreamId)||m.selfStreamId===0||m.codec!==s.format.codec||
+             s.ws.protocol!==s.format.protocol) return this.fail(s,'Неверный голосовой протокол.');
           const peers=participantList(m.participants,s.selfId,m.selfStreamId);
           if(!peers||peers.find(p=>p.userId===s.selfId).mic) return this.fail(s,'Неверное начальное состояние голоса.');
           clearTimeout(s.timer);
           s.selfStreamId=m.selfStreamId;
           s.phase='ready';
-          s.statsTimer=setInterval(()=>{if(this.current(s)&&!document.hidden)this.changed('stats');},1000);
+          s.statsAt=performance.now();s.statsTimer=setInterval(()=>this.updateStats(s),1000);
           this.onNotice?.('');
           this.applyRoster(s,peers);
           return;
@@ -471,7 +503,7 @@
         }
         return this.fail(s,'Неверный ответ голосового сервера.');
       }
-      if(s.phase!=='ready'||!(event.data instanceof ArrayBuffer)||event.data.byteLength!==337)
+      if(s.phase!=='ready'||!(event.data instanceof ArrayBuffer)||event.data.byteLength!==17+s.format.frame)
         return this.fail(s,'Неверный голосовой пакет.');
       const v=new DataView(event.data);
       if(v.getUint8(0)!==2)return this.fail(s,'Неверный голосовой пакет.');
@@ -482,11 +514,11 @@
       if(!peer||userId===s.selfId||!peer.mic)return; // late roster/stream data is dropped
       const last=s.lastSeq.get(userId);
       if(last?.streamId===streamId&&seq<=last.seq)return;
-      s.lastSeq.set(userId,{streamId,seq});
+      s.lastSeq.set(userId,{streamId,seq});s.rxBytes+=event.data.byteLength;
       const gain=this.level(userId);
-      if(gain.muted||gain.volume===0||s.posted>=MAX_POSTED||s.ctx.state!=='running'||
-          performance.now()-event.timeStamp>160)return;
-      // Exactly one 320-byte copy, and no more than MAX_POSTED unacknowledged
+      if(gain.muted||gain.volume===0)return;
+      if(s.posted>=MAX_POSTED||s.ctx.state!=='running'||performance.now()-event.timeStamp>160){s.rxDropped++;return;}
+      // Exactly one negotiated-frame copy, and no more than MAX_POSTED unacknowledged
       // messages to the audio thread. Never buffer voice for replay.
       const data=new Uint8Array(event.data.slice(17));
       s.posted++;
@@ -538,9 +570,10 @@
       const selected=this.prefs.input;
       let stream,reactivating=false;
       try {
+        const support=processingSupport(),processing={};
+        for(const key of PROCESSING)if(support[key])processing[key]=this.prefs.processing[key];
         stream=await navigator.mediaDevices.getUserMedia({video:false,audio:{
-          channelCount:{ideal:1},echoCancellation:true,noiseSuppression:true,autoGainControl:true,
-          ...(selected?{deviceId:{exact:selected}}:{})
+          channelCount:{ideal:1},...processing,...(selected?{deviceId:{exact:selected}}:{})
         }});
         const tracks=stream.getAudioTracks();
         for(const t of stream.getTracks()) t.enabled=false;
@@ -549,6 +582,9 @@
         clearTimeout(s.permissionHiddenTimer);s.permissionHidden=false;
         if(tracks.length!==1||tracks[0].readyState!=='live')throw new Error('No audio track');
         s.media=stream; // disabled track is now owned by teardown even during resume
+        let settings={};try{settings=tracks[0].getSettings?.()||{};}catch{}
+        s.inputSampleRate=Number.isFinite(settings.sampleRate)?settings.sampleRate:0;
+        s.processingApplied=Object.fromEntries(PROCESSING.map(k=>[k,typeof settings[k]==='boolean'?settings[k]:null]));
         // iOS may transiently interrupt WebAudio while a foreground mic
         // permission prompt changes the audio route. Tracks remain disabled;
         // restore playback first, and never request a mic ACK while suspended.
@@ -595,19 +631,22 @@
       const generation=s.captureGeneration;
       s.source=s.ctx.createMediaStreamSource(s.media);
       s.capture=new AudioWorkletNode(s.ctx,'takt-capture',{numberOfInputs:1,numberOfOutputs:1,
-        outputChannelCount:[1],channelCount:1,channelCountMode:'explicit'});
+        outputChannelCount:[1],channelCount:1,channelCountMode:'explicit',processorOptions:{codec:s.format.codec}});
       s.silent=s.ctx.createGain();s.silent.gain.value=0;
+      let lastCaptureDropped=0;
       s.capture.port.onmessage=({data:m})=>{
         if(!this.current(s)||!s.captureActive||!s.desiredMic||m?.type!=='frame'||m.generation!==generation||
-           !(m.data instanceof Uint8Array)||m.data.byteLength!==320)return;
+           !(m.data instanceof Uint8Array)||m.data.byteLength!==s.format.frame)return;
         // Drop audio under pressure instead of buffering or retrying it.
-        if(s.ws.readyState===WebSocket.OPEN&&s.ws.bufferedAmount+325<=AUDIO_HIGH&&!document.hidden) {
+        if(u32(m.dropped)&&m.dropped>=lastCaptureDropped){s.captureDropped+=m.dropped-lastCaptureDropped;lastCaptureDropped=m.dropped;}
+        const packetBytes=5+s.format.frame;
+        if(s.ws.readyState===WebSocket.OPEN&&s.ws.bufferedAmount+packetBytes<=3*packetBytes&&!document.hidden) {
           if(s.seq>0xffffffff)return this.fail(s,'Переподключитесь к голосовому каналу.');
-          const packet=new Uint8Array(325);
+          const packet=new Uint8Array(packetBytes);
           packet[0]=1;
           new DataView(packet.buffer).setUint32(1,s.seq++,false);
           packet.set(m.data,5);
-          try{s.ws.send(packet);s.txFrames++;s.lastTxAt=performance.now();}catch{return this.fail(s,'Голосовое соединение завершено.');}
+          try{s.ws.send(packet);s.txFrames++;s.txBytes+=packet.byteLength;s.lastTxAt=performance.now();}catch{return this.fail(s,'Голосовое соединение завершено.');}
         } else s.txDropped++;
         if(this.current(s)&&s.captureActive)s.capture.port.postMessage({type:'credit',generation});
       };
@@ -621,7 +660,7 @@
       this.onNotice?.('');
     }
     stopCapture(s) {
-      s.captureActive=false;
+      s.captureActive=false;s.processingApplied=null;s.inputSampleRate=0;
       s.captureGeneration++;
       const stream=s.media;s.media=null;
       stopStream(stream);
