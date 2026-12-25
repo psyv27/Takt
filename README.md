@@ -54,7 +54,7 @@ Open [android/](android/) as a Gradle project. Use JDK 17, Gradle 8.9 and Androi
 The Accounts service uses Node.js 24.15 or later, SQLite and Argon2id. The owner is initialized interactively. Registration cannot create a global owner. The service listens on loopback by default. Public mode is explicit and separate from the private relay: see the [public HTTPS pilot guide](deploy/ACCOUNTS-PUBLIC.md). For a private phone test, select **Other server** and use USB forwarding or explicitly select a private network address with a matching certificate.
 
 ```sh
-npm ci --prefix accounts --ignore-scripts
+npm ci --prefix accounts --ignore-scripts --omit=optional
 node --test accounts/*.test.mjs integration/*.test.mjs
 cargo test --locked --bin takt-relay
 cargo build --locked --release --bin takt-relay

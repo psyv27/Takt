@@ -1,6 +1,6 @@
 # Group voice alpha
 
-This development build adds account-authenticated community voice channels. It is separate from the original two-person TKR2 private rooms. It must be tested with a compatible Accounts server before it is used by pilot users.
+This development build adds account-authenticated community voice channels. It is separate from the original two-person TKR2 private rooms. The initial integration baseline keeps the voice screen separate; simultaneous browsing of text channels while staying in voice is a follow-up acceptance requirement, not a completed feature of this baseline. It must be tested with a compatible Accounts server before it is used by pilot users.
 
 ## Join a voice channel
 
@@ -30,10 +30,10 @@ Install the pinned Accounts dependencies from its lockfile at the Accounts packa
 From a checked-out candidate, use Node 24.15+ and run:
 
 ~~~sh
-npm ci --prefix accounts --ignore-scripts
+npm ci --prefix accounts --ignore-scripts --omit=optional
 node --test accounts/*.test.mjs integration/*.test.mjs
 ~~~
 
-Run the Windows Rust tests and release build as documented in [README.md](README.md), including the no-network startup and voice controls. Build Android with its pinned Gradle/JDK/SDK configuration and execute its JVM tests, release assembly, lint and signature verification. The voice contract integration test uses synthetic encoded packets with a loopback HTTPS test server and disposable identities: it does not capture any microphone.
+Run the Windows Rust tests and release build as documented in [README.md](README.md), including the no-network startup and voice controls. Build Android with its pinned Gradle/JDK/SDK configuration and execute its JVM tests, release assembly, lint and signature verification. The voice contract integration test uses synthetic encoded packets with a loopback HTTPS test server and disposable identities: it does not capture any microphone. The optional [Android JVM loopback smoke](android/qa/voice-smoke/README.md) uses the actual Java client. The development CI branch also runs the native WinHTTP wire smoke on a disposable GitHub-hosted Windows runner with an ephemeral loopback CA installed and removed only there; never run that trust-store script on a personal machine.
 
 Before public deployment, test actual audio with three accounts in one channel across Windows and Android on separate networks: join muted, grant or deny microphone permission, speak one at a time and simultaneously, change channels, mute, sign out and verify the removed user stops receiving audio. Check another channel cannot listen, verify normal text chat remains accessible, exercise connection loss, and confirm devices stop capturing on exit. Check resource use on the 1 GB pilot with the configured connection limits. Publish the compatible clients only after the corresponding server version is verified on trusted TLS.

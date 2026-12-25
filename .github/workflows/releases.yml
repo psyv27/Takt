@@ -1,7 +1,7 @@
 name: Takt releases
 on:
   push:
-    branches: [main, feature/accounts-v1]
+    branches: [main, feature/accounts-v1, feature/group-voice-ci]
   workflow_dispatch:
 
 permissions:
@@ -25,6 +25,17 @@ jobs:
           cargo build --release --locked --bin takt
           if ($LASTEXITCODE) { throw 'Build failed' }
           Copy-Item target/release/takt.exe Takt-Windows-x64.exe
+      - uses: actions/setup-node@v6
+        if: github.ref == 'refs/heads/feature/group-voice-ci'
+        with:
+          node-version: '24'
+      - name: Native WinHTTP trusted loopback WSS smoke (development CI only)
+        if: github.ref == 'refs/heads/feature/group-voice-ci'
+        shell: pwsh
+        run: |
+          npm ci --prefix accounts --ignore-scripts --omit=optional
+          if ($LASTEXITCODE) { throw 'Locked Accounts dependency install failed' }
+          ./scripts/verify-voice-winhttp-ci.ps1
       - uses: actions/upload-artifact@v7
         with:
           name: windows
@@ -75,10 +86,10 @@ jobs:
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleRelease :app:lintRelease
       - name: Sign and verify APK
         env:
-          KEYSTORE: ${{ secrets.TAKT_ANDROID_KEYSTORE_BASE64 }}
-          STORE_PASS: ${{ secrets.TAKT_ANDROID_STORE_PASSWORD }}
-          KEY_PASS: ${{ secrets.TAKT_ANDROID_KEY_PASSWORD }}
-          ALIAS: ${{ secrets.TAKT_ANDROID_KEY_ALIAS }}
+          KEYSTORE: ${{ github.ref != 'refs/heads/feature/group-voice-ci' && secrets.TAKT_ANDROID_KEYSTORE_BASE64 || '' }}
+          STORE_PASS: ${{ github.ref != 'refs/heads/feature/group-voice-ci' && secrets.TAKT_ANDROID_STORE_PASSWORD || '' }}
+          KEY_PASS: ${{ github.ref != 'refs/heads/feature/group-voice-ci' && secrets.TAKT_ANDROID_KEY_PASSWORD || '' }}
+          ALIAS: ${{ github.ref != 'refs/heads/feature/group-voice-ci' && secrets.TAKT_ANDROID_KEY_ALIAS || '' }}
         run: |
           set -euo pipefail
           umask 077

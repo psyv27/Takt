@@ -1,0 +1,120 @@
+# Run ONLY on the disposable GitHub-hosted Windows development CI runner.
+# Never import this temporary test CA into a user's machine.
+[CmdletBinding()]
+param()
+$ErrorActionPreference='Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REF -ne 'refs/heads/feature/group-voice-ci') {
+    throw 'Native WinHTTP trust fixture may run only on disposable group-voice GitHub-hosted Windows CI.'
+}
+$repo=(Resolve-Path (Join-Path $PSScriptRoot '..')).ProviderPath
+$tempRoot=(Resolve-Path -LiteralPath $env:RUNNER_TEMP).ProviderPath.TrimEnd('\')
+$dir=Join-Path $tempRoot ('takt-winhttp-voice-'+[Guid]::NewGuid().ToString('N'))
+if(Test-Path -LiteralPath $dir){throw 'Fixture directory must be new'}
+New-Item -ItemType Directory -Path $dir | Out-Null
+$store=$null;$rootCert=$null;$trustCert=$null;$leafCert=$null;$rootKey=$null;$leafKey=$null
+$fixture=$null;$installed=$false
+$names=@('ORIGIN','COMMUNITY','CHANNEL','USER_A','PASSWORD_A','USER_B','PASSWORD_B')
+try {
+    # A fresh, short-lived CA and a server-auth leaf for IPv4 loopback only.
+    # The CA key never goes to disk or leaves this ephemeral process.
+    $rootKey=[System.Security.Cryptography.RSA]::Create(2048)
+    $leafKey=[System.Security.Cryptography.RSA]::Create(2048)
+    $sha=[System.Security.Cryptography.HashAlgorithmName]::SHA256
+    $padding=[System.Security.Cryptography.RSASignaturePadding]::Pkcs1
+    $rootReq=[System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+        'CN=Takt CI Temporary Voice '+[Guid]::NewGuid().ToString('N'),$rootKey,$sha,$padding)
+    $rootReq.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true,$true,0,$true))
+    $rootReq.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+        [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyCertSign,$true))
+    $now=[DateTimeOffset]::UtcNow
+    $rootCert=$rootReq.CreateSelfSigned($now.AddMinutes(-2),$now.AddMinutes(25))
+    $leafReq=[System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=Takt CI Loopback',$leafKey,$sha,$padding)
+    $leafReq.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false,$false,0,$true))
+    $leafReq.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+        [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature,$true))
+    $eku=[System.Security.Cryptography.OidCollection]::new()
+    [void]$eku.Add([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.1'))
+    $leafReq.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($eku,$false))
+    $san=[System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+    $san.AddIpAddress([System.Net.IPAddress]::Loopback)
+    $leafReq.CertificateExtensions.Add($san.Build())
+    $serial=[System.Security.Cryptography.RandomNumberGenerator]::GetBytes(16)
+    $leafCert=$leafReq.Create($rootCert,$now.AddMinutes(-1),$now.AddMinutes(20),$serial)
+    [IO.File]::WriteAllText((Join-Path $dir 'root.pem'),$rootCert.ExportCertificatePem())
+    [IO.File]::WriteAllText((Join-Path $dir 'fullchain.pem'),$leafCert.ExportCertificatePem()+[Environment]::NewLine+$rootCert.ExportCertificatePem())
+    [IO.File]::WriteAllText((Join-Path $dir 'leaf.key'),$leafKey.ExportPkcs8PrivateKeyPem())
+    # Clone only the public certificate; never put a CA private key into a store.
+    $trustCert=[System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+        $rootCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+    if($trustCert.HasPrivateKey){throw 'Unexpected private key on public CA copy'}
+    $rootCert.Dispose();$rootCert=$null
+    $leafCert.Dispose();$leafCert=$null
+    $rootKey.Dispose();$rootKey=$null
+    $leafKey.Dispose();$leafKey=$null
+
+    # Install only this exact ephemeral public CA on the disposable runner,
+    # never disable TLS/hostname checks. Remove it in finally even on failure.
+    $store=[System.Security.Cryptography.X509Certificates.X509Store]::new(
+        [System.Security.Cryptography.X509Certificates.StoreName]::Root,
+        [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser)
+    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+    if(@($store.Certificates | Where-Object Thumbprint -eq $trustCert.Thumbprint).Count){throw 'Temporary CA already existed'}
+    # Mark our add attempt before calling Add; cleanup can remove a partially
+    # added copy even if Add itself fails.
+    $installed=$true
+    $store.Add($trustCert)
+    if(@($store.Certificates | Where-Object Thumbprint -eq $trustCert.Thumbprint).Count -ne 1){throw 'Temporary CA installation failed'}
+
+    $node=(Get-Command node.exe -ErrorAction Stop).Source
+    $info=[Diagnostics.ProcessStartInfo]::new($node)
+    $info.UseShellExecute=$false;$info.CreateNoWindow=$true
+    $info.WorkingDirectory=$repo
+    $info.ArgumentList.Add((Join-Path $repo 'integration/windows-voice-fixture.mjs'))
+    $info.ArgumentList.Add($dir)
+    $fixture=[Diagnostics.Process]::Start($info)
+    if($null -eq $fixture){throw 'Fixture server would not start'}
+    $statePath=Join-Path $dir 'fixture.json'
+    for($i=0;$i -lt 200 -and !(Test-Path -LiteralPath $statePath);$i++){
+        if($fixture.HasExited){throw 'Fixture server exited during setup'}
+        Start-Sleep -Milliseconds 100
+    }
+    if(!(Test-Path -LiteralPath $statePath)){throw 'Fixture setup timed out'}
+    $state=Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+    if($state.origin -notmatch '^https://127\.0\.0\.1:[1-9][0-9]{0,4}$'){throw 'Fixture not loopback'}
+    $env:TAKT_VOICE_TEST_ORIGIN=$state.origin
+    $env:TAKT_VOICE_TEST_COMMUNITY=[string]$state.communityId
+    $env:TAKT_VOICE_TEST_CHANNEL=[string]$state.channelId
+    $env:TAKT_VOICE_TEST_USER_A=$state.a.username
+    $env:TAKT_VOICE_TEST_PASSWORD_A=$state.a.password
+    $env:TAKT_VOICE_TEST_USER_B=$state.b.username
+    $env:TAKT_VOICE_TEST_PASSWORD_B=$state.b.password
+    # Actual production WinHTTP client, trusted TLS, synthetic PCMU only.
+    cargo test --release --locked --bin takt isolated_winhttp_voice_ticket_and_synthetic_wire_roundtrip -- --ignored --test-threads=1
+    if($LASTEXITCODE){throw 'Native WinHTTP voice fixture test failed'}
+} finally {
+    try {
+        foreach($name in $names){Remove-Item -LiteralPath ('Env:TAKT_VOICE_TEST_'+$name) -ErrorAction SilentlyContinue}
+        if($null -ne $fixture){
+            try {
+                if(!$fixture.HasExited){$fixture.Kill();$fixture.WaitForExit()}
+            } finally {$fixture.Dispose()}
+        }
+    } finally {
+        # Always remove trust even if the child process failed to stop.
+        try {
+            if($installed){
+                $store.Remove($trustCert)
+                if(@($store.Certificates | Where-Object Thumbprint -eq $trustCert.Thumbprint).Count){throw 'Temporary CI CA cleanup failed'}
+            }
+        } finally {
+            if($null -ne $store){$store.Close()}
+            foreach($obj in @($trustCert,$leafCert,$rootCert,$leafKey,$rootKey)){if($null -ne $obj){$obj.Dispose()}}
+            if(Test-Path -LiteralPath $dir){
+                $actual=(Resolve-Path -LiteralPath $dir).ProviderPath
+                if(!$actual.StartsWith($tempRoot+'\takt-winhttp-voice-',[StringComparison]::OrdinalIgnoreCase)){throw 'Unsafe fixture cleanup path'}
+                Remove-Item -LiteralPath $actual -Recurse -Force
+            }
+        }
+    }
+}
