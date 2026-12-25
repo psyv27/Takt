@@ -436,3 +436,30 @@ fn internet_ui_external_roundtrip() {
         APP.with(|s| s.borrow_mut().take());
     }
 }
+
+// The same startup entry used by run(), with real native windows and no API
+// requests. Opening the advanced utility never shows both windows together.
+#[test]
+fn accounts_primary_startup_and_legacy_return() {
+    #[link(name="user32")]
+    extern "system" {fn IsWindowVisible(w:H)->i32;}
+    unsafe {
+        let legacy=create();
+        assert_ne!(legacy,0);
+        assert_eq!(IsWindowVisible(legacy),0);
+        assert!(crate::account_ui::open(legacy));
+        let accounts=crate::account_ui::test_primary_window();
+        assert_ne!(accounts,0);
+        assert_ne!(IsWindowVisible(accounts),0);
+        assert_eq!(IsWindowVisible(legacy),0);
+        assert!(get(GetDlgItem(legacy,HOST_KEY)).is_empty());
+        crate::account_ui::test_open_legacy();
+        assert_eq!(IsWindowVisible(accounts),0);
+        assert_ne!(IsWindowVisible(legacy),0);
+        SendMessageW(legacy,0x111,ACCOUNTS as usize,0);
+        assert_ne!(IsWindowVisible(accounts),0);
+        assert_eq!(IsWindowVisible(legacy),0);
+        SendMessageW(accounts,0x10,0,0);
+        APP.with(|a|a.borrow_mut().take());
+    }
+}

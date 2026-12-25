@@ -317,12 +317,6 @@ fn valid_host_key(key: &str) -> bool {
     let key = key.trim();
     key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
 }
-fn default_host_key() -> String {
-    // Host authorization is runtime-only. Never bake a host secret into the
-    // distributed binary, store it on disk, or add it to an invitation.
-    let key = std::env::var("TAKT_RELAY_HOST_KEY").unwrap_or_default();
-    if valid_host_key(&key) { key.trim().to_owned() } else { String::new() }
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum Gaming {
     Off,
@@ -580,12 +574,12 @@ impl App {
             (GAMES, "# игры", 1),
             (VOICE, "Войти в голос", 1),
             (GAMING, "", 1),
-            (ACCOUNTS, "Аккаунт", 1),
+            (ACCOUNTS, "К аккаунту", 1),
         ] {
             a.control(id, s, a.layout.slot(id, false), fi);
         }
         a.title(RELAY_ADDR, &default_relay());
-        a.title(HOST_KEY, &default_host_key());
+        // The optional private-room key is entered explicitly in legacy mode.
         a
     }
     fn selected(&self) -> &Channel {
@@ -998,12 +992,20 @@ impl App {
             self.refresh();
         }
     }
+    unsafe fn return_to_accounts(&mut self) {
+        // Never leave a hidden legacy microphone/call active while displaying
+        // communities. The user explicitly rejoins if they return to legacy.
+        if self.room.is_some() { self.finish("Личная комната завершена при переходе к аккаунту."); }
+        self.title(HOST_KEY, "");
+        ShowWindow(self.w,0);
+        if !crate::account_ui::open(self.w) { ShowWindow(self.w,1); }
+    }
     unsafe fn command(&mut self, id: i32) {
         if IsWindowEnabled(self.child(id)) == 0 {
             return;
         }
         match id {
-            ACCOUNTS => crate::account_ui::open(self.w),
+            ACCOUNTS => self.return_to_accounts(),
             NET if self.mode == Mode::Idle => self.select_ip(),
             CREATE if self.mode == Mode::Idle => {
                 let result = match self.hosting {
@@ -1443,6 +1445,12 @@ unsafe extern "system" fn proc(w: H, msg: u32, wp: usize, lp: isize) -> isize {
             button(&*(lp as *const Draw));
             return 1;
         }
+        0x10 => { // closing advanced legacy utility returns to account primary
+            APP.with(|a| if let Ok(mut slot)=a.try_borrow_mut() {if let Some(app)=slot.as_mut() {
+                app.return_to_accounts();
+            }});
+            return 0;
+        }
         0x24 if lp != 0 => {
             let info = &mut *(lp as *mut MinMaxInfo);
             let mut r = rect(0, 0, 555, 392);
@@ -1543,7 +1551,7 @@ unsafe fn create() -> H {
     let w = CreateWindowExW(
         0,
         name.as_ptr(),
-        wide("Такт  ·  Голос и чат").as_ptr(),
+        wide("Такт · Личная комната (дополнительно)").as_ptr(),
         style,
         area.left + (area.right - area.left - width) / 2,
         area.top + (area.bottom - area.top - height) / 2,
@@ -1576,8 +1584,12 @@ pub fn run() {
             );
             return;
         }
-        ShowWindow(w, 1);
-        SetFocus(GetDlgItem(w, CREATE));
+        // Account/community login is the actual startup screen. The legacy
+        // room exists hidden only as an explicit advanced utility.
+        if !crate::account_ui::open(w) {
+            MessageBoxW(0,wide("Не удалось открыть окно аккаунта Takt.").as_ptr(),wide("Takt").as_ptr(),16);
+            return;
+        }
         let mut m: Msg = zeroed();
         while GetMessageW(&mut m, 0, 0, 0) > 0 {
             // The native account window has its own tab order; do not route

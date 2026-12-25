@@ -42,6 +42,7 @@ const CHAT_NOTE: i32 = 133;
 const CHAT_NEW: i32 = 134;
 const SWITCH_SERVER: i32 = 135;
 const DEFAULT_SERVER: i32 = 136;
+const LEGACY: i32 = 137;
 const BG: u32 = 0x0028241b;
 const FIELD: u32 = 0x00392b29;
 const FG: u32 = 0x00fbf0f2;
@@ -207,7 +208,7 @@ fn history_text(messages:&[Message])->String {
 }
 
 struct Panel {
-    w: H, font: H,
+    w: H, font: H, legacy: H,
     commands: Sender<Operation>, replies: Receiver<Reply>,
     custom_server: bool, pending: bool, user: Option<Actor>, groups: Vec<Community>, selected: Option<u64>, can_manage: bool,
     channels: Vec<Channel>, selected_channel: Option<usize>, is_member: bool,
@@ -222,7 +223,8 @@ impl Panel {
         let (tx, replies) = mpsc::channel();
         std::thread::Builder::new().name("takt-accounts".into()).spawn(move || worker(ops, tx)).ok()?;
         let font = CreateFontW(-px(15), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
-        text(w,font,0,"Сервер аккаунтов",18,12,594,22);
+        text(w,font,0,"Takt · аккаунт и сообщества",18,12,406,22);
+        button(w,font,LEGACY,"Личная комната…",422,4,190);
         text(w,font,DEFAULT_SERVER,"Takt",18,39,394,22);
         entry(w,font,SERVER,accounts::DEFAULT_ORIGIN,false,300,18,35,394);
         button(w,font,SWITCH_SERVER,"Другой сервер",422,35,190);
@@ -259,7 +261,7 @@ impl Panel {
         button(w,font,CHAT_REFRESH,"Обновить чат",178,474,183);
         button(w,font,CHAT_NEW,"Очистить черновик",370,474,242);
         text(w,font,CHAT_NOTE,"Чат сообщества: TLS, не E2EE. Сервер может читать сообщения. Показано до 50 последних сообщений.",18,505,594,34);
-        let state = Self { w, font, commands, replies, custom_server:false, pending:false, user:None, groups:Vec::new(), selected:None, can_manage:false,
+        let state = Self { w, font, legacy:0, commands, replies, custom_server:false, pending:false, user:None, groups:Vec::new(), selected:None, can_manage:false,
             channels:Vec::new(),selected_channel:None,is_member:false,chat:None,retry:None };
         state.enable_controls();
         Some(state)
@@ -284,6 +286,8 @@ impl Panel {
         self.show(DEFAULT_SERVER,!self.custom_server);
         self.show(SWITCH_SERVER,!signed);
         self.enable(SWITCH_SERVER,!signed && !self.pending);
+        self.show(LEGACY,self.legacy!=0);
+        self.enable(LEGACY,self.legacy!=0 && !self.pending);
         for id in [USER,PASSWORD,USER_LABEL,PASSWORD_LABEL,LOGIN,REGISTER] { self.show(id,!signed); }
         for id in [ACTOR,LOGOUT,LOGOUT_ALL,REFRESH,FORGET] { self.show(id,signed); }
         for id in [SERVER,USER,PASSWORD,LOGIN,REGISTER] { self.enable(id,!signed && !self.pending); }
@@ -403,6 +407,12 @@ impl Panel {
         }
         if code != 0 { return; }
         match id {
+            LEGACY if self.legacy!=0 => {
+                self.clear_edit(PASSWORD); self.clear_edit(VALUE); self.close_chat();
+                // First hide primary, then reveal the optional private tool.
+                ShowWindow(self.w,0); ShowWindow(self.legacy,1);
+                SetForegroundWindow(self.legacy);
+            }
             SWITCH_SERVER if self.user.is_none() => {
                 self.custom_server = !self.custom_server;
                 self.clear_edit(PASSWORD);
@@ -608,11 +618,11 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             SetBkColor(wp,bg); SetTextColor(wp,FG); SetDCBrushColor(wp,bg);
             return GetStockObject(18) as isize;
         }
-        0x10 => { // hide so the process-only session stays usable when reopened
-            PANEL.with(|p| { if let Ok(mut panel)=p.try_borrow_mut() { if let Some(a)=panel.as_mut() {
-                a.clear_edit(PASSWORD); a.clear_edit(VALUE); a.close_chat();
-            } } });
-            ShowWindow(w,0); return 0;
+        0x10 => { // close primary: terminate, not a hidden process/session
+            let legacy=PANEL.with(|p| p.borrow().as_ref().map(|a|a.legacy).unwrap_or(0));
+            DestroyWindow(w);
+            if legacy!=0 { DestroyWindow(legacy); }
+            return 0;
         }
         0x2 => { KillTimer(w,TIMER); PANEL.with(|p| { if let Ok(mut state)=p.try_borrow_mut() { state.take(); } }); return 0; }
         0x111 | 0x113 => {
@@ -628,13 +638,13 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
     DefWindowProcW(w,msg,wp,lp)
 }
 
-pub unsafe fn open(owner: H) {
+pub unsafe fn open(owner: H) -> bool {
     if let Some(w) = PANEL.with(|p| p.borrow().as_ref().map(|p| p.w)) {
         ShowWindow(w,9); SetForegroundWindow(w);
         PANEL.with(|p| { if let Some(panel)=p.borrow_mut().as_mut() { if panel.user.is_some() && !panel.pending {
             panel.submit(Operation::Refresh,"Проверка сессии и загрузка сообществ…");
         } } });
-        return;
+        return true;
     }
     let inst = GetModuleHandleW(null());
     let name = wide("TaktAccountsPanel01");
@@ -651,16 +661,29 @@ pub unsafe fn open(owner: H) {
     let x=(owner_rect.left + (owner_rect.right-owner_rect.left-width)/2).clamp(area.left,(area.right-width).max(area.left));
     let y=(owner_rect.top + (owner_rect.bottom-owner_rect.top-height)/2).clamp(area.top,(area.bottom-height).max(area.top));
     let w = CreateWindowExW(0x00010000,name.as_ptr(),wide("Takt — аккаунт и сообщества").as_ptr(),WINDOW_STYLE,
-        x,y,width,height,owner,0,inst,0);
-    if w==0 { return; }
+        x,y,width,height,0,0,inst,0);
+    if w==0 { return false; }
     dark_bar(w);
-    if let Some(state)=Panel::new(w) {
+    if let Some(mut state)=Panel::new(w) {
+        state.legacy=owner;
+        state.enable_controls();
         PANEL.with(|p| *p.borrow_mut()=Some(state));
         ShowWindow(w,1); SetFocus(GetDlgItem(w,USER));
+        true
     } else {
         MessageBoxW(w,wide("Не удалось запустить службу аккаунтов.").as_ptr(),wide("Takt").as_ptr(),16);
         DestroyWindow(w);
+        false
     }
+}
+
+#[cfg(test)]
+pub unsafe fn test_primary_window() -> H {
+    PANEL.with(|p|p.borrow().as_ref().map(|a|a.w).unwrap_or(0))
+}
+#[cfg(test)]
+pub unsafe fn test_open_legacy() {
+    PANEL.with(|p|if let Some(a)=p.borrow_mut().as_mut(){a.command(LEGACY,0)});
 }
 
 #[cfg(test)]
