@@ -87,7 +87,10 @@ async function api(path, body, signal) {
   const timeout = setTimeout(cancel,20000);
   if (signal?.aborted) cancel();
   else signal?.addEventListener('abort',cancel,{once:true});
-  const options = {credentials:'same-origin', cache:'no-store', mode:'same-origin', redirect:'error',
+  // A stale no-referrer document can serialize Origin:null on same-origin
+  // POSTs in WebKit. Explicit same-origin policy retains strict Origin CSRF
+  // validation and never forwards a referrer to another origin.
+  const options = {credentials:'same-origin', cache:'no-store', mode:'same-origin', referrerPolicy:'same-origin', redirect:'error',
     signal:controller.signal};
   if (body) Object.assign(options, {
     method:'POST', headers:{'Content-Type':'application/json', 'X-Takt':'1'}, body:JSON.stringify(body)

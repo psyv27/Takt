@@ -48,6 +48,12 @@ test('browser: registration, channels, one-use invite, membership and administra
       server.listen(0, '127.0.0.1');
       await once(server, 'listening');
       const origin = `https://127.0.0.1:${server.address().port}`;
+      const registerOrigins = [];
+      // Inspect only the authentication gate, never credentials, cookies or bodies.
+      server.prependListener('request', req => {
+        if (req.method === 'POST' && req.url === '/api/register')
+          registerOrigins.push({sameOrigin:req.headers.origin===origin, marker:req.headers['x-takt']==='1'});
+      });
       let startupDiagnostics = '';
       child = spawn(browser, [
         '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
@@ -154,7 +160,24 @@ test('browser: registration, channels, one-use invite, membership and administra
       await send('Emulation.setDeviceMetricsOverride',{width:1536,height:1024,deviceScaleFactor:1,mobile:false});
       await capture('Takt-Web-Login.png');
       await send('Emulation.clearDeviceMetricsOverride');
+      // Simulate an already-open document with the former no-referrer policy.
+      // WebKit can emit Origin:null for a same-origin POST inheriting it.
+      // Verify the production request explicitly overrides the old policy,
+      // keeps same-origin/redirect restrictions, and reaches the strict server.
+      await evaluate(`(()=>{
+        const meta=document.createElement('meta');meta.name='referrer';meta.content='no-referrer';document.head.append(meta);
+        const fetchOriginal=window.fetch.bind(window);window.__registrationPolicy=null;
+        window.fetch=(input,init)=>{
+          if(input==='/api/register'){
+            const r=new Request(input,init);
+            window.__registrationPolicy={referrerPolicy:r.referrerPolicy,mode:r.mode,credentials:r.credentials,redirect:r.redirect};
+          }
+          return fetchOriginal(input,init);
+        };
+      })()`);
       await auth(creator,true);
+      assert.deepEqual(await evaluate('window.__registrationPolicy'),{referrerPolicy:'same-origin',mode:'same-origin',credentials:'same-origin',redirect:'error'});
+      assert.deepEqual(registerOrigins,[{sameOrigin:true,marker:true}]);
       await hasText('#content','Пока нет сообществ');
       await clickText('#navigation button','Создать сообщество');
       await formWithText('Свои · тест');
