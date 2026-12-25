@@ -29,6 +29,19 @@ function audio(seq) {
   audioPayload.copy(data, 5);
   return data;
 }
+function validateRoster(rows) {
+  assert.ok(Array.isArray(rows) && rows.length > 0 && rows.length <= 8);
+  let previous = 0;
+  const streams = new Set();
+  for (const row of rows) {
+    assert.ok(Number.isSafeInteger(row.userId) && row.userId > previous);
+    assert.ok(Number.isInteger(row.streamId) && row.streamId > 0 && row.streamId <= 0xffffffff);
+    assert.ok(!streams.has(row.streamId));
+    assert.match(row.username,/^[A-Za-z0-9_]{3,32}$/);
+    assert.equal(typeof row.mic,'boolean');
+    previous=row.userId; streams.add(row.streamId);
+  }
+}
 function isPeer(row, id, mic) {
   return row.userId === id && (mic === undefined || row.mic === mic);
 }
@@ -53,6 +66,7 @@ class Peer {
           assert.ok(Number.isInteger(msg.n) && msg.n >= 0 && msg.n <= 0xffffffff);
           socket.send(JSON.stringify({type:'pong', n:msg.n}));
         } else {
+          if (msg.type === 'ready' || msg.type === 'roster') validateRoster(msg.participants);
           this.controls.push(msg);
         }
       } catch { this.failure = true; }
@@ -276,10 +290,26 @@ test('group voice WSS contract: one-use admission, three concurrent accounts, ro
     assert.ok([pa,pb,pc].every(p=>p.audio.every(f=>f.readBigUInt64BE(1)!==BigInt(p.id))));
     assert.equal(pd.audio.length,0);
 
+    // Sustained simultaneous synthetic traffic at approximately the actual
+    // 40 ms packet cadence, not just a one-off frame. All 3 local receivers
+    // must continue to receive their other two sources without mixing here.
+    const beforeSustained=[pa.audio.length,pb.audio.length,pc.audio.length];
+    for (let seq=2;seq<=26;seq++) {
+      pa.send(seq);pb.send(seq-1);pc.send(seq-1);
+      await delay(42);
+    }
+    await Promise.all([
+      pa.frame(pb.id,pb.streamId,25),pa.frame(pc.id,pc.streamId,25),
+      pb.frame(pa.id,pa.streamId,26),pb.frame(pc.id,pc.streamId,25),
+      pc.frame(pa.id,pa.streamId,26),pc.frame(pb.id,pb.streamId,25),
+    ]);
+    assert.deepEqual([pa.audio.length,pb.audio.length,pc.audio.length].map((n,i)=>n-beforeSustained[i]),[50,50,50]);
+    assert.equal(pd.audio.length,0);
+
     // Server-side mute is enforceable even for a nonconforming client.
     await switchMic(pa,false,[pa,pb,pc]);
     const beforeMuted=[pb.audio.length,pc.audio.length];
-    pa.send(2);
+    pa.send(27);
     await delay(150);
     assert.deepEqual([pb.audio.length,pc.audio.length],beforeMuted);
     const originalStream=pa.streamId;
