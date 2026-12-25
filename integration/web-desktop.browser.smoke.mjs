@@ -291,6 +291,28 @@ for(const mobileEntry of [false,true]) test(
     assert.ok(await evaluate('document.activeElement===window.__controlField&&window.__controlField.isConnected&&window.__controlCanvas.isConnected&&!!media.snapshot().desktopGrant'));
     assert.ok(await evaluate('document.documentElement.scrollWidth<=window.innerWidth'),'mobile control surface no horizontal overflow');
     await capture('Takt-Web-Attended-Control-'+(mobileEntry?'Mobile':'Desktop')+'.png');
+    if(!mobileEntry){
+      // Real wide-stage chat revokes the native desktop grant before any text focus.
+      const beforeGrant=activeGrant.grantId;
+      await gesture('.stage-chat-toggle');
+      await p1.event('desktop.revoked',x=>x.grantId===beforeGrant);
+      await when('activeChat?.aside&&!document.querySelector("#side-chat").hidden&&!media.snapshot().desktopGrant&&!media.viewVisible&&media.snapshot().watchers.some(w=>w.frames>0)','side chat revokes desktop while watching');
+      await gesture('#side-chat #chat-message');await send('Input.insertText',{text:'SIDE CHAT ONLY'});
+      await gesture('#side-chat .emoji-toggle');await gesture('#side-chat .emoji');
+      assert.ok(await evaluate('document.querySelector("#side-chat #chat-message").value.includes("😀")'));
+      await delay(150);assert.ok(!p1.events.some(x=>x.type==='desktop.input'&&x.grantId===beforeGrant),'side-chat input never reaches native');
+      await evaluate('showMediaSettings()');await gesture('#modal .line .icon-button');
+      assert.ok(await evaluate('activeChat?.aside&&!media.viewVisible&&!media.snapshot().desktopGrant'),'closing settings cannot restore desktop while side chat is open');
+      await capture('Takt-Safe-Side-Chat-Desktop.png');
+      await gesture('.stage-chat-toggle');
+      await when('!activeChat&&document.querySelector("#side-chat").hidden&&media.viewVisible&&!media.snapshot().desktopGrant','explicit side close restores view, not grant');
+      await gesture('.stage-chat-toggle');
+      await send('Emulation.setDeviceMetricsOverride',{width:1000,height:900,deviceScaleFactor:1,mobile:false});
+      await when('!activeChat&&document.querySelector("#side-chat").hidden&&!media.snapshot().desktopGrant','narrow resize safely dismisses side chat');
+      await send('Emulation.setDeviceMetricsOverride',{width:1536,height:1024,deviceScaleFactor:1,mobile:false});
+      await when('Boolean(document.querySelector(".stage-chat-toggle"))','wide toolbar restored');
+      activeGrant=await grantControl();await arm(activeGrant);await gesture('.desktop-text-input');
+    }
     // Mere focus loss inside the same room revokes before any local chat.
     await evaluate('document.querySelector(".voice-room-controls button").focus()');
     await p1.event('desktop.revoked',x=>x.grantId===activeGrant.grantId);

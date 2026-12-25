@@ -101,7 +101,7 @@
         if(s.permissionHidden){
           if(performance.now()>=s.permissionHiddenUntil){this.leave('Окно разрешений было открыто слишком долго. Подключитесь снова.');return;}
           s.permissionHidden=false;clearTimeout(s.permissionHiddenTimer);
-          if(s.playbackGate)s.playbackGate.gain.value=1;
+          if(s.playbackGate)s.playbackGate.gain.value=s.outputMuted?0:1;
           this.updateMixer(s);
           // A peer camera chooser may also interrupt an otherwise idle call.
           // Resume only its existing playback, never microphone capture.
@@ -175,10 +175,18 @@
     rememberIssue(target,message) {
       this.lastIssue=message?{communityId:target.communityId,channelId:target.channelId,message}:null;
     }
+    togglePlayback() {
+      const s=this.session;
+      if(document.hidden||s?.phase!=='ready'||!s.playbackGate)return;
+      // Local output gate only. Never resume audio, change mic/capture or send a wire message.
+      s.outputMuted=!s.outputMuted;
+      s.playbackGate.gain.value=s.outputMuted||s.permissionHidden?0:1;
+      this.changed();
+    }
     snapshot() {
       const s=this.session;
       return s?{communityId:s.communityId,channelId:s.channelId,name:s.name,phase:s.phase,
-        selfId:s.selfId,selfStreamId:s.selfStreamId,micOn:s.captureActive,desiredMic:s.desiredMic,
+        selfId:s.selfId,selfStreamId:s.selfStreamId,micOn:s.captureActive,outputMuted:Boolean(s.outputMuted),desiredMic:s.desiredMic,
         micPending:s.micPending,micIssue:s.micIssue||'',outputIssue:s.outputIssue||'',
         codec:s.format.codec,sampleRate:s.format.rate,frameMs:40,contextSampleRate:s.ctx?.sampleRate||0,
         inputSampleRate:s.inputSampleRate||0,txKbps:s.txKbps||0,rxKbps:s.rxKbps||0,
@@ -562,7 +570,7 @@
       const s=this.session;
       if(!s||s.phase!=='ready')return;
       if(s.desiredMic||s.captureActive||s.micPending==='permission'||s.micPending==='enable') {this.mute(s);return;}
-      if(s.micPending)return;
+      if(s.micPending||document.hidden)return;
       if(!this.capabilities().microphone){s.micIssue='Микрофон недоступен в этом браузере.';this.changed();return;}
       s.micIssue='';s.desiredMic=true;s.micPending='permission';
       const generation=++s.captureGeneration;

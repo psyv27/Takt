@@ -143,6 +143,12 @@ for(const mobileEntry of [false,true]) test(
     }
     // Explicit self profile edit; handle remains immutable, hostile-looking text
     // is just literal text throughout the UI.
+    await openDrawer();await gesture('#account .profile-button');await gesture('.appearance-trigger');
+    await gesture('#modal input[type=checkbox]');
+    assert.ok(await evaluate('document.body.classList.contains("dense")'));
+    await gesture('#modal input[type=checkbox]');
+    assert.ok(await evaluate('!document.body.classList.contains("dense")'));
+    await gesture('#modal .line .icon-button');
     await profileEdit();
     const display='Алиса <img src=x onerror=alert(1)>',bio='Синтетический профиль';
     await fill('#profile-display-name',display);await fill('#profile-about',bio);await gesture('.profile-save');

@@ -3,7 +3,9 @@
 const byId = id => document.getElementById(id);
 const content = byId('content'), panel = byId('panel'), auth = byId('auth');
 const modal = byId('modal'), drawer = byId('drawer'), sidebar = byId('sidebar');
-const roster = byId('members-panel');
+const roster = byId('members-panel'), sideChat=byId('side-chat');
+const wideStage=matchMedia('(min-width: 1101px)');
+wideStage.addEventListener('change',()=>{if(!wideStage.matches&&activeChat?.aside)dismissSideChat();else if(voiceView&&currentCommunity)renderVoiceRoom();});
 const password = byId('password'), username = byId('username');
 const roles = {owner:'Владелец', admin:'Администратор', moderator:'Модератор', member:'Участник'};
 const dates = new Intl.DateTimeFormat('ru-RU', {dateStyle:'medium', timeStyle:'short'});
@@ -180,7 +182,7 @@ function signOut(reason = '') {
   for (const id of ['navigation','account','content','notice','members-panel','voice-strip','mobile-voice','media-strip','mobile-media']) byId(id).replaceChildren();
   roster.hidden = byId('voice-strip').hidden = byId('mobile-voice').hidden = byId('media-strip').hidden = byId('mobile-media').hidden = true;
   content.classList.remove('voice-room');
-  panel.classList.remove('has-roster');
+  sideChat.replaceChildren();sideChat.hidden=true;panel.classList.remove('has-roster','split-call');
   username.value = '';
   authMode(false);
   byId('auth-error').textContent = reason;
@@ -246,7 +248,7 @@ function dialog(title, ...children) {
   if (!modal.open) modal.showModal();
 }
 
-modal.onclose = () => { if (!modal.open) { closeRoomSearch();audioUI=null; modal.classList.remove('room-search-dialog');modal.replaceChildren(); if(voiceView)media.setViewVisible(true); } };
+modal.onclose = () => { if (!modal.open) { closeRoomSearch();audioUI=null; modal.classList.remove('room-search-dialog');modal.replaceChildren(); if(voiceView&&!activeChat?.aside&&!document.hidden)media.setViewVisible(true); } };
 modal.oncancel = event => { if (modal.hasAttribute('aria-busy')) event.preventDefault(); };
 
 // All mutations run in a modal so the context cannot change while the request is pending.
@@ -383,12 +385,19 @@ function listFilter(list, label, placeholder) {
   content.append(el('div','filter-bar',field,clear,count));
 }
 
+function appearanceDialog() {
+  const option=(key,label)=>{const check=el('input','');check.type='checkbox';check.checked=document.body.classList.contains(key);check.onchange=()=>document.body.classList.toggle(key,check.checked);return el('label','processing-row',check,label);};
+  dialog('Внешний вид',option('dense','Компактные сообщения'),option('still','Отключить анимацию'),el('small','hint','Настройки действуют до перезагрузки страницы.'));
+}
+
 function accountDialog() {
   dialog('Моя учётная запись',
     row(profileAvatar(selfProfile||user),textBlock(profileName(selfProfile||user),'@'+user.username)),
     button('Редактировать профиль',showProfileSettings,'wide profile-edit-trigger','edit'),
     button('Друзья и сообщения',()=>{modal.close();showFriends();},'wide','people'),
-    button('Настройки звука',showAudioSettings,'wide','sound'),
+    button('Настройки звука',showAudioSettings,'wide','headset'),
+    button('Настройки видео',showMediaSettings,'wide','screen'),
+    button('Внешний вид',appearanceDialog,'wide appearance-trigger','settings'),
     button('Выйти на этом устройстве',() => promptAction('Завершить сеанс?', 'Выйти','logout',{}),'wide','logout'),
     button('Выйти на всех устройствах',() => promptAction('Завершить все сеансы?', 'Выйти везде','logout-all',{},
       {description:'Вам потребуется снова войти в Takt на каждом устройстве.',danger:true}),'wide warning','logout'));
@@ -833,7 +842,8 @@ function showDM(s,peer) {
   const send=el('button','primary send-message dm-send',el('span','send-label','Отправить'),icon('send'));send.type='submit';d.send=send;
   const sendStatus=el('p','hint chat-send-status');sendStatus.id='dm-send-status';sendStatus.setAttribute('role','status');d.sendStatus=sendStatus;
   input.setAttribute('aria-describedby','dm-count dm-send-status dm-status');
-  form.append(label,el('div','composer',input,send),el('div','chat-actions',count,sendStatus));
+  d.emoji=emojiPicker(input,()=>currentDM(d)&&d.canSend&&!d.denied);
+  form.append(label,d.emoji.panel,el('div','composer',input,d.emoji.toggle,send),el('div','chat-actions',count,sendStatus));
   form.onsubmit=e=>{e.preventDefault();void sendDM(d);};
   input.oninput=()=>{if(d.attempt&&d.attempt.text!==input.value){d.attempt=null;d.blockedAttempt=false;sendStatus.textContent='';}syncDMForm(d);};
   input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&!e.isComposing){e.preventDefault();if(!send.disabled)form.requestSubmit();}};
@@ -849,7 +859,7 @@ function syncDMForm(d) {
   if(!currentDM(d))return;
   const text=d.input.value.replace(/\r\n/g,'\n'),problem=textError(text);
   const enabled=d.canSend&&!document.hidden&&!d.denied;
-  d.input.disabled=!enabled||d.sending;
+  d.input.disabled=!enabled||d.sending;d.emoji?.disable(!enabled||d.sending);
   d.send.disabled=!enabled||d.sending||Boolean(problem)||d.blockedAttempt;
   d.count.textContent=[...text].length+'/500'+(text&&problem?' · '+problem:'');
   d.count.classList.toggle('invalid',Boolean(text&&problem));
@@ -1129,8 +1139,8 @@ async function selectRoomSearch(s,entry) {
     const ch=memberCommunities([c]).length&&c.members.some(m=>m.id===accountId)?c.channels.find(x=>x.id===entry.roomId&&x.kind===entry.kind):null;
     if(!ch)throw new Error('room unavailable');
     currentCommunity=c;rememberRoomCatalog(c);
-    if(sameVoice){voiceView={communityId:c.id,channelId:ch.id,name:ch.name};media.setViewVisible(true);renderVoiceRoom();}
-    else {const heading=content.querySelector('.chat-heading h1');if(heading)heading.textContent=ch.name;}
+    if(sameVoice){if(activeChat?.aside)closeChat();voiceView={communityId:c.id,channelId:ch.id,name:ch.name};media.setViewVisible(true);renderVoiceRoom();}
+    else {const heading=(activeChat?.aside?sideChat:content).querySelector('.chat-heading h1');if(heading)heading.textContent=ch.name;}
     navigation();
   }catch(e){
     if(ticket!==revision||user?.id!==accountId||!stillViewing())return;
@@ -1236,7 +1246,7 @@ function navigation() {
     directory.append(directoryList);directory.ontoggle=()=>{if(directory.isConnected)communityDirectoryOpen=directory.open;};menu.append(directory);
   }
   if (c) {
-    pane.append(el('div','community-banner',icon('horizon')));
+    pane.querySelector('.community-heading').after(el('div','community-banner',icon('horizon')));
     const owner = user.isOwner || c.role === 'owner';
     const manage = owner || c.role === 'moderator';
     const member = c.members.some(m => m.id === user.id);
@@ -1294,6 +1304,7 @@ function navigation() {
     menu.append(el('p','channel-empty',administration() ? 'Управление пользователями и журналом действий.' :
       'Выберите сообщество слева, создайте новое или вступите по коду приглашения.'));
   }
+  const directory=menu.querySelector('.community-directory');if(directory)menu.append(directory);
   pane.append(menu);
   nav.replaceChildren(rail,pane);
   if(menu.dataset.communityKey===priorKey)menu.scrollTop=priorScroll;
@@ -1515,6 +1526,21 @@ function micButton(call,css='') {
   b.disabled=call.phase!=='ready'||call.micPending==='disable'||!voice.capabilities().microphone;
   return b;
 }
+function playbackButton(call) {
+  const label=call.outputMuted?'Включить звук собеседников':'Выключить звук собеседников';
+  const control=button(label,e=>{if(e.isTrusted&&!document.hidden)voice.togglePlayback();},'icon-button voice-control playback','headset');
+  control.disabled=call.phase!=='ready';control.setAttribute('aria-pressed',String(call.outputMuted));return control;
+}
+function screenButton() {
+  const state=media.snapshot(),sharing=state.source?.kind==='screen';
+  const control=button(sharing?'Остановить показ экрана':'Показать экран',e=>{
+    if(!e.isTrusted||document.hidden||!voiceView||modal.open)return;
+    if(sharing)media.stop();else if(!activeChat?.aside)void media.start('screen');
+  },'icon-button voice-control quick-screen',sharing?'stop':'screen');
+  control.setAttribute('aria-pressed',String(sharing));
+  control.disabled=!sharing&&(Boolean(activeChat?.aside)||state.phase!=='ready'||!media.capabilities().screen||state.transition||Boolean(state.source)||state.streams.length>=2||state.streams.some(x=>x.kind==='screen'));
+  return control;
+}
 function endVoiceButton(css='') {
   return button('Отключиться от звонка',()=>{media.disconnect();voice.leave();},'icon-button voice-control hangup '+css,'phone');
 }
@@ -1533,7 +1559,7 @@ function renderPersistentVoice() {
   const label=call.phase==='ready'?'На связи · '+call.participants.length:'Подключение…';
   const open=button(el('span','voice-strip-text',el('strong','',label),el('small','truncate',call.name)),
     revealVoice,'voice-strip-label','sound');
-  strip.append(open,el('div','voice-strip-actions',micButton(call),
+  strip.append(open,el('div','voice-strip-actions',micButton(call),playbackButton(call),
     button('Настройки звука',showAudioSettings,'icon-button voice-control','settings'),endVoiceButton()));
   mobile.append(button('Голос · '+label,revealVoice,'icon-button mobile-voice-open','sound'),
     micButton(call,'mobile-call-control'),endVoiceButton('mobile-call-control'));
@@ -1559,6 +1585,7 @@ function mediaChanged(type) {
   renderPersistentMedia();
   if(voiceView&&currentCommunity) {
     refreshMediaSection();
+    content.querySelector('.quick-screen')?.replaceWith(screenButton());
   }
 }
 function revealMediaRoom() {
@@ -1784,6 +1811,7 @@ function renderMediaSection(preserveLocal=false,preserveRemote=0) {
   if(src?.phase==='active')section.append(el('p','hint','Кадры отправляются в сервер. Другие участники должны нажать «Смотреть» в этом же канале.'+(src.profile==='legacy'?'':' Этот улучшенный профиль видят только обновлённые клиенты.')));
   if(state.issue)section.append(callDiagnostic(state.issue));
   if(state.phase==='ready'&&!caps.viewer)section.append(callDiagnostic('Этот браузер не умеет показывать JPEG-трансляции.'));
+  if(activeChat?.aside)section.append(el('p','hint side-chat-control-note','Указатель и управление выключены, пока открыт боковой чат. Для нового запроса закройте чат.'));
   const grid=el('div','media-grid');
   if(src) {
     const title=el('div','media-card-heading',el('strong','',mediaName(src.kind)+' · Вы'),el('small','',src.phase==='active'?'В эфире':'Подготовка'));
@@ -1821,7 +1849,7 @@ function renderMediaSection(preserveLocal=false,preserveRemote=0) {
       if(granted)controls.append(button('Прекратить указатель',()=>media.cancelControl(),'media-stop','pointer'));
       else {
         const req=button(pending?'Запрос отправлен':'Запросить указатель',()=>media.requestControl(stream.streamId),'pointer-request-button','pointer');
-        req.disabled=Boolean(pending||stream.controllerId||stream.desktopControllerId||state.grant||state.outgoing||state.desktopGrant||state.desktopOutgoing);
+        req.disabled=Boolean(activeChat?.aside||pending||stream.controllerId||stream.desktopControllerId||state.grant||state.outgoing||state.desktopGrant||state.desktopOutgoing);
         controls.append(req);
       }
     }
@@ -1830,7 +1858,7 @@ function renderMediaSection(preserveLocal=false,preserveRemote=0) {
       else {
         const pending=state.desktopOutgoing?.streamId===stream.streamId;
         const req=button(pending?'Запрос управления отправлен':'Запросить управление ПК · '+owner,e=>media.requestDesktop(stream.streamId,e),'desktop-request-button');
-        req.disabled=Boolean(!watcher.frames||pending||stream.controllerId||stream.desktopControllerId||state.grant||state.outgoing||state.desktopGrant||state.desktopOutgoing||state.incoming);
+        req.disabled=Boolean(activeChat?.aside||!watcher.frames||pending||stream.controllerId||stream.desktopControllerId||state.grant||state.outgoing||state.desktopGrant||state.desktopOutgoing||state.incoming);
         controls.append(req);
         if(pending)controls.append(button('Отменить запрос',()=>media.cancelDesktop(),'desktop-cancel-request'));
       }
@@ -1855,7 +1883,7 @@ function renderMediaSection(preserveLocal=false,preserveRemote=0) {
     const req=state.incoming;
     const allow=button('Разрешить указатель',()=>media.answerControl(true),'primary pointer-allow');
     const deny=button('Отклонить',()=>media.answerControl(false),'pointer-deny');
-    allow.disabled=deny.disabled=req.answered;
+    deny.disabled=req.answered;allow.disabled=req.answered||Boolean(activeChat?.aside);
     section.append(el('div','pointer-consent',el('strong','',req.requesterName+' запрашивает совместный указатель'),
       el('p','description','Только видимый указатель в вашем предпросмотре, без управления мышью, клавиатурой или ПК. Разрешение действует до двух минут.'),
       el('div','media-card-controls',deny,allow)));
@@ -1911,7 +1939,10 @@ function renderVoiceRoom() {
     call.micPending==='enable'?'Сервер подтверждает включение…':call.micPending==='disable'?'Микрофон выключается…':
     call.micOn?'Ваш микрофон включён':'Ваш микрофон выключен'));
   if(call?.phase==='ready'){
-    const flow=el('p','hint voice-flow',voiceFlow(call));flow.id='voice-flow';intro.append(flow);
+    const flow=el('p','hint voice-flow',voiceFlow(call));flow.id='voice-flow';
+    const stats=el('details','call-stats',el('summary','','Статистика звонка'),flow);
+    const previous=content.querySelector('.call-stats');stats.open=previous?previous.open:true;intro.append(stats);
+    if(call.outputMuted)intro.append(el('p','hint output-muted-label','Звук собеседников выключен. Микрофон управляется отдельно.'));
   }
   const voiceIssue=voice.issueFor(view);
   if(voiceIssue)intro.append(callDiagnostic(voiceIssue));
@@ -1925,15 +1956,21 @@ function renderVoiceRoom() {
       const status=el('span','voice-card-status',icon(on?'mic':'mic-off'),
         on?'Микрофон включён':'Микрофон выключен');
       const card=el('article','voice-card',avatar(peer.username),el('strong','voice-name',peer.username+(self?' · Вы':'')),status);
+      card.classList.toggle('mic-on',Boolean(on));
       if(!self)card.append(personVolume(peer));
       cards.append(card);
     }
-    controls.append(micButton(call),button('Настройки звука',showAudioSettings,'icon-button voice-control','settings'),endVoiceButton());
+    controls.append(micButton(call),playbackButton(call),screenButton(),button('Настройки звука',showAudioSettings,'icon-button voice-control','settings'),endVoiceButton());
   } else if(call) controls.append(endVoiceButton());
   else controls.append(button('Подключиться',()=>{void voice.join({...view,selfId:user.id});},'primary','sound'));
   const back=button('К каналам',()=>load(c.id,'channels'),'chat-back');
   const header=el('div','line chat-heading',el('div','chat-title',icon('sound'),
     el('div','',el('small','eyebrow truncate',c.name),el('h1','room-title',view.name))),back);
+  const textChannel=c.channels.find(ch=>ch.kind==='text');
+  if(textChannel&&wideStage.matches){
+    const toggle=button('Чат рядом с эфиром',e=>{if(!e.isTrusted)return;if(activeChat?.aside)dismissSideChat();else openChat(c,textChannel,true);},'icon-button stage-chat-toggle','bubble');
+    toggle.setAttribute('aria-expanded',String(Boolean(activeChat?.aside)));toggle.setAttribute('aria-controls','side-chat');header.insertBefore(toggle,back);
+  }
   const roomKey=view.communityId+':'+view.channelId;
   const existing=content.querySelector('.voice-room-body'),workspace=byId('media-workspace');
   const previousIntro=existing?.querySelector('.voice-room-intro'),previousCards=existing?.querySelector('.voice-cards');
@@ -2027,6 +2064,7 @@ function closeChat(keepHistory = false) {
   const s = activeChat;
   activeChat = null;
   if (!s) return;
+  if(s.aside){sideChat.replaceChildren();sideChat.hidden=true;sideChat.classList.remove('chat');panel.classList.remove('split-call');content.querySelector('.stage-chat-toggle')?.setAttribute('aria-expanded','false');}
   content.classList.remove('chat');
   if (!keepHistory && history.state?.taktChat) history.replaceState(null,'');
   clearTimeout(s.timer);
@@ -2059,6 +2097,22 @@ function textError(text) {
   return '';
 }
 
+function emojiPicker(input,allowed) {
+  const panel=el('div','emoji-picker');panel.hidden=true;
+  const toggle=button('Эмодзи',e=>{if(!e.isTrusted||input.disabled||!allowed())return;panel.hidden=!panel.hidden;toggle.setAttribute('aria-expanded',String(!panel.hidden));},'icon-button emoji-toggle','smile');
+  toggle.setAttribute('aria-expanded','false');
+  for(const face of ['😀','😂','😊','❤️','👍','🎉','😎','🤔','🔥','💜','😮','🙏']){
+    panel.append(button(face,e=>{
+      if(!e.isTrusted||input.disabled||!allowed())return;
+      const start=input.selectionStart??input.value.length,end=input.selectionEnd??start;
+      const next=input.value.slice(0,start)+face+input.value.slice(end);
+      if([...next].length>500||new TextEncoder().encode(next).length>2000)return;
+      input.setRangeText(face,start,end,'end');input.dispatchEvent(new Event('input',{bubbles:true}));
+      panel.hidden=true;toggle.setAttribute('aria-expanded','false');input.focus({preventScroll:true});
+    },'emoji'));
+  }
+  return {panel,toggle,disable(value){toggle.disabled=value;if(value){panel.hidden=true;toggle.setAttribute('aria-expanded','false');}}};
+}
 function syncDraft(s) {
   if (!currentChat(s) || s.denied) return;
   const d = s.draft;
@@ -2067,7 +2121,7 @@ function syncDraft(s) {
   s.count.textContent = `${[...d.text].length}/500${d.text && problem ? ' · ' + problem : ''}`;
   s.count.classList.toggle('invalid',Boolean(d.text && problem));
   s.input.setAttribute('aria-invalid',String(Boolean(d.text && problem)));
-  s.input.disabled = d.sending;
+  s.input.disabled = d.sending;s.emoji?.disable(d.sending);
   s.send.disabled = d.sending || Boolean(problem) || d.blocked;
   const retry = d.attempt?.text === d.text;
   const sendLabel = d.sending ? 'Отправляем…' : retry ? 'Повторить отправку' : 'Отправить';
@@ -2080,23 +2134,32 @@ function syncDraft(s) {
   s.form.setAttribute('aria-busy',String(d.sending));
 }
 
-function openChat(c,ch) {
-  voiceView=null;media.setViewVisible(false);content.classList.remove('voice-room');
-  if (ch.kind !== 'text' || !c.members.some(m => m.id === user.id)) return;
+function dismissSideChat() {
+  if(!activeChat?.aside)return;
+  closeChat();
+  if(voiceView&&currentCommunity?.id===voiceView.communityId&&!modal.open&&!document.hidden){media.setViewVisible(true);refreshMediaSection();renderVoiceRoom();}
+  navigation();content.querySelector('.stage-chat-toggle')?.focus({preventScroll:true});
+}
+function openChat(c,ch,aside=false) {
+  if(ch.kind!=='text'||!c.members.some(m=>m.id===user.id)||!c.channels.some(x=>x.id===ch.id&&x.kind==='text'))return;
+  aside=Boolean(wideStage.matches&&!document.hidden&&!modal.open&&voiceView?.communityId===c.id&&currentCommunity?.id===c.id&&(aside||activeChat?.aside));
   closeSocial();
-  if (activeChat?.communityId === c.id && activeChat.channelId === ch.id && !activeChat.denied) {
+  if (activeChat?.communityId === c.id && activeChat.channelId === ch.id && Boolean(activeChat.aside)===aside && !activeChat.denied) {
     drawer.close();
     return;
   }
   const draft = getDraft(c,ch);
   if (!draft) return notify('Дождитесь завершения предыдущих отправок.');
-  const switching = Boolean(activeChat && history.state?.taktChat);
+  if(!aside){voiceView=null;content.classList.remove('voice-room');}
+  // Revoke pointer/desktop before the text panel, focus or keyboard can change.
+  media.setViewVisible(false);
+  const switching = Boolean(!aside&&activeChat&&history.state?.taktChat);
   closeChat(switching);
   drawer.close();
   // Android's system Back returns to the channel list even after switching
   // between text channels in the sidebar. No channel data enters history.
-  if (!switching) history.pushState({taktChat:true},'');
-  const back = button('К каналам',() => history.back(),'chat-back');
+  if (!aside&&!switching) history.pushState({taktChat:true},'');
+  const back=aside?button('Закрыть боковой чат',dismissSideChat,'icon-button','close'):button('К каналам',()=>history.back(),'chat-back');
   const people = button('Участники',() => dialog('Участники · ' + c.members.length,memberList(c)),'icon-button people-toggle','people');
   const refresh = button('Обновить сообщения',() => refreshMessages(s),'icon-button','refresh');
   const log = el('div','chat-log',empty('Загрузка сообщений…'));
@@ -2125,8 +2188,9 @@ function openChat(c,ch) {
   const sendStatus = el('p','hint chat-send-status');
   sendStatus.id = 'chat-send-status';
   sendStatus.setAttribute('role','status');
-  form.append(label,el('div','composer',input,send),el('div','chat-actions',count,sendStatus));
-  const s = {communityId:c.id,channelId:ch.id,userId:user.id,draft,log,pollStatus,form,input,count,send,sendStatus,refresh,
+  const emoji=emojiPicker(input,()=>currentChat(s)&&!s.denied);
+  form.append(label,emoji.panel,el('div','composer',input,emoji.toggle,send),el('div','chat-actions',count,sendStatus));
+  const s = {emoji,aside,communityId:c.id,channelId:ch.id,userId:user.id,draft,log,pollStatus,form,input,count,send,sendStatus,refresh,
     messages:[],nodes:new Map(),loaded:false,denied:false,controller:null,lastPoll:0,retryAt:0,failures:0,timer:null};
   activeChat = s;
   input.oninput = () => {
@@ -2147,11 +2211,14 @@ function openChat(c,ch) {
     }
   };
   form.onsubmit = event => { event.preventDefault(); sendMessage(s); };
-  content.classList.add('chat');
-  content.replaceChildren(el('div','line chat-heading',el('div','chat-title',icon('hash'),
-      el('div','',el('small','eyebrow truncate',c.name),el('h1','room-title',ch.name))),el('div','chat-header-actions',back,people,refresh)),
+  const host=aside?sideChat:content;
+  if(aside){panel.classList.add('split-call');sideChat.hidden=false;content.querySelector('.stage-chat-toggle')?.setAttribute('aria-expanded','true');}
+  host.classList.add('chat');
+  host.replaceChildren(el('div','line chat-heading',el('div','chat-title',icon('hash'),
+      el('div','',el('small','eyebrow truncate',c.name),el('h1','room-title',ch.name))),el('div','chat-header-actions',...(aside?[refresh,back]:[button('Поиск комнат',showRoomSearch,'icon-button chat-search','search'),back,people,refresh]))),
     el('div','chat-privacy',icon('shield'),el('p','','TLS защищает передачу. Сервер хранит читаемый текст без сквозного шифрования. Здесь видны последние 50 сообщений.')),
     log,pollStatus,form);
+  if(aside){refreshMediaSection();renderVoiceRoom();}
   navigation();
   syncDraft(s);
   if (compact.matches) {
@@ -2162,7 +2229,7 @@ function openChat(c,ch) {
 }
 
 window.addEventListener('popstate', () => {
-  if (activeChat) load(activeChat.communityId,'channels');
+  if(activeChat?.aside)dismissSideChat();else if(activeChat)load(activeChat.communityId,'channels');
 });
 
 function validMessage(m) {
@@ -2217,6 +2284,7 @@ function denyChat(s) {
   s.pollStatus.textContent = 'Доступ к сообщениям закрыт.';
   s.form.hidden = true;
   s.refresh.disabled = true;
+  if(s.aside){const id=s.communityId;closeChat();notify('Боковой чат недоступен. Проверяем доступ к комнате.');void load(id,'channels');return;}
   currentCommunity = null;
   navigation();
 }

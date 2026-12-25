@@ -78,11 +78,11 @@ for(const mobileEntry of [false,true]) test(
       const socket=new NativeSocket(origin.replace('https:','wss:')+'/api/communities/'+cid+'/channels/'+chid+'/voice',
         [wide?'takt.voice.pcmu16.v2':'takt.voice.pcmu.v1'],{ca:tls.cert,minVersion:'TLSv1.3',handshakeTimeout:5000,
           headers:{Origin:origin,'X-Takt':'1',Authorization:'TaktVoice '+grant.ticket}});
-      const data={socket,ready:null,roster:[],frames:[],seq:0,bytes:wide?640:320};
+      const data={socket,ready:null,roster:[],frames:[],received:new Map(),seq:0,bytes:wide?640:320};
       natives.push(data);
       socket.on('error',()=>{});
       socket.on('message',(message,binary)=>{
-        if(binary) {if(data.frames.length>=150)data.frames.shift();data.frames.push(Buffer.from(message));return;}
+        if(binary) {const frame=Buffer.from(message),id=frame.readBigUInt64BE(1).toString();data.received.set(id,(data.received.get(id)||0)+1);if(data.frames.length>=150)data.frames.shift();data.frames.push(frame);return;}
         const m=JSON.parse(message.toString());
         if(m.type==='ping')socket.send(JSON.stringify({type:'pong',n:m.n}));
         else if(m.type==='ready'){data.ready=m;data.roster=m.participants;}
@@ -222,10 +222,13 @@ for(const mobileEntry of [false,true]) test(
     await when('window.__gumCalls===1&&!voice.snapshot().desiredMic','permission denial keeps mic muted');
     assert.equal(await evaluate('voice.snapshot().micOn'),false);
     await has('.voice-room-intro .call-diagnostic','Доступ к микрофону запрещён');
+    // Local output mute is separate from microphone permissions and survives a short OS prompt.
+    await gesture('.voice-room-controls .playback');
+    assert.ok(await evaluate('voice.snapshot().outputMuted&&voice.session.playbackGate.gain.value===0&&!voice.snapshot().micOn'));
     await evaluate('window.__promptGrace=true');
     await gesture(micSelector);
     await when('voice.snapshot()?.micOn===true&&window.__gumCalls===2','actual fake media permission + authoritative mic ack');
-    assert.ok(await evaluate('window.__voiceGrace&&media.snapshot().phase==="ready"&&voice.session.playbackGate.gain.value===1&&!document.hidden'),'temporary permission prompt preserves only inactive ready sessions');
+    assert.ok(await evaluate('window.__voiceGrace&&media.snapshot().phase==="ready"&&voice.session.playbackGate.gain.value===0&&voice.snapshot().outputMuted&&!document.hidden'),'temporary permission prompt preserves only inactive ready sessions');
     const nonzero=(x,peer)=>x.length===17+peer.bytes&&x.readBigUInt64BE(1)===BigInt(webId)&&x.subarray(17).some(b=>b!==0xff&&b!==0x7f);
     await until(()=>p1.frames.some(x=>nonzero(x,p1))&&p2.frames.some(x=>nonzero(x,p2)),'both native peers receive nonzero synthetic browser PCMU');
     const sample=p1.frames.find(x=>nonzero(x,p1));
@@ -246,12 +249,17 @@ for(const mobileEntry of [false,true]) test(
     // Actual downlink playback graph receives two native-protocol contributors.
     for(const p of [p1,p2])p.socket.send(JSON.stringify({type:'mic',enabled:true}));
     await when('voice.snapshot().participants.filter(p=>p.mic).length===3','three authoritative mic states');
-    await evaluate(`(()=>{const s=voice.session;window.__analyser=s.ctx.createAnalyser();window.__analyser.fftSize=256;s.playback.connect(window.__analyser);})()`);
+    await evaluate(`(()=>{const s=voice.session;window.__analyser=s.ctx.createAnalyser();window.__analyser.fftSize=256;s.playback.connect(window.__analyser);window.__gateAnalyser=s.ctx.createAnalyser();window.__gateAnalyser.fftSize=256;s.playbackGate.connect(window.__gateAnalyser);})()`);
     const peak=()=>evaluate(`(()=>{const a=new Float32Array(window.__analyser.fftSize);window.__analyser.getFloatTimeDomainData(a);return Math.max(...a.map(Math.abs));})()`);
+    const gatePeak=()=>evaluate('(()=>{const a=new Float32Array(window.__gateAnalyser.fftSize);window.__gateAnalyser.getFloatTimeDomainData(a);return Math.max(...a.map(Math.abs));})()');
     async function pulse(peer,count=8,byte=0x85) {
       for(let i=0;i<count;i++){const packet=Buffer.alloc(5+peer.bytes,byte);packet[0]=1;packet.writeUInt32BE(peer.seq++,1);peer.socket.send(packet);await delay(40);}
     }
-    await Promise.all([pulse(p1),pulse(p2),until(async()=>await peak()>.03,'actual browser playback signal',4000)]);
+    await Promise.all([pulse(p1),pulse(p2),until(async()=>await peak()>.03&&await gatePeak()<.001,'actual native audio reaches pre-gate but local output is silent',4000)]);
+    assert.ok(await evaluate('voice.snapshot().micOn&&window.__gumCalls===2&&voice.snapshot().outputMuted'));
+    await gesture('.voice-room-controls .playback');
+    await Promise.all([pulse(p1),pulse(p2),until(async()=>await gatePeak()>.03,'unmuted actual post-gate playback',4000)]);
+    assert.ok(await evaluate('voice.snapshot().micOn&&!voice.snapshot().outputMuted&&window.__gumCalls===2'),'output toggle neither changes mic nor requests capture');
     if(mobileEntry){
       touchEntry=false;
       await send('Emulation.setTouchEmulationEnabled',{enabled:false});
@@ -276,6 +284,8 @@ for(const mobileEntry of [false,true]) test(
     await send('Emulation.setDeviceMetricsOverride',{width:1536,height:1024,deviceScaleFactor:1,mobile:false});
     await when('!document.querySelector("#notice").textContent','mic toast settled');
     await capture('Takt-Web-Voice-Desktop.png');
+    await gesture('.voice-room-controls .playback');
+    assert.ok(await evaluate('voice.snapshot().outputMuted&&voice.session.playbackGate.gain.value===0'));
     await gesture('.voice-room-controls button[aria-label="Настройки звука"]');
     await has('#modal','Настройки звука');
     await when('!document.querySelector("select[aria-label=\\"Устройство ввода\\"]").disabled','input devices enumerated');
@@ -296,6 +306,7 @@ for(const mobileEntry of [false,true]) test(
         assert.equal(await evaluate('voice.session.ctxSink?voice.session.ctx.sinkId:voice.session.element.sinkId'),output);
       assert.equal(await evaluate('window.__gumCalls'),before,'output choice cannot ask for microphone');
     }
+    assert.ok(await evaluate('voice.snapshot().outputMuted&&voice.session.playbackGate.gain.value===0'),'sink change preserves output mute');
     await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:2,mobile:true});
     await capture('Takt-Web-Voice-Mobile-Settings.png');
     // Device feature detection must be truthful even on browsers without
@@ -312,6 +323,8 @@ for(const mobileEntry of [false,true]) test(
     await evaluate(`(()=>{for(const [proto,d] of window.__sinkProps){if(d)Object.defineProperty(proto,'setSinkId',d);else delete proto.setSinkId;}delete window.__sinkProps;showAudioSettings();})()`);
     await click('#modal .icon-button');
     await when('!document.querySelector("#modal").open','settings closed');
+    await gesture('.voice-room-controls .playback');
+    assert.ok(await evaluate('!voice.snapshot().outputMuted&&voice.session.playbackGate.gain.value===1'));
     await gesture('#open-menu');
     await when('document.querySelector("#drawer").open','mobile drawer visible');
     await evaluate(`(()=>{[...document.querySelectorAll('#drawer .channel-link')].find(x=>x.textContent.trim()==='общий').click();})()`);
@@ -345,13 +358,19 @@ for(const mobileEntry of [false,true]) test(
     await gesture(micSelector);
     await when('voice.snapshot()?.micOn===true','explicit system microphone after synthetic disconnect');
     assert.equal(await evaluate('Boolean(window.__lastMediaConstraints.audio.deviceId)'),false);
-    // Verify the visibility lifecycle in this synthetic page. Browser.close
-    // and real logout also exercise the actual WebSocket close path below.
-    await evaluate(`(()=>{Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
-      document.dispatchEvent(new Event('visibilitychange'));delete document.hidden;})()`);
-    await when('voice.snapshot()===null','hidden tab releases voice');
+    // Positive foreground TX before genuine hidden-page cleanup, then no
+    // new packets or device reacquisition after the native peer sees leave.
+    const received=()=>p1.received.get(String(webId))||0, prior=received();
+    await until(()=>received()>prior+2&&p1.frames.slice(-8).some(x=>nonzero(x,p1)),'fresh nonzero foreground mic frames before hide');
+    const callsBeforeHide=await evaluate('window.__gumCalls');
+    await evaluate("Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});document.dispatchEvent(new Event('visibilitychange'));");
+    await when('document.hidden&&voice.snapshot()===null','hidden tab releases active voice');
     assert.ok(await evaluate('window.__testStreams.every(s=>s.getTracks().every(t=>t.readyState==="ended"))'));
     await until(()=>!p1.roster.some(p=>p.userId===webId),'native peers see hidden-tab leave');
+    const afterLeave=received();await delay(400);assert.equal(received(),afterLeave,'no outgoing PCMU while hidden after leave');
+    await evaluate('delete document.hidden;document.dispatchEvent(new Event("visibilitychange"));');
+    await delay(400);assert.equal(received(),afterLeave,'no new PCMU on visible return without explicit rejoin');
+    assert.ok(await evaluate('voice.snapshot()===null&&window.__gumCalls==='+callsBeforeHide),'no automatic rejoin or capture after visibility returns');
     // Optional media-element output support can exist while WebKit rejects
     // MediaStream-backed playback. The real audio graph must use the default
     // AudioContext destination rather than failing the entire voice session.

@@ -275,6 +275,17 @@ for(const mobileEntry of [false,true]) test(
     assert.ok(seenSeq.size>=10&&jpegDigests.size>=5,'native peer receives continuing distinct JPEG bodies');
     assert.ok(pixels.size>=3,'visible live camera pixels change');
     assert.ok(await evaluate('window.__motionVideo.currentTime>'+String(startTime+3.5)+'&&window.__videoDetach===0&&!window.__motionVideo.paused'),'preview clock advances without detach/pause');
+    if(await evaluate('window.innerWidth>=1101')){
+      const t0=await evaluate('window.__motionVideo.currentTime'),sent=await evaluate('media.snapshot().source.sent');
+      await gesture('.stage-chat-toggle');
+      await when('activeChat?.aside&&media.snapshot().source?.phase==="active"&&media.snapshot().source.sent>'+String(sent+2),'camera continues in wide side chat');
+      assert.ok(await evaluate('window.__motionVideo.isConnected&&window.__motionVideo===media.session.source.video&&window.__videoDetach===0&&!window.__motionVideo.paused&&window.__motionVideo.currentTime>'+String(t0+.15)),'stable live video stays attached while side chat opens');
+      await gesture('#side-chat .emoji-toggle');await gesture('#side-chat .emoji');
+      assert.ok(await evaluate('document.querySelector("#side-chat #chat-message").value.includes("😀")'));
+      await gesture('.stage-chat-toggle');
+      await when('!activeChat&&!document.querySelector("#side-chat").classList.contains("chat")&&media.viewVisible','side chat closed');
+      assert.ok(await evaluate('window.__motionVideo.isConnected&&window.__videoDetach===0&&!window.__motionVideo.paused'),'closing side chat keeps active preview');
+    }
     await evaluate('window.__motionObserver.disconnect()');
     if(expectV2){
       const motionFps=seenSeq.size*1000/(Date.now()-beginMotion);
@@ -337,9 +348,12 @@ for(const mobileEntry of [false,true]) test(
     await gesture('#media-workspace button.primary');
     await when('media.snapshot().phase==="ready"','explicit media reconnect after hidden grant');
     if(expectV2)await evaluate('media.setSettings({profile:"screen",resolution:720,fps:6,quality:"auto"})');
-    await gesture('button.screen-start');
-    await when('window.__displayCalls===1&&media.snapshot().source===null','display permission denied');
-    await gesture('button.screen-start');
+    if(await evaluate('!voice.snapshot()')){await gesture('.voice-room-controls button.primary');await when('voice.snapshot()?.phase==="ready"','explicit audio rejoin muted for quick screen');}
+    await evaluate('document.querySelector(".quick-screen").click()');await delay(100);
+    assert.equal(await evaluate('window.__displayCalls'),0,'untrusted synthetic click cannot open display chooser');
+    await gesture('.quick-screen');
+    await when('window.__displayCalls===1&&media.snapshot().source===null','quick display permission denied');
+    await gesture('.quick-screen');
     await when('media.snapshot().source?.kind==="screen"&&media.snapshot().source?.phase==="active"','synthetic display stream active');
     const screen=await evaluate('media.snapshot().source.streamId');
     if(expectV2){assert.ok(await evaluate('media.snapshot().source.profile==="screen"&&media.snapshot().source.width===1280&&media.snapshot().source.height===720&&media.snapshot().source.fps===6'));}
