@@ -1,0 +1,458 @@
+//! Native media transport, separate from low-latency voice. One local
+//! source, one watched remote frame, bounded controls and latest-only JPEG.
+//! All capture stems from explicit UI preview; no server action can start it.
+use crate::{accounts::{self,ChannelKey,Error,MediaTicket,MediaSender,MediaIncoming},media_protocol::{self as wire,Control,Format,Kind,Request,Grant,Pointer,Stream,Roster},screen::Frame,video_capture::Preview,video_codec};
+use std::{collections::VecDeque,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant}};
+
+const MAX_COMMANDS:usize=20;
+const READY_TIMEOUT:Duration=Duration::from_secs(8);
+const PING_TIMEOUT:Duration=Duration::from_secs(20);
+const FRAME_AGE:Duration=Duration::from_secs(5);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Phase{Idle,Starting{format:Format,cancelled:bool},Live{stream:u32,format:Format},Stopping(u32)}
+#[derive(Clone)]
+pub struct Snapshot{
+    pub active:bool,pub ready:bool,pub self_id:u64,pub roster:Roster,pub status:&'static str,
+    pub publishing:Option<u32>,pub starting:bool,pub stopping:bool,
+    pub watched:Option<u32>,pub remote:Option<Arc<Frame>>,
+    pub request:Option<Request>,pub pending:bool,pub grant:Option<Grant>,pub pointer:Option<(u16,u16)>,
+    pub sequence:u64,
+}
+struct State{
+    key:ChannelKey,self_id:u64,ready:bool,roster:Roster,status:&'static str,sequence:u64,
+    started:Instant,last_ping:Instant,commands:VecDeque<String>,pongs:VecDeque<u32>,
+    phase:Phase,source:Option<Arc<Preview>>,generation:u64,
+    watch_wanted:Option<u32>,watched:Option<u32>,remote:Option<(Arc<Frame>,Instant)>,last_remote:Option<u32>,
+    request:Option<(Request,Instant)>,approved:Option<Request>,pending:Option<(u32,Option<u64>,Instant)>,
+    grant:Option<(Grant,Instant)>,pointer:Option<(Pointer,Instant)>,last_pointer:Option<u32>,input_seq:u32,last_input:Option<Instant>,
+}
+impl State{
+    fn new(key:ChannelKey,id:u64)->Self{
+        let now=Instant::now();
+        Self{key,self_id:id,ready:false,roster:Roster{people:vec![],streams:vec![]},status:"Подключение к видео…",sequence:0,
+            started:now,last_ping:now,commands:VecDeque::with_capacity(MAX_COMMANDS),pongs:VecDeque::with_capacity(4),
+            phase:Phase::Idle,source:None,generation:0,watch_wanted:None,watched:None,remote:None,last_remote:None,
+            request:None,approved:None,pending:None,grant:None,pointer:None,last_pointer:None,input_seq:0,last_input:None}
+    }
+    fn changed(&mut self){self.sequence=self.sequence.wrapping_add(1);}
+    fn status(&mut self,status:&'static str){self.status=status;self.changed();}
+    fn enqueue(&mut self,msg:String)->bool{
+        if self.commands.len()>=MAX_COMMANDS{false}else{self.commands.push_back(msg);true}
+    }
+    // Safety controls supersede queued pointer/normal controls; if the queue
+    // is saturated stop the whole media connection rather than lose revoke.
+    fn critical(&mut self,msg:String)->Result<(),Error>{self.enqueue(msg).then_some(()).ok_or(Error::Protocol)}
+    fn live(&self)->Option<(u32,Format)>{if let Phase::Live{stream,format}=self.phase{Some((stream,format))}else{None}}
+    fn stream(&self,id:u32)->Option<&Stream>{self.roster.streams.iter().find(|s|s.id==id)}
+    fn snapshot(&self,active:bool)->Snapshot{
+        Snapshot{active,ready:self.ready,self_id:self.self_id,roster:self.roster.clone(),status:self.status,
+            publishing:self.live().map(|p|p.0),starting:matches!(self.phase,Phase::Starting{..}),
+            stopping:matches!(self.phase,Phase::Stopping(_)),
+            watched:self.watched,remote:self.remote.as_ref().filter(|(_,at)|at.elapsed()<FRAME_AGE).map(|(f,_)|f.clone()),
+            request:self.request.as_ref().map(|(r,_)|r.clone()),pending:self.pending.is_some(),
+            grant:self.grant.filter(|(_,at)|Instant::now()<*at).map(|(g,_)|g),
+            pointer:self.pointer.filter(|(_,at)|at.elapsed()<Duration::from_secs(2)).map(|(p,_)|(p.x,p.y)),sequence:self.sequence}
+    }
+    fn clear_assistance(&mut self)->Result<(),Error>{
+        // Local state is removed before notifying peers/server.
+        let incoming=self.request.take();self.approved=None;self.pending=None;self.pointer=None;self.last_pointer=None;
+        if let Some((g,_))=self.grant.take(){self.critical(wire::revoke(g))?;}
+        if let Some((r,_))=incoming{self.critical(wire::answer(&r,false))?;}
+        self.changed();Ok(())
+    }
+    fn stop_stream(&mut self)->Result<(),Error>{
+        self.generation=self.generation.wrapping_add(1);self.source=None;
+        self.clear_assistance()?;
+        match self.phase{
+            Phase::Starting{format,..}=>self.phase=Phase::Starting{format,cancelled:true},
+            Phase::Live{stream,..}=>{self.phase=Phase::Stopping(stream);self.critical(wire::stop(stream))?;}
+            _=>{}
+        }
+        self.status("Передача видео остановлена.");Ok(())
+    }
+    fn watch(&mut self,stream:Option<u32>)->Result<(),Error>{
+        if !self.ready||self.watch_wanted==stream{return Ok(())}
+        if stream.is_some_and(|id|self.stream(id).is_none_or(|s|s.owner==self.self_id)){return Ok(())}
+        self.clear_assistance()?;
+        let old=self.watch_wanted.take();self.watched=None;self.remote=None;self.last_remote=None;
+        if let Some(old)=old{self.critical(wire::watch(old,false))?;}
+        if let Some(id)=stream{self.critical(wire::watch(id,true))?;}
+        self.watch_wanted=stream;self.status(if stream.is_some(){"Подключение к трансляции…"}else{"Просмотр остановлен."});Ok(())
+    }
+    fn apply_roster(&mut self,r:Roster)->Result<(),Error>{
+        if !r.people.iter().any(|p|p.id==self.self_id){return Err(Error::Protocol)}
+        let lost=self.watch_wanted.is_some_and(|id|!r.streams.iter().any(|s|s.id==id));
+        if lost{self.watch_wanted=None;self.watched=None;self.remote=None;self.last_remote=None;self.clear_assistance()?;}
+        if let Some((g,_))=self.grant{
+            if !r.streams.iter().any(|s|s.id==g.stream&&s.owner==g.owner&&s.controller==g.controller) {
+                self.grant=None;self.pointer=None;self.last_pointer=None;self.input_seq=0;self.changed();
+            }
+        }
+        if let Some((r0,_))=&self.request{if !r.people.iter().any(|p|p.id==r0.requester){self.request=None;}}
+        if let Phase::Live{stream,..}=self.phase{
+            if !r.streams.iter().any(|s|s.id==stream&&s.owner==self.self_id){
+                self.phase=Phase::Idle;self.source=None;self.generation=self.generation.wrapping_add(1);self.clear_assistance()?;
+            }
+        }
+        self.roster=r;self.changed();Ok(())
+    }
+    fn receive(&mut self,c:Control)->Result<(),Error>{
+        match c{
+            Control::Ready{key,self_id,roster}=>{
+                if self.ready||key!=self.key||self_id!=self.self_id{return Err(Error::Protocol)}
+                self.ready=true;self.last_ping=Instant::now();self.apply_roster(roster)?;self.status("Видео готово.");
+            }
+            Control::Ping(n)=>{
+                if !self.ready||self.pongs.len()>=4{return Err(Error::Protocol)}
+                self.last_ping=Instant::now();self.pongs.push_back(n);
+            }
+            Control::Roster(r)=>{if !self.ready{return Err(Error::Protocol)}self.apply_roster(r)?;}
+            Control::Started{stream,format}=>{
+                let Phase::Starting{format:f,cancelled}=self.phase else{return Err(Error::Protocol)};
+                if (format.kind,format.width,format.height,format.fps)!=(f.kind,f.width,f.height,f.fps){return Err(Error::Protocol)}
+                if cancelled||self.source.is_none(){self.phase=Phase::Stopping(stream);self.critical(wire::stop(stream))?;}
+                else{self.phase=Phase::Live{stream,format:f};self.status("В эфире · видео доступно участникам.");}
+            }
+            Control::Stopped(id)=>{
+                if matches!(self.phase,Phase::Stopping(s) if s==id){self.phase=Phase::Idle;self.status("Трансляция завершена.");}
+            }
+            Control::Watching{stream,enabled}=>{
+                if enabled&&self.watch_wanted==Some(stream){self.watched=Some(stream);self.last_remote=None;self.status("Просмотр трансляции.");}
+                else if !enabled&&self.watched==Some(stream){self.watched=None;self.remote=None;self.last_remote=None;self.changed();}
+            }
+            Control::Request(r)=>{
+                let valid=self.live().is_some_and(|(id,f)|id==r.stream&&f.kind==Kind::Screen&&f.control)&&
+                    self.roster.people.iter().any(|p|p.id==r.requester&&p.username==r.name)&&r.requester!=self.self_id;
+                if !valid||self.request.is_some()||self.approved.is_some()||self.grant.is_some(){
+                    self.critical(wire::answer(&r,false))?;
+                }else{self.request=Some((r,Instant::now()+Duration::from_secs(15)));self.status("Поступил запрос указателя.");}
+            }
+            Control::Pending{stream,id}=>{
+                if let Some((wanted,_,deadline))=self.pending{if wanted==stream{self.pending=Some((stream,Some(id),deadline));self.changed();}}
+            }
+            Control::Granted(g)=>{
+                let owner_ok=g.owner==self.self_id&&self.live().is_some_and(|(s,f)|s==g.stream&&f.control&&f.kind==Kind::Screen)&&
+                    self.approved.as_ref().is_some_and(|r|r.stream==g.stream&&r.requester==g.controller);
+                let viewer_ok=g.controller==self.self_id&&self.watched==Some(g.stream)&&self.pending.is_some_and(|(s,_,_)|s==g.stream)&&
+                    self.stream(g.stream).is_some_and(|s|s.owner==g.owner&&s.control&&s.kind==Kind::Screen);
+                self.approved=None;self.pending=None;
+                if owner_ok||viewer_ok{
+                    self.grant=Some((g,Instant::now()+Duration::from_secs(u64::from(g.expires))));self.pointer=None;self.last_pointer=None;self.input_seq=0;self.last_input=None;
+                    self.status("Указатель разрешён · только аннотация.");
+                }else{self.critical(wire::revoke(g))?;}
+            }
+            Control::Denied{stream,id}=>{
+                let matches=self.request.as_ref().is_some_and(|(r,_)|r.stream==stream&&r.id==id)||
+                    self.approved.as_ref().is_some_and(|r|r.stream==stream&&r.id==id)||
+                    self.pending.is_some_and(|(s,r,_)|s==stream&&(r==Some(id)||r.is_none()));
+                if matches{self.request=None;self.approved=None;self.pending=None;self.status("Запрос указателя отклонён или истёк.");}
+            }
+            Control::Revoked{stream,id}=>{
+                if self.grant.is_some_and(|(g,_)|g.stream==stream&&g.id==id){
+                    self.grant=None;self.pointer=None;self.last_pointer=None;self.status("Указатель отозван.");
+                }
+            }
+            Control::Pointer(p)=>{
+                if self.grant.is_some_and(|(g,at)|Instant::now()<at&&g.owner==self.self_id&&g.controller==p.controller&&g.stream==p.stream&&g.id==p.grant)&&
+                    self.live().is_some_and(|(stream,f)|stream==p.stream&&f.kind==Kind::Screen&&f.control)&&
+                    self.last_pointer.is_none_or(|old|p.seq>old){
+                    self.last_pointer=Some(p.seq);self.pointer=Some((p,Instant::now()));self.changed();
+                }
+            }
+            Control::Error(e)=>{
+                if matches!(self.phase,Phase::Starting{..}){self.phase=Phase::Idle;self.source=None;}
+                self.pending=None;self.approved=None;self.status(e);
+            }
+        }
+        Ok(())
+    }
+    fn purge(&mut self)->Result<(),Error>{
+        let now=Instant::now();
+        if self.source.as_ref().is_some_and(|p|p.done()||p.stopping()){self.stop_stream()?;}
+        if self.request.as_ref().is_some_and(|(_,at)|now>=*at){if let Some((r,_))=self.request.take(){self.critical(wire::answer(&r,false))?;}self.changed();}
+        if self.pending.is_some_and(|(_,_,at)|now>=at){self.pending=None;self.changed();}
+        if self.grant.is_some_and(|(_,at)|now>=at){self.clear_assistance()?;self.status("Разрешение указателя истекло.");}
+        if self.remote.as_ref().is_some_and(|(_,at)|at.elapsed()>=FRAME_AGE){self.remote=None;self.changed();}
+        if self.pointer.is_some_and(|(_,at)|at.elapsed()>=Duration::from_secs(2)){self.pointer=None;self.changed();}
+        Ok(())
+    }
+}
+struct Shared{alive:AtomicBool,state:Mutex<State>}
+impl Shared{
+    fn active(&self)->bool{self.alive.load(Ordering::Acquire)}
+    fn stop(&self,status:&'static str){
+        if self.alive.swap(false,Ordering::AcqRel){
+            let mut s=self.state.lock().unwrap();if let Some(src)=s.source.take(){src.stop()}
+            s.phase=Phase::Idle;s.remote=None;s.pointer=None;s.grant=None;s.request=None;s.pending=None;s.commands.clear();s.status(status);
+        }
+    }
+}
+pub struct MediaCall{shared:Arc<Shared>}
+impl MediaCall{
+    pub fn start(ticket:MediaTicket)->Result<Self,Error>{
+        let shared=Arc::new(Shared{alive:AtomicBool::new(true),state:Mutex::new(State::new(ticket.key,ticket.self_id))});
+        let worker=shared.clone();thread::Builder::new().name("takt-media".into()).spawn(move||run(ticket,worker)).map_err(|_|Error::Transport)?;
+        Ok(Self{shared})
+    }
+    pub fn snapshot(&self)->Snapshot{self.shared.state.lock().unwrap().snapshot(self.shared.active())}
+    pub fn publish(&self,source:Arc<Preview>)->bool{
+        if !self.shared.active()||source.stopping(){return false}
+        let Some(frame)=source.frame()else{return false};let (width,height)=frame.dimensions();let (_,_,fps,_)=source.profile.caps();
+        let format=Format{kind:if source.target.camera(){Kind::Camera}else{Kind::Screen},width,height,fps,control:!source.target.camera()};
+        let mut s=self.shared.state.lock().unwrap();
+        if !s.ready||s.phase!=Phase::Idle||!s.enqueue(wire::start(format)){return false}
+        s.generation=s.generation.wrapping_add(1);s.source=Some(source);s.phase=Phase::Starting{format,cancelled:false};s.status("Ожидание разрешения начать эфир…");true
+    }
+    pub fn stop_publish(&self){let result=self.shared.state.lock().unwrap().stop_stream();if result.is_err(){self.shared.stop("Видео остановлено.");}}
+    pub fn watch(&self,stream:Option<u32>){let result=self.shared.state.lock().unwrap().watch(stream);if result.is_err(){self.shared.stop("Видео отключено.");}}
+    pub fn request(&self)->bool{
+        let mut s=self.shared.state.lock().unwrap();let Some(stream)=s.watched else{return false};
+        if !self.shared.active()||s.pending.is_some()||s.grant.is_some()||s.stream(stream).is_none_or(|v|!v.control||v.kind!=Kind::Screen){return false}
+        if !s.enqueue(wire::request(stream)){return false}s.pending=Some((stream,None,Instant::now()+Duration::from_secs(15)));s.status("Ожидание ответа владельца.");true
+    }
+    pub fn answer(&self,id:u64,allow:bool)->bool{
+        let mut s=self.shared.state.lock().unwrap();
+        let Some((r,deadline))=s.request.take()else{return false};
+        if r.id!=id||Instant::now()>=deadline||!s.live().is_some_and(|(stream,f)|stream==r.stream&&f.control){
+            s.changed();return false
+        }
+        if !s.enqueue(wire::answer(&r,allow)){drop(s);self.shared.stop("Видео отключено.");return false}
+        if allow{s.approved=Some(r);}
+        s.status(if allow{"Ожидание разрешения указателя…"}else{"Указатель запрещён."});true
+    }
+    pub fn revoke(&self){let result=self.shared.state.lock().unwrap().clear_assistance();if result.is_err(){self.shared.stop("Видео отключено.");}}
+    pub fn pointer(&self,x:u16,y:u16)->bool{
+        let mut s=self.shared.state.lock().unwrap();
+        let Some((g,at))=s.grant else{return false};
+        if !self.shared.active()||g.controller!=s.self_id||s.watched!=Some(g.stream)||Instant::now()>=at||
+            s.last_input.is_some_and(|t|t.elapsed()<Duration::from_millis(80)){return false}
+        let seq=s.input_seq;let Some(next)=seq.checked_add(1)else{return false};
+        // Drop pointer updates under pressure, never evict stop/revoke.
+        if s.commands.len()>=4||!s.enqueue(wire::pointer(g,seq,x,y)){return false}
+        s.input_seq=next;s.last_input=Some(Instant::now());true
+    }
+}
+#[cfg(test)]
+pub struct MediaProbe(Arc<Shared>);
+#[cfg(test)]
+impl MediaProbe{
+    pub fn snapshot(&self)->Snapshot{self.0.state.lock().unwrap().snapshot(self.0.active())}
+    pub fn receive(&self,c:Control){self.0.state.lock().unwrap().receive(c).unwrap();}
+    pub fn remote(&self,stream:u32,frame:Frame){
+        let mut s=self.0.state.lock().unwrap();s.watch_wanted=Some(stream);s.watched=Some(stream);s.remote=Some((Arc::new(frame),Instant::now()));s.changed();
+    }
+}
+#[cfg(test)]
+impl MediaCall{
+    pub fn fixture(key:ChannelKey,self_id:u64,roster:Roster,preview:Option<Arc<Preview>>)->(Self,MediaProbe){
+        let mut state=State::new(key,self_id);state.receive(Control::Ready{key,self_id,roster}).unwrap();
+        if let Some(preview)=preview{
+            let stream=state.roster.streams.iter().find(|s|s.owner==self_id).expect("fixture own stream");
+            let f=Format{kind:stream.kind,width:stream.width,height:stream.height,fps:stream.fps,control:stream.control};
+            state.phase=Phase::Live{stream:stream.id,format:f};state.source=Some(preview);state.status("В эфире · видео доступно участникам.");
+        }
+        let shared=Arc::new(Shared{alive:AtomicBool::new(true),state:Mutex::new(state)});
+        (Self{shared:shared.clone()},MediaProbe(shared))
+    }
+}
+impl Drop for MediaCall{fn drop(&mut self){self.shared.stop("Видео отключено.");}}
+fn send_loop(mut sender:MediaSender,shared:Arc<Shared>){
+    let mut generation=0u64;let mut seq=0u32;let mut last_send=Instant::now()-Duration::from_secs(1);
+    let mut last_frame:Option<Arc<Frame>>=None;let mut quality=55u32;let mut pacing=Duration::ZERO;
+    let result=(||->Result<(),Error>{
+        while shared.active(){
+            let (pongs,commands,live,expired)={
+                let mut s=shared.state.lock().unwrap();s.purge()?;
+                let expired=(!s.ready&&s.started.elapsed()>READY_TIMEOUT)||(s.ready&&s.last_ping.elapsed()>PING_TIMEOUT);
+                let pongs=s.pongs.drain(..).collect::<Vec<_>>();let commands=s.commands.drain(..).collect::<Vec<_>>();
+                let live=s.live().and_then(|(id,f)|s.source.as_ref().cloned().map(|src|(id,f,s.generation,src)));
+                (pongs,commands,live,expired)
+            };
+            if expired{return Err(Error::Transport)}
+            for n in pongs{if shared.active(){sender.text(&format!(r#"{{"type":"pong","n":{n}}}"#))?;}}
+            for cmd in commands{
+                if cmd.starts_with("{\"type\":\"input\""){
+                    let s=shared.state.lock().unwrap();
+                    if !s.grant.is_some_and(|(g,at)|g.controller==s.self_id&&Instant::now()<at){continue}
+                }
+                if shared.active(){sender.text(&cmd)?;}
+            }
+            if let Some((stream,format,epoch,source))=live{
+                if generation!=epoch{generation=epoch;seq=0;last_frame=None;quality=55;pacing=Duration::ZERO;last_send=Instant::now()-Duration::from_secs(1);}
+                let (_,_,fps,kbps)=source.profile.caps();
+                let period=Duration::from_millis(1000/u64::from(fps));
+                if last_send.elapsed()>=period.max(pacing){
+                    if let Some(frame)=source.frame().filter(|f|last_frame.as_ref().is_none_or(|old|!Arc::ptr_eq(old,f))){
+                        last_frame=Some(frame.clone());
+                        // Token budget below server cap, never queue old images.
+                        let rate=kbps.min(620).max(64)*1000/8;
+                        let budget=(rate/u32::from(fps)) as usize;
+                        let mut encoded=video_codec::encode(&frame,quality);
+                        if encoded.is_none(){
+                            quality=quality.saturating_sub(12).max(15);encoded=video_codec::encode(&frame,quality);
+                        }
+                        if let Some(bytes)=encoded{
+                            // Detailed screen frames can exceed one fixed-frame
+                            // budget; lower quality and actual frame cadence
+                            // instead of dropping every frame indefinitely.
+                            if bytes.len()>budget{quality=quality.saturating_sub(6).max(15);}
+                            else if quality<78{quality=(quality+2).min(78);}
+                            pacing=Duration::from_millis(((bytes.len() as u64*1000).div_ceil(u64::from(rate))).max(1));
+                            let allowed={let s=shared.state.lock().unwrap();
+                                shared.active()&&s.generation==epoch&&s.live()==Some((stream,format))&&!source.stopping()&&s.commands.is_empty()&&s.pongs.is_empty()};
+                            if allowed{
+                                sender.binary(&wire::client_frame(stream,seq,&bytes).ok_or(Error::Protocol)?)?;
+                                seq=seq.checked_add(1).ok_or(Error::Protocol)?;
+                            }
+                        }else{pacing=period;}
+                        last_send=Instant::now();
+                    }
+                }
+            }else{last_frame=None;}
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    })();
+    if let Err(e)=result{shared.stop(e.message());}
+    sender.shutdown();
+}
+fn run(ticket:MediaTicket,shared:Arc<Shared>){
+    if !shared.active(){return}
+    let (send,mut recv)=match accounts::media_connect(ticket){Ok(v)=>v,Err(e)=>{shared.stop(e.message());return}};
+    if !shared.active(){drop(send);return}
+    shared.state.lock().unwrap().started=Instant::now();
+    let s=shared.clone();let writer=thread::Builder::new().name("takt-media-send".into()).spawn(move||send_loop(send,s));
+    let Ok(writer)=writer else{shared.stop("Не удалось запустить видео.");return};
+    while shared.active(){
+        let incoming=recv.next();if !shared.active(){break}
+        let result=match incoming{
+            Ok(MediaIncoming::Text(bytes))=>wire::control(&bytes).and_then(|c|shared.state.lock().unwrap().receive(c)),
+            Ok(MediaIncoming::Binary(bytes))=>{
+                if let Some(f)=wire::frame(&bytes){
+                    // Decode outside the state lock, revalidate exact watched
+                    // stream/incarnation and sequence after JPEG processing.
+                    let expected={let s=shared.state.lock().unwrap();
+                        s.stream(f.stream).filter(|st|s.watched==Some(f.stream)&&st.owner==f.owner&&f.owner!=s.self_id&&s.last_remote.is_none_or(|n|f.seq>n)).map(|st|(st.width,st.height))};
+                    if let Some(size)=expected{
+                        if let Some(frame)=video_codec::decode(f.jpeg,size){
+                            let mut s=shared.state.lock().unwrap();
+                            if s.watched==Some(f.stream)&&s.stream(f.stream).is_some_and(|st|st.owner==f.owner&&(st.width,st.height)==size)&&s.last_remote.is_none_or(|n|f.seq>n){
+                                s.remote=Some((Arc::new(frame),Instant::now()));s.last_remote=Some(f.seq);s.changed();
+                            }
+                        }else{shared.stop("Некорректный кадр видео.");break}
+                    }
+                    Ok(())
+                }else{Err(Error::Protocol)}
+            }
+            Ok(MediaIncoming::Close(reason))=>{shared.stop(reason);break},
+            Err(e)=>Err(e),
+        };
+        if let Err(e)=result{shared.stop(e.message());break}
+    }
+    shared.stop("Видео отключено.");drop(recv);let _=writer.join();
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn roster()->Roster{Roster{people:vec![wire::Person{id:1,username:"alice".into()},wire::Person{id:2,username:"bobby".into()}],
+        streams:vec![Stream{id:7,owner:1,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0}]}}
+    #[test]fn pointer_requires_current_local_consent_and_stops_immediately(){
+        let key=ChannelKey{community:1,channel:2};let mut s=State::new(key,1);
+        s.receive(Control::Ready{key,self_id:1,roster:roster()}).unwrap();
+        let f=Format{kind:Kind::Screen,width:320,height:180,fps:2,control:true};
+        s.phase=Phase::Live{stream:7,format:f};
+        let g=Grant{stream:7,id:9,owner:1,controller:2,expires:120};
+        s.receive(Control::Granted(g)).unwrap();assert!(s.grant.is_none());assert!(s.commands.pop_back().unwrap().contains("revoke"));
+        let r=Request{stream:7,id:8,requester:2,name:"bobby".into()};
+        s.receive(Control::Request(r.clone())).unwrap();assert!(s.request.is_some()&&s.grant.is_none());
+        let (request,_)=s.request.take().unwrap();s.approved=Some(request); // explicit UI answer
+        s.receive(Control::Granted(g)).unwrap();assert!(s.grant.is_some());
+        let p=Pointer{stream:7,grant:9,seq:1,controller:2,x:300,y:500};
+        s.receive(Control::Pointer(p)).unwrap();assert_eq!(s.pointer.unwrap().0,p);
+        s.receive(Control::Pointer(Pointer{seq:0,..p})).unwrap();assert_eq!(s.pointer.unwrap().0,p);
+        s.stop_stream().unwrap();assert!(s.grant.is_none()&&s.pointer.is_none()&&s.source.is_none());
+        s.receive(Control::Pointer(Pointer{seq:2,..p})).unwrap();assert!(s.pointer.is_none());
+    }
+    #[test]fn cancelled_start_never_sends_frames_and_late_ack_stops(){
+        let key=ChannelKey{community:1,channel:2};let mut s=State::new(key,1);
+        s.receive(Control::Ready{key,self_id:1,roster:Roster{people:roster().people,streams:vec![]}}).unwrap();
+        let f=Format{kind:Kind::Camera,width:320,height:180,fps:2,control:false};
+        s.phase=Phase::Starting{format:f,cancelled:false};s.stop_stream().unwrap();
+        s.receive(Control::Started{stream:44,format:f}).unwrap();assert_eq!(s.phase,Phase::Stopping(44));assert!(s.source.is_none());
+        assert!(s.commands.iter().any(|c|c.contains(r#""streamId":44"#)));
+    }
+}
+
+#[cfg(test)]
+mod external_wire_test {
+    use super::*;
+    use crate::accounts::{Origin,Secret,Session,MediaReceiver};
+    fn var(name:&str)->String{std::env::var(name).expect("set the isolated voice test fixture environment")}
+    fn next_control(tx:&mut MediaSender,rx:&mut MediaReceiver,mut accept:impl FnMut(Control)->bool){
+        for _ in 0..32{
+            match rx.next().unwrap(){
+                MediaIncoming::Text(bytes)=>match wire::control(&bytes).unwrap(){
+                    Control::Ping(n)=>tx.text(&format!(r#"{{"type":"pong","n":{n}}}"#)).unwrap(),
+                    other=>if accept(other){return},
+                },
+                MediaIncoming::Binary(_)=>{},
+                MediaIncoming::Close(_)=>panic!("fixture media session closed before acknowledgement"),
+            }
+        }
+        panic!("fixture media acknowledgement not received")
+    }
+    #[test]
+    #[ignore="requires isolated trusted account/media server with two test accounts, no hardware capture"]
+    fn isolated_winhttp_media_ticket_and_synthetic_jpeg_pointer_roundtrip(){
+        let origin=Origin::parse(&var("TAKT_VOICE_TEST_ORIGIN")).unwrap();
+        let key=ChannelKey{community:var("TAKT_VOICE_TEST_COMMUNITY").parse().unwrap(),channel:var("TAKT_VOICE_TEST_CHANNEL").parse().unwrap()};
+        let a=Session::login(origin.clone(),&var("TAKT_VOICE_TEST_USER_A"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_A")),false).unwrap();
+        let b=Session::login(origin,&var("TAKT_VOICE_TEST_USER_B"),&Secret(var("TAKT_VOICE_TEST_PASSWORD_B")),false).unwrap();
+        assert_ne!(a.user.id,b.user.id);
+        let (mut atx,mut arx)=accounts::media_connect(a.media_ticket(key).unwrap()).unwrap();
+        next_control(&mut atx,&mut arx,|c|matches!(c,Control::Ready{key:k,self_id,..}if k==key&&self_id==a.user.id));
+        let (mut btx,mut brx)=accounts::media_connect(b.media_ticket(key).unwrap()).unwrap();
+        next_control(&mut btx,&mut brx,|c|matches!(c,Control::Ready{key:k,self_id,..}if k==key&&self_id==b.user.id));
+        let fmt=Format{kind:Kind::Screen,width:320,height:180,fps:3,control:true};
+        atx.text(&wire::start(fmt)).unwrap();let mut stream=0;
+        next_control(&mut atx,&mut arx,|c|match c{Control::Started{stream:id,format}=>{assert_eq!((format.kind,format.width,format.height,format.fps),(fmt.kind,fmt.width,fmt.height,fmt.fps));stream=id;true},_=>false});
+        assert_ne!(stream,0);
+        next_control(&mut btx,&mut brx,|c|matches!(c,Control::Roster(r)if r.streams.iter().any(|s|s.id==stream&&s.owner==a.user.id&&s.control)));
+        btx.text(&wire::watch(stream,true)).unwrap();
+        next_control(&mut btx,&mut brx,|c|matches!(c,Control::Watching{stream:id,enabled:true}if id==stream));
+        let mut raw=vec![0u8;320*180*4];for (i,p) in raw.chunks_exact_mut(4).enumerate(){p[0]=(i%320) as u8;p[1]=(i/320) as u8;p[2]=160;}
+        let jpeg=video_codec::encode(&Frame::from_bgrx(320,180,raw.into_boxed_slice()).unwrap(),45).unwrap();
+        atx.binary(&wire::client_frame(stream,0,&jpeg).unwrap()).unwrap();
+        let mut got=false;
+        for _ in 0..24 {
+            match brx.next().unwrap(){
+                MediaIncoming::Binary(bytes)=>{let f=wire::frame(&bytes).unwrap();assert_eq!((f.owner,f.stream,f.seq),(a.user.id,stream,0));
+                    assert_eq!(f.jpeg,jpeg);assert!(video_codec::decode(f.jpeg,(320,180)).is_some());got=true;break}
+                MediaIncoming::Text(bytes)=>if let Control::Ping(n)=wire::control(&bytes).unwrap(){btx.text(&format!(r#"{{"type":"pong","n":{n}}}"#)).unwrap();},
+                MediaIncoming::Close(_)=>panic!("fixture media receiver closed"),
+            }
+        }
+        assert!(got);
+        btx.text(&wire::request(stream)).unwrap();let mut request=None;
+        next_control(&mut atx,&mut arx,|c|match c{
+            Control::Request(r)=>{assert_eq!((r.stream,r.requester,&r.name),(stream,b.user.id,&b.user.username));request=Some(r);true},_=>false
+        });
+        let request=request.unwrap();
+        next_control(&mut btx,&mut brx,|c|matches!(c,Control::Pending{stream:id,id:r}if id==stream&&r==request.id));
+        atx.text(&wire::answer(&request,true)).unwrap();
+        let mut grant=None;
+        next_control(&mut atx,&mut arx,|c|match c{Control::Granted(g)=>{assert_eq!((g.stream,g.owner,g.controller),(stream,a.user.id,b.user.id));grant=Some(g);true},_=>false});
+        let grant=grant.unwrap();
+        next_control(&mut btx,&mut brx,|c|matches!(c,Control::Granted(g)if g==grant));
+        btx.text(&wire::pointer(grant,0,12345,54321)).unwrap();
+        next_control(&mut atx,&mut arx,|c|matches!(c,Control::Pointer(p)if p.stream==stream&&p.grant==grant.id&&p.controller==b.user.id&&p.seq==0&&p.x==12345&&p.y==54321));
+        atx.text(&wire::revoke(grant)).unwrap();
+        next_control(&mut atx,&mut arx,|c|matches!(c,Control::Revoked{stream:id,id:g}if id==stream&&g==grant.id));
+        next_control(&mut btx,&mut brx,|c|matches!(c,Control::Revoked{stream:id,id:g}if id==stream&&g==grant.id));
+        btx.text(&wire::watch(stream,false)).unwrap();
+        next_control(&mut btx,&mut brx,|c|matches!(c,Control::Watching{stream:id,enabled:false}if id==stream));
+        atx.text(&wire::stop(stream)).unwrap();
+        next_control(&mut atx,&mut arx,|c|matches!(c,Control::Stopped(id)if id==stream));
+        atx.shutdown();btx.shutdown();let _=a.logout(false);let _=b.logout(false);
+    }
+}

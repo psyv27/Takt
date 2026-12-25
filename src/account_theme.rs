@@ -37,6 +37,10 @@ impl Layout {
         Self{w,h,rail,side,roster,main_x,main_w:(w-main_x-roster).max(190),text_count:0,voice_count:0,status_h:23}
     }
     pub fn roster_x(self)->i32{self.w-self.roster}
+    pub fn media_canvas(self)->BoxR{
+        let y=if self.roster>0{150}else{246};let bottom=if self.roster>0{self.h-70}else{self.h-118};
+        BoxR::new(self.main_x+14,y,self.main_w-28,(bottom-y).max(20))
+    }
     pub fn client(self,id:i32,signed:bool,call:bool,roster_page:bool)->BoxR{
         let Self{w,h,rail,side,roster,main_x,main_w,text_count,voice_count,status_h}=self;
         let sx=rail+12;let sw=side-24;let mx=main_x;let mw=main_w;
@@ -46,14 +50,14 @@ impl Layout {
         let card_y=((h-485)/2).max(8);
         let fx=card_x+32;let fw=card_w-64;
         let panel_y=card_y+72;
-        let voice_bottom=footer-if call{100}else{18};
+        let voice_bottom=footer-if call{146}else{18};
         let banner_h=if h>=600{88}else{60};
         let text_top=48+banner_h+36;
         let nav_space=(voice_bottom-text_top-34-40).max(68);
-        let text_cap=(nav_space*5/9).max(34);
+        let text_cap=((nav_space*5/9).max(34)/34)*34;
         let text_h=(text_count.max(1).min(200) as i32*34).min(text_cap).max(34);
         let voice_top=text_top+text_h+32;
-        let voice_h=(voice_count.max(1).min(200) as i32*34).min((voice_bottom-voice_top-40).max(34)).max(34);
+        let voice_h=(voice_count.max(1).min(200) as i32*34).min(((voice_bottom-voice_top-40).max(34)/34)*34).max(34);
         let join_y=(voice_top+voice_h+8).min(voice_bottom-33);
         let bw=(sw-8)/2;
         let rect=|x,y,w,h|BoxR::new(x,y,w,h);
@@ -85,11 +89,29 @@ impl Layout {
             OPEN_CHAT=>rect(sx,join_y,sw,32),
             ACTOR=>rect(sx+32,footer+7,sw-75,32),
             SETTINGS=>rect(rail+side-43,footer+7,31,32),
+            MEDIA_STATUS=>rect(sx,footer-145,sw,19),
+            MEDIA_NAV=>rect(sx,footer-123,bw,28),
+            MEDIA_STOP=>rect(sx+bw+8,footer-123,bw,28),
             VOICE_BAR=>rect(sx,footer-98,sw,31),
             VOICE_MIC=>rect(sx,footer-65,bw,29),
             VOICE_DEAF=>rect(sx+bw+8,footer-65,bw,29),
             VOICE_NAV=>rect(sx,footer-34,bw,29),
             VOICE_LEAVE=>rect(sx+bw+8,footer-34,bw,29),
+            MEDIA_TITLE=>rect(mx+18,7,mw-30,35),
+            MEDIA_CAMERA=>rect(mx+14,58,(mw-44)/3,31),
+            MEDIA_SCREEN=>rect(mx+22+(mw-44)/3,58,(mw-44)/3,31),
+            MEDIA_PROFILE=>rect(mx+30+(mw-44)/3*2,58,(mw-44)/3,31),
+            MEDIA_INFO=>rect(mx+18,98,mw-36,46),
+            MEDIA_SOURCES=>self.media_canvas(),
+            MEDIA_STREAM_TITLE=>if roster>0{rect(right+14,12,roster-28,35)}else{rect(mx+18,146,mw-36,23)},
+            MEDIA_STREAMS=>if roster>0{rect(right+8,50,roster-16,h-200)}else{rect(mx+18,172,mw-36,68)},
+            MEDIA_PREVIEW=>rect(mx+18,h-55,mw-36,37),
+            MEDIA_START=>rect(mx+18,h-55,(mw-44)/2,37),
+            MEDIA_VIEW_TOGGLE=>rect(mx+26+(mw-44)/2,h-55,(mw-44)/2,37),
+            MEDIA_WATCH=>if roster>0{rect(right+12,h-132,roster-24,34)}else{rect(mx+18,h-105,(mw-52)/3,32)},
+            MEDIA_REQUEST|MEDIA_REVOKE=>if roster>0{rect(right+12,h-88,roster-24,34)}else{rect(mx+26+(mw-52)/3,h-105,(mw-52)*2/3+8,32)},
+            MEDIA_ALLOW=>if roster>0{rect(right+12,h-88,(roster-30)/2,34)}else{rect(mx+26+(mw-52)/3,h-105,(mw-52)/3,32)},
+            MEDIA_DENY=>if roster>0{rect(right+18+(roster-30)/2,h-88,(roster-30)/2,34)}else{rect(mx+34+(mw-52)/3*2,h-105,(mw-52)/3,32)},
             CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE=>rect(mx+18,7,mw-126,35),
             CHAT_REFRESH=>rect(mx+mw-100,9,84,31),
             CHAT_BACK=>rect(mx+mw-94,9,78,31),
@@ -214,17 +236,17 @@ pub fn control_background(id:i32,(signed,voice_page,wide):(bool,bool,bool))->u32
     match id {
         GROUPS|RAIL_PLUS=>RAIL,
         GROUP_LABEL|CHANNEL_LABEL|VOICE_CHANNEL_LABEL|CHANNELS|VOICE_CHANNELS|VOICE_BAR|
-        OPEN_CHAT|VOICE_MIC|VOICE_DEAF|VOICE_NAV|VOICE_LEAVE=>SIDE,
+        OPEN_CHAT|VOICE_MIC|VOICE_DEAF|VOICE_NAV|VOICE_LEAVE|MEDIA_NAV|MEDIA_STOP|MEDIA_STATUS=>SIDE,
         ACTOR|SETTINGS=>TITLE,
-        VOICE_MEMBERS|ROSTER_TITLE|VOICE_PEER_TITLE|VOICE_GAIN_TEXT|VOICE_SLIDER|VOICE_PEER_MUTE=>if wide{ROSTER}else{center},
-        CHAT_INPUT|VALUE|CHAT_PROMPT|CHAT_SEND|AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>INPUT_BG,
-        CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE|CHAT_REFRESH|CHAT_BACK|AUDIO_TAB|AUDIO_ACCOUNT_TAB=>HEADER,
+        VOICE_MEMBERS|ROSTER_TITLE|VOICE_PEER_TITLE|VOICE_GAIN_TEXT|VOICE_SLIDER|VOICE_PEER_MUTE|MEDIA_STREAM_TITLE|MEDIA_STREAMS|MEDIA_WATCH|MEDIA_REQUEST|MEDIA_REVOKE|MEDIA_ALLOW|MEDIA_DENY=>if wide{ROSTER}else{center},
+        CHAT_INPUT|VALUE|CHAT_PROMPT|CHAT_SEND|AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST|MEDIA_SOURCES=>INPUT_BG,
+        CHAT_TITLE|VOICE_TITLE|SETTINGS_TITLE|EMPTY_TITLE|CHAT_REFRESH|CHAT_BACK|AUDIO_TAB|AUDIO_ACCOUNT_TAB|MEDIA_TITLE=>HEADER,
         _=>center,
     }
 }
 pub unsafe fn button(item:&Draw,context:(bool,bool,bool)){
     let id=item.id as i32;let disabled=item.state&4!=0;let pressed=item.state&1!=0;
-    let primary=matches!(id,LOGIN|OPEN_CHAT|CHAT_SEND);let danger=id==VOICE_LEAVE||id==LOGOUT_ALL;
+    let primary=matches!(id,LOGIN|OPEN_CHAT|CHAT_SEND|MEDIA_START|MEDIA_PREVIEW|MEDIA_ALLOW);let danger=matches!(id,VOICE_LEAVE|LOGOUT_ALL|MEDIA_STOP|MEDIA_REVOKE);
     let bg=if disabled{0x303240}else if pressed{0x514a91}else if primary{ACCENT}else if danger{0x943c51}else if id==SETTINGS||id==RAIL_PLUS{0x353746}else{0x353743};
     let fg=if disabled{DIM}else{TEXT};
     raw_fill(item.dc,item.rect,control_background(id,context));
@@ -311,6 +333,7 @@ pub unsafe fn measure(w:H,item:&mut Measure){
         CHANNELS|VOICE_CHANNELS=>px(34) as u32,
         VOICE_MEMBERS=>px(47) as u32,
         AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>px(30) as u32,
+        MEDIA_STREAMS|MEDIA_SOURCES=>px(34) as u32,
         CHAT_HISTORY if item.data!=0=>measure_row(GetDlgItem(w,CHAT_HISTORY),&*(item.data as *const ChatRow)),
         _=>px(38) as u32
     };
@@ -358,7 +381,7 @@ pub unsafe fn list(item:&Draw,bold:H,small:H){
         avatar(item.dc,ar,bold,name);
         label(item.dc,bold,name,Rect{left:r.left+px(43),top:r.top+px(2),right:r.right-px(3),bottom:r.top+px(23)},TEXT,0);
         label(item.dc,small,detail,Rect{left:r.left+px(43),top:r.top+px(23),right:r.right-px(3),bottom:r.bottom-px(3)},MUTED,0);
-    }else if matches!(id,AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST){
+    }else if matches!(id,AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST|MEDIA_SOURCES|MEDIA_STREAMS){
         let row=Rect{left:r.left+px(3),top:r.top+px(2),right:r.right-px(3),bottom:r.bottom-px(2)};
         if selected{raw_round(item.dc,row,0x5d568b,6);}
         label(item.dc,if selected{bold}else{use_font},&value,Rect{left:r.left+px(10),right:r.right-px(8),..r},if selected{TEXT}else{MUTED},0);
@@ -369,9 +392,56 @@ pub unsafe fn list(item:&Draw,bold:H,small:H){
         label(item.dc,if selected{bold}else{use_font},&value,label_rect,if selected{TEXT}else{MUTED},0);
     }
 }
+#[repr(C)]
+struct VideoBitmap{size:u32,width:i32,height:i32,planes:u16,bits:u16,compression:u32,image_size:u32,xppm:i32,yppm:i32,used:u32,important:u32,colors:[u32;1]}
+#[link(name="gdi32")]
+extern "system"{
+    fn StretchDIBits(dc:H,dx:i32,dy:i32,dw:i32,dh:i32,sx:i32,sy:i32,sw:i32,sh:i32,bits:*const u8,
+        info:*const VideoBitmap,usage:u32,op:u32)->i32;
+}
+pub fn media_image_rect(l:Layout,size:(u32,u32))->Option<Rect>{
+    let c=l.media_canvas().raw();let (w,h)=size;
+    if w==0||h==0||c.right-c.left<=2||c.bottom-c.top<=2{return None}
+    let aw=c.right-c.left-2;let ah=c.bottom-c.top-2;
+    let scale=(f64::from(aw)/f64::from(w)).min(f64::from(ah)/f64::from(h));
+    let ow=(f64::from(w)*scale).floor() as i32;let oh=(f64::from(h)*scale).floor() as i32;
+    let x=(c.left+c.right-ow)/2;let y=(c.top+c.bottom-oh)/2;
+    Some(Rect{left:x,top:y,right:x+ow,bottom:y+oh})
+}
+unsafe fn paint_media(p:&Panel,d:H){
+    let l=p.layout;let canvas=l.media_canvas();
+    rounded(d,canvas,0x0f1019,11);
+    if p.media.chooser{return}
+    if let Some(frame)=p.media.shown_frame(){
+        let (w,h)=frame.dimensions();
+        if let Some(r)=media_image_rect(l,(w,h)){
+            let info=VideoBitmap{size:40,width:w as i32,height:-(h as i32),planes:1,bits:32,compression:0,
+                image_size:(w*h*4),xppm:0,yppm:0,used:0,important:0,colors:[0]};
+            StretchDIBits(d,r.left,r.top,r.right-r.left,r.bottom-r.top,0,0,w as i32,h as i32,
+                frame.pixels().as_ptr(),&info,0,0x00cc0020);
+            if p.media.showing_local(){
+                if let Some((x,y))=p.media.snapshot.as_ref().and_then(|s|s.pointer){
+                    let xx=r.left+(i64::from(r.right-r.left-1)*i64::from(x)/65535) as i32;
+                    let yy=r.top+(i64::from(r.bottom-r.top-1)*i64::from(y)/65535) as i32;
+                    raw_round(d,Rect{left:xx-px(8),top:yy-px(8),right:xx+px(8),bottom:yy+px(8)},0x101019,10);
+                    raw_round(d,Rect{left:xx-px(5),top:yy-px(5),right:xx+px(5),bottom:yy+px(5)},0xffd17a,8);
+                }
+            }
+            let badge=if p.media.showing_local()&&p.media.live(){"● В ЭФИРЕ"}else if p.media.showing_local(){"ПРЕДПРОСМОТР"}else{"● ПРОСМОТР"};
+            rounded(d,BoxR::new(canvas.x+7,canvas.y+7,132,24),if p.media.live(){0x943c51}else{0x303240},7);
+            label(d,p.small,badge,BoxR::new(canvas.x+10,canvas.y+7,126,24).raw(),TEXT,1);
+        }
+    }else{
+        let center=canvas.x+canvas.w/2;
+        rounded(d,BoxR::new(center-26,canvas.y+canvas.h/2-50,52,52),0x39375a,26);
+        waveform(d,center,canvas.y+canvas.h/2-24,LAVENDER);
+        label(d,p.bold,"Нет кадра",BoxR::new(canvas.x+8,canvas.y+canvas.h/2+12,canvas.w-16,25).raw(),TEXT,1);
+        label(d,p.small,"Выберите источник или трансляцию",BoxR::new(canvas.x+8,canvas.y+canvas.h/2+40,canvas.w-16,22).raw(),MUTED,1);
+    }
+}
 pub unsafe fn background(p:&Panel,d:H){
     let l=p.layout;let signed=p.user.is_some();let call=p.voice.is_some();let h=l.h;let w=l.w;let form=p.settings_open;
-    fill(d,BoxR::new(0,0,w,h),if signed&&p.voice_page&&!form{VOICE_MAIN}else if signed{MAIN}else{RAIL});
+    fill(d,BoxR::new(0,0,w,h),if signed&&(p.voice_page||p.media.page)&&!form{VOICE_MAIN}else if signed{MAIN}else{RAIL});
     if !signed{
         let cw=(w-48).clamp(340,430);let x=(w-cw)/2;let y=((h-485)/2).max(8);
         rounded(d,BoxR::new(x-1,y-1,cw+2,(h-y-8).min(520)),LINE,17);
@@ -394,7 +464,7 @@ pub unsafe fn background(p:&Panel,d:H){
     fill(d,BoxR::new(l.rail,h-48,l.side,48),TITLE);
     fill(d,BoxR::new(l.rail,h-49,l.side,1),LINE);
     if let Some(user)=&p.user{avatar(d,BoxR::new(l.rail+10,h-41,32,32).raw(),p.bold,&user.username);}
-    if call{fill(d,BoxR::new(l.rail+7,h-149,l.side-14,1),LINE);}
+    if call{fill(d,BoxR::new(l.rail+7,h-196,l.side-14,1),LINE);}
     if p.selected_peer().is_some(){
         if l.roster>0{fill(d,BoxR::new(l.roster_x()+14,h-126,l.roster-28,1),LINE);}
         else if p.voice_page&&!form{fill(d,BoxR::new(l.main_x+20,h-134,l.main_w-40,1),LINE);}
@@ -409,7 +479,9 @@ pub unsafe fn background(p:&Panel,d:H){
             let v=l.client(VALUE,true,call,p.voice_page);
             rounded(d,BoxR::new(v.x-3,v.y-3,v.w+6,v.h+6),INPUT_BG,8);
         }
-    } else if p.chat.is_some()&&!p.voice_page{
+    }else if p.media.page{
+        paint_media(p,d);
+    }else if p.chat.is_some()&&!p.voice_page{
         rounded(d,BoxR::new(l.main_x+13,h-79,l.main_w-26,57),INPUT_BG,11);
     }else if p.voice_page{
         // Active account call only: participant cards represent actual roster.

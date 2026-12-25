@@ -1,11 +1,13 @@
 //! Separate native account/catalog window. Network operations run on one
 //! worker, never on the room/voice UI thread. Guest rooms remain independent.
-use crate::{accounts::{self, Actor, Channel, ChannelKey, Community, Detail, Error, Message, Origin, Secret, Session, VoiceTicket, HISTORY_LIMIT}, group_voice::{Call,Snapshot}, audio::{self,AudioDevice}, wide, win::*};
+use crate::{accounts::{self, Actor, Channel, ChannelKey, Community, Detail, Error, Message, Origin, Secret, Session, VoiceTicket, MediaTicket, HISTORY_LIMIT}, group_voice::{Call,Snapshot}, audio::{self,AudioDevice}, wide, win::*};
 use std::{cell::RefCell, mem::zeroed, ptr::null, sync::mpsc::{self, Receiver, Sender, TryRecvError}};
 #[path="account_theme.rs"] mod theme;
 use theme::{Layout,ChatRow};
 #[path="account_preferences.rs"] mod preferences;
 use preferences::Preferences;
+#[path="account_media_ui.rs"] mod media_ui;
+use media_ui::MediaUi;
 
 const WINDOW_WIDTH: i32 = 1120;
 const WINDOW_HEIGHT: i32 = 720;
@@ -79,7 +81,26 @@ const AUDIO_OUTPUT_LIST:i32=166;
 const AUDIO_RESCAN:i32=167;
 const AUDIO_NOTE:i32=168;
 const AUDIO_ACCOUNT_TAB:i32=169;
-const LAST_CONTROL:i32=AUDIO_ACCOUNT_TAB;
+const MEDIA_NAV:i32=170;
+const MEDIA_STOP:i32=171;
+const MEDIA_STATUS:i32=172;
+const MEDIA_TITLE:i32=173;
+const MEDIA_CAMERA:i32=174;
+const MEDIA_SCREEN:i32=175;
+const MEDIA_PROFILE:i32=176;
+const MEDIA_INFO:i32=177;
+const MEDIA_SOURCES:i32=178;
+const MEDIA_PREVIEW:i32=179;
+const MEDIA_START:i32=180;
+const MEDIA_STREAM_TITLE:i32=181;
+const MEDIA_STREAMS:i32=182;
+const MEDIA_WATCH:i32=183;
+const MEDIA_REQUEST:i32=184;
+const MEDIA_ALLOW:i32=185;
+const MEDIA_DENY:i32=186;
+const MEDIA_REVOKE:i32=187;
+const MEDIA_VIEW_TOGGLE:i32=188;
+const LAST_CONTROL:i32=MEDIA_VIEW_TOGGLE;
 const VOICE_TIMER:usize=18;
 const TIMER: usize = 17;
 
@@ -88,14 +109,14 @@ enum Operation {
     Logout(bool), Forget, Refresh, Detail(u64),
     CreateGroup(String), Join(Secret), CreateChannel { group: u64, voice: bool, name: String },
     Messages(ChannelKey), SendMessage { key: ChannelKey, text: String, nonce: String },
-    VoiceTicket(ChannelKey),
+    VoiceTicket(ChannelKey),MediaTicket(ChannelKey),
 }
 enum Update {
     SignedIn, LoggedOut, Forgotten, Communities(Vec<Community>), Detail(Detail),
     GroupChanged, ChannelChanged(u64),
     Messages { key: ChannelKey, messages: Vec<Message> },
     MessageSent { key: ChannelKey, nonce: String, message: Message },
-    VoiceTicket(VoiceTicket),
+    VoiceTicket(VoiceTicket),MediaTicket(MediaTicket),
 }
 #[derive(Clone, Copy)]
 struct ChatRequest { key: ChannelKey, sending: bool }
@@ -109,7 +130,7 @@ impl Operation {
     }
 }
 struct Reply { user: Option<Actor>, origin: Option<String>, chat_request: Option<ChatRequest>,
-    voice_request:Option<ChannelKey>, result: Result<Update, Error> }
+    voice_request:Option<ChannelKey>,media_request:Option<ChannelKey>, result: Result<Update, Error> }
 
 fn perform(session: &mut Option<Session>, op: Operation) -> Result<Update, Error> {
     match op {
@@ -143,6 +164,7 @@ fn perform(session: &mut Option<Session>, op: Operation) -> Result<Update, Error
             Ok(Update::ChannelChanged(group))
         }
         Operation::VoiceTicket(key)=>Ok(Update::VoiceTicket(session.as_ref().ok_or(Error::Session)?.voice_ticket(key)?)),
+        Operation::MediaTicket(key)=>Ok(Update::MediaTicket(session.as_ref().ok_or(Error::Session)?.media_ticket(key)?)),
         Operation::Messages(key)=>Ok(Update::Messages { key, messages:session.as_ref().ok_or(Error::Session)?.messages(key)? }),
         Operation::SendMessage{key,text,nonce}=> {
             let message=session.as_ref().ok_or(Error::Session)?.send_message(key,&text,&nonce)?;
@@ -155,11 +177,12 @@ fn worker(ops: Receiver<Operation>, replies: Sender<Reply>) {
     while let Ok(op) = ops.recv() {
         let chat_request=op.chat_request();
         let voice_request=if let Operation::VoiceTicket(key)=&op {Some(*key)}else{None};
+        let media_request=if let Operation::MediaTicket(key)=&op{Some(*key)}else{None};
         let result = perform(&mut session, op);
         if matches!(&result, Err(Error::Session)) { session = None; }
         let user = session.as_ref().map(|s| s.user.clone());
         let origin = session.as_ref().map(|s| s.origin().text().to_owned());
-        if replies.send(Reply { user, origin, chat_request, voice_request, result }).is_err() { break; }
+        if replies.send(Reply { user, origin, chat_request, voice_request, media_request,result }).is_err() { break; }
     }
 }
 
@@ -189,6 +212,12 @@ pub fn owns_message(hwnd: H) -> bool {
     w.is_some_and(|w| hwnd == w || unsafe { GetAncestor(hwnd, 2) == w })
 }
 pub unsafe fn dialog_message(msg: &mut Msg) -> bool {
+    if msg.id==0x100&&msg.w==0x1b{
+        let handled=PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){
+            if a.media.page||a.media.preview.is_some(){a.media_revoke();a.enable_controls();return true}
+        }false}else{false});
+        if handled{return true}
+    }
     let w = PANEL.with(|p| p.borrow().as_ref().map(|p| p.w));
     w.is_some_and(|w| IsDialogMessageW(w, msg) != 0)
 }
@@ -229,7 +258,7 @@ unsafe fn button(w: H, font: H, id: i32, s: &str, x: i32, y: i32, width: i32) {
 }
 unsafe fn list(w: H, font: H, id: i32, x: i32, y: i32, width: i32, height: i32) {
     let hwnd=control(w,font,id,"LISTBOX","",0x00210151,x,y,width,height); // dark owner-drawn LBS_HASSTRINGS
-    let item=match id{GROUPS=>59,VOICE_MEMBERS=>47,AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>30,_=>34};
+    let item=match id{GROUPS=>59,VOICE_MEMBERS=>47,MEDIA_STREAMS=>34,MEDIA_SOURCES=>34,AUDIO_INPUT_LIST|AUDIO_OUTPUT_LIST=>30,_=>34};
     SendMessageW(hwnd,0x1a0,0,px(item) as isize);
 }
 unsafe fn multiline(w:H,font:H,id:i32,read_only:bool,x:i32,y:i32,width:i32,height:i32) {
@@ -343,7 +372,7 @@ struct Panel {
     channels: Vec<Channel>, selected_channel: Option<usize>, is_member: bool,
     chat: Option<Chat>, retry: Option<RetryDraft>, voice:Option<VoiceView>,
     // A voice call is independent of which community page is displayed.
-    voice_page:bool, after_pending:Option<(Operation,&'static str)>,
+    voice_page:bool, media:MediaUi,after_pending:Option<(Operation,&'static str)>,
 }
 impl Drop for Panel {
     fn drop(&mut self) { unsafe { for font in [self.font,self.bold,self.small,self.title_font]{DeleteObject(font);} } }
@@ -426,10 +455,11 @@ impl Panel {
         button(w,font,AUDIO_RESCAN,"Обновить список устройств",0,0,200);
         text(w,small,AUDIO_NOTE,"Смена микрофона выключает его. Включите вручную. При недоступном выводе используется устройство Windows по умолчанию.",0,0,200,40);
         text(w,small,VOICE_NOTE,"Голос: TLS, не E2EE. Сервер может слышать аудио. Показ экрана — следующий этап.",18,494,594,45);
+        Self::create_media_controls(w,font,bold,small,title_font);
         let mut state = Self { w, font,bold,small,title_font,legacy:0,layout:Layout::new(WINDOW_WIDTH,WINDOW_HEIGHT),
             chat_rows:Vec::new(),settings_open:false,audio_settings:false,selected_voice:None,prefs:Preferences::default(),prefs_path:None,prefs_scope:None,input_devices:Vec::new(),output_devices:Vec::new(),commands, replies, custom_server:false, pending:false, user:None, groups:Vec::new(), selected:None, can_manage:false,
             channels:Vec::new(),selected_channel:None,is_member:false,chat:None,retry:None,voice:None,
-            voice_page:false,after_pending:None };
+            voice_page:false,media:MediaUi::default(),after_pending:None };
         state.relayout();state.enable_controls();
         Some(state)
     }
@@ -517,17 +547,19 @@ impl Panel {
         let settings=signed&&self.settings_open;
         let audio_page=settings&&self.audio_settings;
         let manage_page=settings&&!audio_page;
-        RENDER_CONTEXT.with(|c|c.set((signed,voicing&&self.voice_page&&!settings,self.layout.roster>0)));
-        let roster_page=voicing&&self.voice_page&&!settings;
-        let chatting=signed&&self.chat.is_some()&&!roster_page&&!settings;
-        let empty=signed&&!chatting&&!roster_page&&!settings;
+        RENDER_CONTEXT.with(|c|c.set((signed,voicing&&(self.voice_page||self.media.page)&&!settings,self.layout.roster>0)));
+        let media_page=voicing&&self.media.page&&!settings;
+        let roster_page=voicing&&self.voice_page&&!settings&&!media_page;
+        let chatting=signed&&self.chat.is_some()&&!roster_page&&!settings&&!media_page;
+        let empty=signed&&!chatting&&!roster_page&&!settings&&!media_page;
+        self.show(STATUS,!media_page);
         let wide=self.layout.roster>0;
         for id in [LOGIN_TITLE,LOGIN_HINT,DEFAULT_SERVER,SWITCH_SERVER,USER,PASSWORD,USER_LABEL,PASSWORD_LABEL,LOGIN,REGISTER] {
             self.show(id,!signed && (id!=DEFAULT_SERVER||!self.custom_server));
         }
         self.show(SERVER,!signed&&self.custom_server);
         for id in [SERVER,SWITCH_SERVER,USER,PASSWORD,LOGIN,REGISTER]{self.enable(id,!signed&&!self.pending);}
-        self.show(STATUS,true);
+        self.show(STATUS,!media_page);
         self.show(LEGACY,!signed||manage_page);
         self.enable(LEGACY,self.legacy!=0&&(!self.pending||voicing)&&self.after_pending.is_none());
         for id in [GROUPS,GROUP_LABEL,CHANNEL_LABEL,VOICE_CHANNEL_LABEL,CHANNELS,VOICE_CHANNELS,ACTOR,SETTINGS,RAIL_PLUS] {
@@ -569,7 +601,7 @@ impl Panel {
         for id in [VOICE_TITLE,VOICE_NOTE]{self.show(id,roster_page);}
         self.set(VOICE_NOTE,if wide{"Голос: TLS, не E2EE · Сервер может слышать аудио. Показ экрана — следующий этап."}
             else{"Голос: TLS, не E2EE · Сервер может слышать аудио."});
-        let show_roster=signed&&(wide||roster_page);
+        let show_roster=signed&&(wide||roster_page)&&!media_page;
         self.show(ROSTER_TITLE,show_roster);self.show(VOICE_MEMBERS,show_roster);
         self.set(ROSTER_TITLE,if voicing{"В ГОЛОСЕ"}else{"УЧАСТНИКИ"});
 
@@ -605,6 +637,7 @@ impl Panel {
             self.set(VOICE_PEER_MUTE,if p.local_muted{"Включить звук"}else{"Заглушить"});
             SendMessageW(self.child(VOICE_SLIDER),0x405,1,p.volume as isize);
         }
+        self.media_controls(voicing,ready);
         self.position_controls();InvalidateRect(self.w,null(),0);
     }
     unsafe fn load_preferences(&mut self,origin:&str,actor:u64){
@@ -690,7 +723,7 @@ impl Panel {
         let label=format!("{group} / {}",channel.name);
         if let Some(v)=self.voice.as_ref(){
             if v.key==key {
-                self.voice_page=true;self.settings_open=false;self.enable_controls();
+                self.leave_media_page();self.voice_page=true;self.settings_open=false;self.enable_controls();
             }else{
                 // Explicitly terminate the previous channel first. A second
                 // click joins the new one; avoid racing the single-session cap.
@@ -708,6 +741,7 @@ impl Panel {
         if !self.pending{self.close_voice();}
     }
     unsafe fn close_voice(&mut self){
+        self.close_media();
         KillTimer(self.w,VOICE_TIMER);
         // Drop sets a shared cancellation flag immediately (never waits for
         // a socket/driver on the UI thread).
@@ -719,6 +753,7 @@ impl Panel {
         self.render_idle_roster();self.enable_controls();
     }
     unsafe fn voice_tick(&mut self){
+        self.media_tick();
         let Some(snapshot)=self.voice.as_ref().and_then(|v|v.call.as_ref()).map(Call::snapshot)else{return};
         if !snapshot.active{
             self.close_voice();
@@ -767,7 +802,7 @@ impl Panel {
         let title=format!("{group} / # {}",channel.name);
         let prompt=format!("Написать в # {}",channel.name);
         if self.voice.as_ref().is_some_and(|v|v.key.community!=community){self.close_voice();}
-        self.voice_page=false;self.settings_open=false;
+        self.leave_media_page();self.voice_page=false;self.settings_open=false;
         if self.chat.as_ref().is_some_and(|chat|chat.key==key){self.enable_controls();return;}
         SendMessageW(self.child(CHAT_HISTORY),0x184,0,0);self.chat_rows.clear();
         self.chat=Some(Chat{key,messages:Vec::new()});
@@ -859,7 +894,7 @@ impl Panel {
     }
     unsafe fn pick_group(&mut self,group:u64){
         if self.selected==Some(group)&&self.chat.is_some(){
-            self.settings_open=false;self.voice_page=false;self.enable_controls();return;
+            self.leave_media_page();self.settings_open=false;self.voice_page=false;self.enable_controls();return;
         }
         let leaving=self.voice.as_ref().is_some_and(|v|v.key.community!=group);
         if leaving{self.close_voice();}
@@ -868,6 +903,7 @@ impl Panel {
         self.submit(Operation::Detail(group),if leaving{"Голос завершён. Загрузка другого сообщества…"}else{"Загрузка каналов…"});
     }
     unsafe fn command(&mut self,id:i32,code:usize) {
+        if self.media_command(id,code){return;}
         if id==VOICE_LEAVE && code==0 && self.voice.is_some(){
             self.close_voice();self.status("Вы вышли из голосового канала.");return;
         }
@@ -885,7 +921,7 @@ impl Panel {
         if code==0 && self.voice.is_some(){
             match id {
                 VOICE_NAV=>{
-                    self.settings_open=false;self.voice_page=!self.voice_page;self.enable_controls();return;
+                    self.leave_media_page();self.settings_open=false;self.voice_page=!self.voice_page;self.enable_controls();return;
                 },
                 VOICE_MIC=>{
                     if let Some(call)=self.voice.as_ref().and_then(|v|v.call.as_ref()){let _=call.toggle_mic();}
@@ -907,6 +943,7 @@ impl Panel {
             }
         }
         if code==0&&self.user.is_some()&&matches!(id,SETTINGS|RAIL_PLUS){
+            self.leave_media_page();
             self.settings_open=if id==RAIL_PLUS{true}else{!self.settings_open};
             self.audio_settings=id==SETTINGS&&self.settings_open;
             if self.audio_settings{self.refresh_audio_devices();}
@@ -1090,6 +1127,8 @@ impl Panel {
             Err(e) => {
                 if let Some(request)=reply.chat_request.filter(|_|self.user.is_some()) {
                     self.chat_error(request,e);
+                } else if reply.media_request.is_some(){
+                    self.media.ticket_pending=false;self.media.status=e.message().into();
                 } else if let Some(key)=reply.voice_request {
                     if self.voice.as_ref().is_some_and(|v|v.key==key){self.close_voice();self.status(e.message());}
                 } else {
@@ -1162,6 +1201,7 @@ impl Panel {
                     self.status("История загружена. Нажмите «Обновить чат», чтобы увидеть новые сообщения.");
                 }
             }
+            Ok(Update::MediaTicket(ticket))=>{self.media_ticket(ticket);}
             Ok(Update::VoiceTicket(ticket))=>{
                 if self.user.as_ref().is_some_and(|a|a.id==ticket.self_id) &&
                     self.voice.as_ref().is_some_and(|v|v.key==ticket.key&&v.call.is_none()) {
@@ -1247,6 +1287,24 @@ unsafe extern "system" fn procedure(w: H,msg:u32,wp:usize,lp:isize)->isize {
             let gain=SendMessageW(lp as H,0x400,0,0).clamp(0,200) as u16;
             PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){a.peer_gain(gain,(wp&0xffff)!=5);}});
             return 0;
+        }
+        0x200=>{
+            let x=(lp as u16 as i16) as i32;let y=((lp>>16) as u16 as i16) as i32;
+            PANEL.with(|p|if let Ok(a)=p.try_borrow(){if let Some(a)=a.as_ref(){a.media_pointer(x,y);}});
+        }
+        0x1c if wp==0=>{
+            PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){
+                a.media_revoke();
+                if a.media.preview.is_some()&&!a.media.publishing(){a.stop_media_capture();}
+                a.enable_controls();
+            }});
+        }
+        0x312 if wp==media_ui::MEDIA_HOTKEY as usize=>{
+            PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){a.stop_media_capture();}});return 0
+        }
+        media_ui::MEDIA_STOP_MESSAGE=>{
+            PANEL.with(|p|if let Ok(mut a)=p.try_borrow_mut(){if let Some(a)=a.as_mut(){a.stop_media_capture();}});
+            return 0
         }
         0x10 => { // close primary: terminate, not a hidden process/session
             let legacy=PANEL.with(|p| p.borrow().as_ref().map(|a|a.legacy).unwrap_or(0));
@@ -1540,6 +1598,26 @@ mod independent_voice_ui_tests {
         }
     }
     #[test]
+    fn same_community_chat_keeps_explicit_media_and_stop_then_leave_cancels_it(){
+        unsafe{
+            use crate::{group_media::MediaCall,media_protocol::{Kind,Person,Roster,Stream},video_capture::{Preview,Profile,Target},screen::Frame};
+            use std::sync::Arc;
+            let(w,mut p,rx,voice)=fixture();
+            let key=p.voice.as_ref().unwrap().key;
+            let target=Target::Camera(crate::video_camera::CameraInfo{name:"Synthetic camera".into(),key:"fixture-only".into()});
+            let preview=Arc::new(Preview::fixture(target,Profile::Economy,Frame::from_bgrx(320,180,vec![32;320*180*4].into_boxed_slice()).unwrap()));
+            let roster=Roster{people:vec![Person{id:3,username:"alice".into()}],streams:vec![Stream{id:7,owner:3,kind:Kind::Camera,width:320,height:180,fps:2,control:false,controller:0}]};
+            let(call,probe)=MediaCall::fixture(key,3,roster,Some(preview.clone()));
+            p.media.call=Some(call);p.media.key=Some(key);p.media.page=true;p.media.preview=Some(preview.clone());
+            p.media_tick();assert!(probe.snapshot().active&&probe.snapshot().publishing==Some(7)&&visible(&p,MEDIA_STOP));
+            p.selected_channel=Some(1);p.open_selected();assert!(matches!(rx.recv().unwrap(),Operation::Messages(_)));
+            assert!(!p.media.page&&visible(&p,CHAT_INPUT)&&visible(&p,MEDIA_STOP)&&probe.snapshot().active&&!preview.stopping());
+            p.command(MEDIA_STOP,0);assert!(preview.stopping()&&probe.snapshot().publishing.is_none()&&voice.snapshot().active);
+            p.command(VOICE_LEAVE,0);assert!(!probe.snapshot().active&&!voice.snapshot().active);
+            cleanup(w,p);
+        }
+    }
+    #[test]
     fn community_or_new_voice_switch_explicitly_ends_old_call(){
         unsafe{
             let(w,mut p,rx,probe)=fixture();p.command(VOICE_NAV,0);
@@ -1695,7 +1773,7 @@ mod approved_theme_render {
                 let button=matches!(id,LOGIN|REGISTER|LOGOUT|LOGOUT_ALL|REFRESH|FORGET|CREATE_GROUP|JOIN_GROUP|
                     CREATE_TEXT|CREATE_VOICE|OPEN_CHAT|CHAT_SEND|CHAT_BACK|CHAT_REFRESH|CHAT_NEW|SWITCH_SERVER|
                     LEGACY|VOICE_MIC|VOICE_DEAF|VOICE_LEAVE|VOICE_PEER_MUTE|VOICE_NAV|SETTINGS|RAIL_PLUS|
-                    AUDIO_TAB|AUDIO_ACCOUNT_TAB|AUDIO_RESCAN);
+                    AUDIO_TAB|AUDIO_ACCOUNT_TAB|AUDIO_RESCAN|MEDIA_NAV|MEDIA_STOP|MEDIA_CAMERA|MEDIA_SCREEN|MEDIA_PROFILE|MEDIA_PREVIEW|MEDIA_START|MEDIA_WATCH|MEDIA_REQUEST|MEDIA_ALLOW|MEDIA_DENY|MEDIA_REVOKE|MEDIA_VIEW_TOGGLE);
                 // Simulate the WHITE COLOR_BTNFACE erasure of a real native
                 // button before its owner draw; every corner must be replaced.
                 if button{theme::raw_fill(mem,r,0xffffff);}
@@ -1733,6 +1811,75 @@ mod approved_theme_render {
         ];
         p.prefs.route.input=Some("headset-mic".into());p.prefs.route.output=Some("headset-out".into());
         p.render_devices();p.enable_controls();
+    }
+    fn fixture_frame()->crate::screen::Frame{
+        let(w,h)=(320u32,180u32);let mut pixels=vec![0; (w*h*4) as usize];
+        for y in 0..h{for x in 0..w{
+            let i=((y*w+x)*4) as usize;let tile=(x/40+y/45)%4;
+            let rgb=match tile{0=>[70,50,112],1=>[122,76,175],2=>[184,119,90],_=>[53,125,115]};
+            pixels[i..i+3].copy_from_slice(&rgb);pixels[i+3]=0;
+            if x%40==0||y%45==0{pixels[i..i+3].copy_from_slice(&[25,25,35]);}
+        }}
+        crate::screen::Frame::from_bgrx(w,h,pixels.into_boxed_slice()).unwrap()
+    }
+    unsafe fn synthetic_media(p:&mut Panel,mode:u8){
+        use crate::{group_media::MediaCall,media_protocol::{Kind,Person,Roster,Stream,Control,Request,Grant,Pointer},video_capture::{Preview,Profile,Target}};
+        use std::sync::Arc;
+        let key=p.voice.as_ref().unwrap().key;
+        let (preview,streams)=if mode==0{
+            let target=Target::Camera(crate::video_camera::CameraInfo{name:"Synthetic camera".into(),key:"fixture-only".into()});
+            (Some(Arc::new(Preview::fixture(target,Profile::Economy,fixture_frame()))),vec![])
+        }else if mode==1||mode==2{
+            let target=Target::Monitor{monitor:0,device:"Fixture display".into(),rect:Rect{left:0,top:0,right:640,bottom:360}};
+            (Some(Arc::new(Preview::fixture(target,Profile::Economy,fixture_frame()))),
+                vec![Stream{id:7,owner:1,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0}])
+        }else{
+            (None,vec![Stream{id:7,owner:2,kind:Kind::Screen,width:320,height:180,fps:2,control:true,controller:0}])
+        };
+        let roster=Roster{people:vec![Person{id:1,username:"alex".into()},Person{id:2,username:"mira".into()}],streams};
+        let(call,probe)=MediaCall::fixture(key,1,roster,if mode==1||mode==2{preview.clone()}else{None});
+        p.media.page=true;p.media.key=Some(key);p.media.call=Some(call);p.media.preview=preview;
+        p.voice_page=false;p.media.prefer_local=mode!=3;
+        if mode==1||mode==2{
+            let request=Request{stream:7,id:8,requester:2,name:"mira".into()};
+            probe.receive(Control::Request(request));
+            if mode==2{
+                assert!(p.media.call.as_ref().unwrap().answer(8,true));
+                probe.receive(Control::Granted(Grant{stream:7,id:9,owner:1,controller:2,expires:120}));
+                probe.receive(Control::Pointer(Pointer{stream:7,grant:9,seq:0,controller:2,x:34000,y:22000}));
+            }
+        }else if mode==3{probe.remote(7,fixture_frame());p.media.selected_stream=Some(7);}
+        p.media_tick();p.enable_controls();
+        assert_eq!(p.media.shown_frame().unwrap().dimensions(),(320,180));
+    }
+    #[test]
+    fn native_visual_media_synthetic_layout_and_consent_controls(){
+        unsafe{
+            let output=std::env::var_os("TAKT_ACCOUNT_RENDER_DIR").map(std::path::PathBuf::from);
+            for (name,w,h,dpi,mode) in [
+                ("media-camera-preview-125",1120,720,120,0),
+                ("media-screen-request-125",1120,720,120,1),
+                ("media-pointer-compact-100",780,560,96,2),
+                ("media-view-150",1120,720,144,3),
+            ]{
+                let hwnd=hidden(w,h,dpi);synthetic(true,false);
+                PANEL.with(|slot|{
+                    let mut a=slot.borrow_mut();let p=a.as_mut().unwrap();synthetic_media(p,mode);
+                    client_bounds(p);
+                    let visible=|id|GetWindowLongW(p.child(id),-16)&0x10000000!=0;
+                    assert!(visible(MEDIA_TITLE)&&visible(MEDIA_NAV)&&visible(VOICE_MIC));
+                    assert_eq!(visible(MEDIA_START),mode==0);
+                    assert_eq!(visible(MEDIA_STOP),mode!=3);
+                    assert_eq!(visible(MEDIA_ALLOW),mode==1);
+                    assert_eq!(visible(MEDIA_REVOKE),mode==2);
+                    assert!(!visible(CHAT_HISTORY));
+                });
+                let path=output.as_ref().map(|d|d.join(format!("{name}.bmp")));
+                bitmap(path.as_deref());
+                DestroyWindow(hwnd);assert!(PANEL.with(|p|p.borrow().is_none()));
+            }
+            TEST_DPI.with(|d|d.set(0));
+        }
     }
     #[test]
     fn layout_and_native_theme_fixture_at_100_125_150_and_compact(){

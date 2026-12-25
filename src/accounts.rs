@@ -299,6 +299,16 @@ pub use voice_ws::{Incoming as VoiceIncoming, Sender as VoiceSender, connect as 
 #[cfg(test)]
 pub use voice_ws::Receiver as VoiceReceiver;
 
+pub const MEDIA_SUBPROTOCOL:&str="takt.media.jpeg.v1";
+fn media_path(key:ChannelKey)->Result<String,Error>{
+    if !valid_id(key.community)||!valid_id(key.channel){return Err(Error::InvalidRequest)}
+    Ok(format!("/api/communities/{}/channels/{}/media",key.community,key.channel))
+}
+pub struct MediaTicket{origin:Origin,ticket:Secret,pub key:ChannelKey,pub self_id:u64,issued:std::time::Instant}
+mod media_ws;
+pub use media_ws::{Incoming as MediaIncoming,Sender as MediaSender,connect as media_connect};
+#[cfg(test)] pub use media_ws::Receiver as MediaReceiver;
+
 pub const HISTORY_LIMIT: usize = 50;
 
 pub struct Message {
@@ -469,6 +479,16 @@ impl Session {
             return Err(Error::Protocol)
         }
         Ok(VoiceTicket{origin:self.origin.clone(),ticket,key,self_id:self.user.id,issued})
+    }
+    pub fn media_ticket(&self,key:ChannelKey)->Result<MediaTicket,Error>{
+        let path=format!("{}-ticket",media_path(key)?);
+        let issued=std::time::Instant::now();
+        let result=request(&self.origin,&path,Some("{}"),Some(&self.token),false)?;
+        let Json::Object(mut object)=result.json else{return Err(Error::Protocol)};
+        let Some(Json::Text(ticket))=object.remove("ticket")else{return Err(Error::Protocol)};
+        let ticket=Secret(ticket);
+        if !valid_token(&ticket.0)||object.get("expiresIn").and_then(Json::number)!=Some(15)||object.len()!=1{return Err(Error::Protocol)}
+        Ok(MediaTicket{origin:self.origin.clone(),ticket,key,self_id:self.user.id,issued})
     }
     pub fn messages(&self,key:ChannelKey)->Result<Vec<Message>,Error> {
         history(&self.get(&message_path(key)?)?)

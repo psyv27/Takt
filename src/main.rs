@@ -11,10 +11,13 @@ mod accounts;
 mod crypto;
 mod network;
 
-// Verified as a standalone prototype; not enabled in the v0.2 runtime.
-#[cfg(test)]
 #[allow(dead_code)]
 mod screen;
+mod video_codec;
+mod video_camera;
+mod video_capture;
+mod media_protocol;
+mod group_media;
 mod ui;
 mod win;
 
