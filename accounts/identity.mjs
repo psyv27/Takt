@@ -80,7 +80,7 @@ const asActor = row => ({ id: row.id, username: row.username, isOwner: Boolean(r
 
 // No public registration can initialize the owner. All instances, including CLI,
 // serialize schema and role decisions with the database's own write lock.
-export function openStore(path, communitySchema, messageSchema, now = () => Math.floor(Date.now() / 1000)) {
+export function openStore(path, communitySchema, messageSchema, now = () => Math.floor(Date.now() / 1000), migrateFeature = () => {}) {
   const db = new DatabaseSync(path, {
     enableForeignKeyConstraints: true, enableDoubleQuotedStringLiterals: false,
     allowExtension: false, defensive: true, timeout: 3000,
@@ -115,6 +115,9 @@ export function openStore(path, communitySchema, messageSchema, now = () => Math
       } else if (version !== 2 || id !== applicationId) {
         throw new Error('Unsupported account database');
       }
+      // Feature extensions have independent schema markers; retain the core
+      // v2 identity/community/message schema for a compatible old binary.
+      migrateFeature(db);
     });
     if (db.prepare('PRAGMA foreign_keys').get().foreign_keys !== 1) throw new Error('Foreign keys off');
   } catch (error) {
@@ -248,6 +251,16 @@ export function openStore(path, communitySchema, messageSchema, now = () => Math
   function limitHistory(token) {
     limitAuthenticated(token, [['message-read-user:', messageReadsPerWindow, actionWindow, 'history_limited']]);
   }
+  function limitSocial(token,kind) {
+    const exactName=[['social-name-minute:',10,60,'lookup_limited'],['social-name-hour:',60,3600,'lookup_limited']];
+    const contacts=[['social-contact:',20,60,'contact_limited']];
+    const buckets=kind==='lookup'?exactName:kind==='name-action'?[...exactName,...contacts]:
+      kind==='contact'?contacts:kind==='profile'?[['social-profile:',10,60,'profile_limited']]:
+      kind==='avatar'?[['social-avatar:',5,60,'profile_limited']]:
+      kind==='read'?[['social-read:',180,60,'social_read_limited']]:null;
+    if(!buckets)throw new Error('Unknown social quota');
+    limitAuthenticated(token,buckets);
+  }
   function revoke(id) {
     db.prepare('UPDATE users SET generation=generation+1 WHERE id=?').run(id);
     db.prepare('DELETE FROM sessions WHERE user_id=?').run(id);
@@ -292,7 +305,7 @@ export function openStore(path, communitySchema, messageSchema, now = () => Math
     return {ok:true};
   }
   return {
-    db, now, audit, ready, transaction, login, authenticate, authenticateHash, limitAction, limitHistory, logout, admin, manage,
+    db, now, audit, ready, transaction, login, authenticate, authenticateHash, limitAction, limitHistory, limitSocial, logout, admin, manage,
     initialize: credentials => createAccount(credentials, true),
     register: (credentials, ip, previous) => createAccount(credentials, false, ip, previous),
     close: () => db.close(),

@@ -62,6 +62,7 @@ $allow = @(
     'accounts/communities.mjs',
     'accounts/identity.mjs',
     'accounts/messages.mjs',
+    'accounts/social.mjs',
     'accounts/media.mjs',
     'accounts/package.json',
     'accounts/package-lock.json',

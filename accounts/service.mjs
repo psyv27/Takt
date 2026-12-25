@@ -3,11 +3,18 @@ import { readFileSync } from 'node:fs';
 import { openStore, fail, fields, RequestError, sessionLifetime } from './identity.mjs';
 import { communitySchema, communities } from './communities.mjs';
 import { messageSchema, textMessages } from './messages.mjs';
+import { migrateSocial, socialAccounts } from './social.mjs';
 import { communityVoice, ticketPath, webTicketPath, singleVoiceHeader, browserSessionCookie } from './voice.mjs';
 import { communityMedia, mediaTicketPath, mediaWebTicketPath } from './media.mjs';
 
-export const openAccounts = (path, now) => openStore(path, communitySchema, messageSchema, now);
+export const openAccounts = (path, now) => openStore(path, communitySchema, messageSchema, now, migrateSocial);
 const messages = {
+  contact_conflict:'Входящий запрос уже ожидает вашего решения. Примите или отклоните его.',
+  lookup_limited:'Слишком много запросов поиска. Попробуйте позже.',
+  contact_limited:'Слишком много действий с контактами. Попробуйте позже.',
+  profile_limited:'Слишком много изменений профиля. Попробуйте позже.',
+  social_read_limited:'Слишком много запросов. Попробуйте позже.',
+  dm_full:'Лимит хранения личных сообщений достигнут; старые сообщения сохранены.',
   message_limited: 'Слишком много отправок. Повторите через минуту.',
   history_limited: 'Слишком много запросов истории. Повторите через минуту.',
   nonce_conflict: 'Повторная отправка содержит другой текст.',
@@ -63,10 +70,9 @@ function json(res, status, result) {
   res.writeHead(status, {'Content-Type':'application/json; charset=utf-8'});
   res.end(JSON.stringify(result));
 }
-async function readBody(req) {
+async function readBody(req, max=4096) {
   if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '') ||
       req.headers['content-encoding']) fail(415,'invalid_request');
-  const max = 4096;
   if (Number(req.headers['content-length']) > max) fail(413, 'large');
   let length = 0;
   const chunks = [];
@@ -89,6 +95,7 @@ export function accountServer(store, {key, cert, origin}) {
   if (url.protocol !== 'https:' || url.origin !== origin) throw new Error('Invalid HTTPS origin');
   const groups = communities(store.db, {fail, audit:store.audit, now:store.now});
   const chat = textMessages(store.db, {fail, now:store.now});
+  const social = socialAccounts(store.db,{fail,now:store.now});
   const voice = communityVoice(store, origin);
   const media = communityMedia(store, origin);
   const server = createServer({
@@ -139,8 +146,19 @@ export function accountServer(store, {key, cert, origin}) {
           singleVoiceHeader(req,'x-takt') !== '1' ||
           (req.headers['sec-fetch-site'] !== undefined &&
            singleVoiceHeader(req,'sec-fetch-site') !== 'same-origin'))) fail(403,'forbidden');
-      const token = webTicket ? browserSessionCookie(req) : cookie(req);
-      const data = post ? await readBody(req) : null;
+      // Only the exact avatar route has the larger bounded JSON body.
+      const avatarPost=post&&req.url==='/api/profile/avatar';
+      const lookupPost=post&&req.url==='/api/contacts/lookup';
+      const data=post?await readBody(req,avatarPost?44000:4096):null;
+      const profileGet=!post&&/^\/api\/profiles\/([1-9][0-9]{0,15})$/.exec(req.url);
+      const avatarGet=!post&&/^\/api\/profiles\/([1-9][0-9]{0,15})\/avatar$/.exec(req.url);
+      const dmHistory=!post&&/^\/api\/dms\/([1-9][0-9]{0,15})\/messages(?:\/before\/([1-9][0-9]{0,15}))?$/.exec(req.url);
+      const socialRead=!post&&(profileGet||avatarGet||dmHistory||['/api/profile','/api/contacts','/api/dms'].includes(req.url));
+      const socialAction=post&&req.url==='/api/action'&&typeof data.action==='string'&&
+        (data.action==='profile.update'||data.action==='dm.send'||data.action.startsWith('contact.'));
+      // New routes require the exact unique session cookie header; no
+      // alternate token or credentials in URLs. Existing API unchanged.
+      const token=webTicket||avatarPost||lookupPost||socialRead||socialAction?browserSessionCookie(req):cookie(req);
       if (post && ['/api/register','/api/login'].includes(req.url)) {
         const fn = req.url === '/api/register' ? store.register : store.login;
         const session = await fn(data, req.socket.remoteAddress, token);
@@ -154,19 +172,35 @@ export function accountServer(store, {key, cert, origin}) {
       const voiceTicket = webVoiceTicket || (post && ticketPath.exec(req.url));
       const mediaTicket = webMediaTicket || (post && mediaTicketPath.exec(req.url));
       if (voiceTicket || mediaTicket) store.limitAction(token);
-      if (post && req.url === '/api/action') store.limitAction(token, data.action === 'message.send');
-      if (history) store.limitHistory(token);
+      if (post && req.url === '/api/action') store.limitAction(token, data.action === 'message.send'||data.action==='dm.send');
+      if (history||dmHistory) store.limitHistory(token);
+      if(lookupPost)store.limitSocial(token,'lookup');
+      if(avatarPost){store.limitAction(token);store.limitSocial(token,'avatar');}
+      if(socialRead&&!dmHistory)store.limitSocial(token,'read');
+      if(socialAction){
+        if(data.action==='profile.update')store.limitSocial(token,'profile');
+        else if(data.action==='contact.request'||data.action==='contact.block')store.limitSocial(token,'name-action');
+        else if(data.action.startsWith('contact.'))store.limitSocial(token,'contact');
+      }
       const result = store.transaction(() => {
         // Automatic foreground polling is not interaction. Keep the idle
         // deadline tied to sign-in, navigation and explicit user actions.
-        const actor = store.authenticate(token, !history);
+        const actor = store.authenticate(token, !history&&!socialRead);
         if (!post) {
           if (req.url === '/api/me') return {user: actor};
           if (req.url === '/api/admin') return store.admin(actor);
           if (req.url === '/api/communities') return {communities:groups.list(actor)};
           if (history) return chat.history(actor, Number(history[1]), Number(history[2]));
+          if(req.url==='/api/profile')return social.profile(actor);
+          if(profileGet)return social.profile(actor,Number(profileGet[1]));
+          if(avatarGet)return social.avatar(actor,Number(avatarGet[1]));
+          if(req.url==='/api/contacts')return social.contacts(actor);
+          if(req.url==='/api/dms')return social.conversations(actor);
+          if(dmHistory)return social.history(actor,Number(dmHistory[1]),dmHistory[2]===undefined?undefined:Number(dmHistory[2]));
           const match = /^\/api\/communities\/([1-9][0-9]{0,15})$/.exec(req.url);
           if (match) return groups.detail(actor, Number(match[1]));
+        } else if(avatarPost){return social.changeAvatar(actor,data);
+        } else if(lookupPost){return social.lookup(actor,data);
         } else if (voiceTicket || mediaTicket) {
           // Empty body is the original v1 contract; only an explicit, exact
           // {version:2} opts into quality; media alone supports explicit v3.
@@ -187,6 +221,10 @@ export function accountServer(store, {key, cert, origin}) {
           const {action, ...params} = data;
           if (typeof action !== 'string') fail(400, 'invalid_request');
           if (action === 'message.send') return chat.send(actor, params);
+          if(action==='profile.update')return social.updateProfile(actor,params);
+          if(action==='dm.send')return social.send(actor,params);
+          if(['contact.request','contact.accept','contact.decline','contact.cancel','contact.remove','contact.block','contact.unblock'].includes(action))
+            return social.contactAction(actor,action,params);
           if (action.startsWith('user.')) return store.manage(actor, action, params, groups);
           return groups.perform(actor, action, params);
         }
@@ -195,11 +233,12 @@ export function accountServer(store, {key, cert, origin}) {
       // Only committed mutations can evict media sessions. Run on this
       // same turn before another WebSocket frame or response can be handled.
       if (post && !voiceTicket && !mediaTicket && (['/api/logout','/api/logout-all'].includes(req.url) ||
-          (req.url === '/api/action' && data.action !== 'message.send'))) {
+          (req.url === '/api/action' && data.action !== 'message.send'&&!socialAction))) {
         voice.revalidateAll();
         media.revalidateAll();
       }
       if (post && ['/api/logout','/api/logout-all'].includes(req.url)) setSession(res,null);
+      if(avatarGet){res.writeHead(200,{'Content-Type':'image/jpeg','Content-Length':result.length});return res.end(result);}
       json(res, 200, result);
     } catch (err) {
       // Do not log request bodies, URLs, SQL, cookies or secret material.
@@ -208,7 +247,8 @@ export function accountServer(store, {key, cert, origin}) {
       const code = known ? err.message : 'internal';
       if (!req.complete) res.setHeader('Connection','close');
       if (code === 'limited') res.setHeader('Retry-After','900');
-      if (['action_limited','message_limited','history_limited','voice_limited','media_limited'].includes(code)) res.setHeader('Retry-After','60');
+      if (['action_limited','message_limited','history_limited','voice_limited','media_limited','contact_limited','profile_limited','social_read_limited'].includes(code)) res.setHeader('Retry-After','60');
+      if(code==='lookup_limited')res.setHeader('Retry-After','60');
       json(res, known ? err.status : 500, {error:code,message:messages[code]});
     }
   });

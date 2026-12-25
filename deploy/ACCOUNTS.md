@@ -79,7 +79,7 @@ node --check accounts/public/sw.js
 ```sh
 release=accounts-pilot-001 # заменить уникальным идентификатором проверенной сборки
 tar -czf "$release.tar.gz" -C accounts \
-  server.mjs service.mjs identity.mjs communities.mjs messages.mjs voice.mjs media.mjs package.json package-lock.json \
+  server.mjs service.mjs identity.mjs communities.mjs messages.mjs social.mjs voice.mjs media.mjs package.json package-lock.json \
   node_modules/ws/browser.js node_modules/ws/index.js node_modules/ws/LICENSE \
   node_modules/ws/package.json node_modules/ws/README.md node_modules/ws/wrapper.mjs \
   node_modules/ws/lib/buffer-util.js node_modules/ws/lib/constants.js node_modules/ws/lib/event-target.js \
