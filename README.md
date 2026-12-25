@@ -1,6 +1,6 @@
 # Takt
 
-Takt is a small chat app for Windows and Android. Sign in to communities and use their text channels. This development alpha also adds group voice for compatible Accounts servers; Windows retains an optional two-person private room. The public pilot must be upgraded and verified before the new group voice feature is available there.
+Takt is a small community chat app for Windows, Android and supported browsers. Sign in to your communities, use their text channels, and join account-authenticated group voice. The compatible visual-media alpha adds bounded camera and screen sharing. Windows also retains an optional two-person private room. Each new client feature requires the corresponding tested Accounts service version.
 
 ## Download
 
@@ -17,17 +17,18 @@ Sign in to GitHub with access to this private repository before downloading. Use
 
 - **Community text chat on Windows and Android:** the new clients select the Takt Accounts pilot at `https://92.5.16.202` by default. Sign in or register with your username and password; no server address is needed for the default. Ask your pilot organizer for a community invitation, join, then open a text channel. The app shows the latest 50 messages. TLS protects messages in transit. The server stores readable text.
 - **Community voice (development alpha):** open a voice channel in a community you belong to and join with the microphone off. Enable it explicitly to speak. You can keep the call while reading and writing in the same community; the visible call controls remain available. Android and browser calls stop when the app or page leaves the foreground. Web voice uses the same authenticated room as Windows and Android on the compatible server. See [group voice and staging tests](GROUP-VOICE.md). This feature requires the matching Accounts server version.
+- **Camera and screen sharing (development alpha):** select a voice channel in your community, then explicitly choose and start a camera or screen source. Other participants choose what to watch. A supported screen can receive consent-based pointer guidance in the owner's preview. This is low-rate JPEG image streaming, not a smooth game broadcast or remote OS control. See [visual media and consent](MEDIA-ALPHA.md).
 - **Private rooms on Windows** work without an account. Open the optional private-room tool from the account screen. Both people need compatible builds. For Internet mode, the host enters the relay address and organizer key, creates a room, and shares only the invitation. The guest pastes the invitation and joins. For a local connection, select a shared LAN or VPN address instead.
 
 Use **Other server** (`Другой сервер`) on the sign-in screen for a separate trusted HTTPS Accounts server, or **Takt server** (`Сервер Takt`) to switch back. The default works when the pilot Accounts service is running. Both release clients verify the server certificate and identity; do not use plaintext HTTP or bypass certificate errors. For private tests, use separate test credentials.
 
-The Accounts address and the relay address serve different purposes. A relay alone cannot provide Android chat. Group voice requires a compatible staged Accounts server; the private relay alone does not provide it. Screen sharing and remote control are not available in this alpha.
+The Accounts address and the relay address serve different purposes. A relay alone cannot provide Android chat. Group voice requires a compatible staged Accounts server; the private relay alone does not provide it. The compatible visual-media alpha provides camera and screen image streaming with explicitly consented pointer guidance on supported platforms; it does not remotely operate the host computer or applications.
 
 ## Shared community design
 
 The Windows, Android and browser community interfaces use the approved Takt dark slate-and-violet visual language. The desktop layout has a community rail, separate text and voice channel groups, a central message pane, and a roster. The compact Windows view and mobile browsers adapt the layout to smaller screens; Android uses a focused channel catalogue and dedicated chat while keeping the active call controls visible.
 
-The mockup is a visual direction, not a promise of every depicted feature. Avatars currently use deterministic initials; Windows displays the active voice roster or identifies recent message authors, while Android and Web can show the community member list. The app does not invent user presence or unread counts. Image attachments, emoji reactions, search, pins, notifications, and screen sharing are not implemented by this theme change. The compatible server enables group voice in the native Windows and Android clients and supported browsers. The sound settings select available input/output devices; select a remote participant to adjust local volume (0–200%) or mute them without affecting other listeners. Actual device routing depends on the operating system and browser. Screenshots for design review use isolated synthetic accounts and messages; actual Android handset layout and hardware audio still require acceptance testing.
+The mockup is a visual direction, not a promise of every depicted feature. Avatars currently use deterministic initials; Windows displays the active voice roster or identifies recent message authors, while Android and Web can show the community member list. The app does not invent user presence or unread counts. Image attachments, emoji reactions, search, pins and general message notifications are not implemented by this theme change. The compatible server enables group voice in the native Windows and Android clients and supported browsers. The sound settings select available input/output devices; select a remote participant to adjust local volume (0–200%) or mute them without affecting other listeners. Actual device routing depends on the operating system and browser. Screenshots for design review use isolated synthetic accounts and messages; actual Android handset layout and hardware audio still require acceptance testing.
 
 ## Your first private Windows call
 
@@ -66,7 +67,7 @@ cargo test --locked --bin takt-relay
 cargo build --locked --release --bin takt-relay
 ```
 
-On Windows, `./scripts/verify.ps1 -RequireClientBuild` runs the server tests and the offline Rust build with cached dependencies. Hardware tests and browser checks are separate. See [test notes](TEST-REPORT.md), [community chat](COMMUNITY-CHAT.md), [Accounts deployment](deploy/ACCOUNTS.md), [phone setup](deploy/ANDROID.md) and [relay deployment](deploy/RELAY.md).
+On Windows, `./scripts/verify.ps1 -RequireClientBuild` runs the server tests and the offline Rust build with cached dependencies. Hardware tests and browser checks are separate. See [visual-media alpha and its tests](MEDIA-ALPHA.md), [test notes](TEST-REPORT.md), [community chat](COMMUNITY-CHAT.md), [Accounts deployment](deploy/ACCOUNTS.md), [phone setup](deploy/ANDROID.md) and [relay deployment](deploy/RELAY.md).
 
 ## Automatic releases
 
