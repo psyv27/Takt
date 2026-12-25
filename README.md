@@ -23,6 +23,11 @@ Use **Other server** (`Другой сервер`) on the sign-in screen for a s
 
 The Accounts address and the relay address serve different purposes. A relay alone cannot provide Android chat. Group voice requires a compatible staged Accounts server; the private relay alone does not provide it. Screen sharing and remote control are not available in this alpha.
 
+## Shared community design
+
+The Windows, Android and browser community interfaces use the approved Takt dark slate-and-violet visual language. The desktop layout has a community rail, separate text and voice channel groups, a central message pane, and a roster. The compact Windows view and mobile browsers adapt the layout to smaller screens; Android uses a focused channel catalogue and dedicated chat while keeping the active call controls visible.
+
+The mockup is a visual direction, not a promise of every depicted feature. Avatars currently use deterministic initials; Windows displays the active voice roster or identifies recent message authors, while Android and Web can show the community member list. The app does not invent user presence or unread counts. Image attachments, emoji reactions, search, pins, notifications, and screen sharing are not implemented by this theme change. Browser voice is not enabled in this milestone; use the native Windows or Android client with the compatible Accounts server for group voice. Screenshots for design review use isolated synthetic accounts and messages; actual Android handset layout and hardware audio still require acceptance testing.
 ## Your first private Windows call
 
 1. Send the single-use invitation privately. It contains a secret and expires after five minutes.
