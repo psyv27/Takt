@@ -5,15 +5,21 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, X509Certificate } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { accountServer, openAccounts } from '../accounts/service.mjs';
 import { testCertificate } from '../accounts/test-cert.mjs';
 
 const browser = process.env.TAKT_TEST_BROWSER;
+// Optional screenshots are of this isolated, synthetic test database only.
+const screenshots = process.env.TAKT_TEST_SCREENSHOTS;
+if (screenshots) {
+  assert.ok(isAbsolute(screenshots), 'Screenshot directory must be an absolute test path');
+  mkdirSync(screenshots, {recursive:true});
+}
 async function waitFor(check, description, timeout = 12_000) {
   const until = Date.now() + timeout;
   do {
@@ -33,8 +39,8 @@ test('browser: registration, channels, one-use invite, membership and administra
     const spki = createHash('sha256').update(new X509Certificate(tls.cert).publicKey.export({type:'spki',format:'der'})).digest('base64');
     const store = openAccounts(':memory:');
     const owner = {username:'web_owner', password:randomBytes(24).toString('base64url')};
-    const creator = {username:'web_creator', password:randomBytes(24).toString('base64url')};
-    const member = {username:'web_member', password:randomBytes(24).toString('base64url')};
+    const creator = {username:'mira_demo', password:randomBytes(24).toString('base64url')};
+    const member = {username:'nova_demo', password:randomBytes(24).toString('base64url')};
     let server, child, ws;
     try {
       await store.initialize(owner);
@@ -99,6 +105,7 @@ test('browser: registration, channels, one-use invite, membership and administra
         return response.result.value;
       };
       await send('Runtime.enable');
+      await send('Page.enable');
       const when = (expression, label) => waitFor(() => evaluate(expression), label);
       const visible = selector => when(`!!document.querySelector(${JSON.stringify(selector)}) && !document.querySelector(${JSON.stringify(selector)}).hidden`, selector);
       const hasText = (selector, text) => when(`document.querySelector(${JSON.stringify(selector)})?.textContent.includes(${JSON.stringify(text)})`, selector + ' state');
@@ -131,28 +138,70 @@ test('browser: registration, channels, one-use invite, membership and administra
         await click('#modal form button.primary');
       }
 
+      async function capture(name) {
+        if (!screenshots) return;
+        await delay(180);
+        const image = await send('Page.captureScreenshot',{format:'png',fromSurface:true});
+        writeFileSync(join(screenshots,name),Buffer.from(image.data,'base64'));
+      }
+      async function sendText(text) {
+        await fill('#chat-message',text);
+        await evaluate('document.querySelector("#chat-message").dispatchEvent(new Event("input",{bubbles:true}))');
+        await click('.chat-form button[type=submit]');
+        await hasText('.chat-log',text);
+      }
+      await visible('#auth');
+      await send('Emulation.setDeviceMetricsOverride',{width:1536,height:1024,deviceScaleFactor:1,mobile:false});
+      await capture('Takt-Web-Login.png');
+      await send('Emulation.clearDeviceMetricsOverride');
       await auth(creator,true);
       await hasText('#content','Пока нет сообществ');
       await clickText('#navigation button','Создать сообщество');
-      await formWithText('Browser smoke community');
-      await hasText('#content','Browser smoke community');
+      await formWithText('Свои · тест');
+      await hasText('#content','Свои · тест');
+      // Community creation installs the real default общий and Гостиная channels.
+      await hasText('#content','общий');
+      for (const channel of ['игры','мемы']) {
+        await clickText('#content button','Создать канал');
+        await formWithText(channel);
+        await hasText('#content',channel);
+      }
       await clickText('#content button','Создать канал');
-      await formWithText('Browser smoke channel');
-      await hasText('#content','Browser smoke channel');
+      await evaluate('document.querySelector("#modal select").value="voice"');
+      await formWithText('Катка');
+      await hasText('#navigation','Катка');
+      assert.equal(await evaluate('document.querySelector(".voice-link button")!==null'),false,'web voice must not masquerade as available');
       // Exercise a narrow Android-sized viewport before returning to desktop.
       await send('Emulation.setDeviceMetricsOverride',{width:360,height:780,deviceScaleFactor:2,mobile:true});
       await click('#content .open-chat');
       await visible('#chat-message');
       await hasText('.chat-privacy','без сквозного шифрования');
       const sample = 'Salam 🌊 <example> & Привет';
-      await fill('#chat-message',sample);
+      await sendText(sample);
+      await sendText('Привет! Кто сегодня играет?');
+      await sendText('Открыл общий чат, проверяем новую тему Takt.');
+      assert.ok(await evaluate('document.querySelector(".chat-log").getBoundingClientRect().height>100'));
+      // Real narrow layout: navigate via the drawer, preserve an unsent draft
+      // across channel switches, and expose unavailable voice honestly.
+      await fill('#chat-message','Черновик общего чата');
       await evaluate('document.querySelector("#chat-message").dispatchEvent(new Event("input",{bubbles:true}))');
-      await click('.chat-form button[type=submit]');
-      await hasText('.chat-log',sample);
+      await click('#open-menu');
+      await visible('#drawer[open]');
+      await hasText('#drawer','Голосовые каналы');
+      await clickText('#drawer .channel-link','игры');
+      await hasText('.chat-heading','игры');
+      assert.equal(await evaluate('document.querySelector("#chat-message").value'),'');
+      await click('#open-menu');
+      await visible('#drawer[open]');
+      await clickText('#drawer .channel-link','общий');
+      await hasText('.chat-heading','общий');
+      assert.equal(await evaluate('document.querySelector("#chat-message").value'),'Черновик общего чата');
+      await fill('#chat-message','');
+      await evaluate('document.querySelector("#chat-message").dispatchEvent(new Event("input",{bubbles:true}))');
       assert.equal(await evaluate('document.querySelectorAll(".message-text example").length'),0);
       assert.ok(await evaluate('document.documentElement.scrollWidth<=window.innerWidth+1'));
       await clickText('#content button','К каналам');
-      await hasText('#content','Browser smoke channel');
+      await hasText('#content','общий');
       await send('Emulation.clearDeviceMetricsOverride');
       await clickText('#content button','Приглашения');
       await clickText('#content button','Пригласить');
@@ -165,14 +214,48 @@ test('browser: registration, channels, one-use invite, membership and administra
 
       await auth(member,true);
       await hasText('#content','Пока нет сообществ');
+      await clickText('#navigation button','Создать сообщество');
+      await formWithText('Моя тестовая комната');
+      await hasText('#content','Моя тестовая комната');
       await clickText('#navigation button','Вступить по коду');
       await formWithText(code);
-      await hasText('#content','Browser smoke channel');
+      await hasText('#content','Свои · тест');
       assert.equal(await evaluate('[...document.querySelectorAll("#content button")].some(b=>b.textContent.trim()==="Создать канал")'),false);
       await click('#content .open-chat');
       await hasText('.chat-log',sample);
+      await sendText('Salam! Всё видно, сообщения приходят.');
+      await sendText('Проверили мобильное меню и переключение каналов.');
+      await send('Emulation.setDeviceMetricsOverride',{width:1536,height:1024,deviceScaleFactor:1,mobile:false});
+      await hasText('#members-panel',creator.username);
+      await hasText('#members-panel',member.username);
+      assert.ok(await evaluate('[".server-rail",".channel-pane","#content","#members-panel"].every(s=>document.querySelector(s).getBoundingClientRect().width>45)'));
+      assert.ok(await evaluate('document.documentElement.scrollWidth<=window.innerWidth+1'));
+      assert.equal(await evaluate('getComputedStyle(document.querySelector("#content")).backgroundColor'),'rgb(34, 36, 51)');
+      assert.ok(await evaluate('performance.getEntriesByType("resource").every(r=>new URL(r.name).origin===location.origin)'));
+      await when('!document.querySelector("#notice").textContent','transient notification dismissed');
+      await capture('Takt-Web-Desktop-Chat.png');
+      await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:2,mobile:true});
+      assert.ok(await evaluate('document.documentElement.scrollWidth<=window.innerWidth+1'));
+      assert.ok(await evaluate('document.querySelector(".composer").getBoundingClientRect().bottom<=window.innerHeight'));
+      assert.equal(await evaluate('getComputedStyle(document.querySelector("#members-panel")).display'),'none');
+      await capture('Takt-Web-Mobile-Chat.png');
+      await send('Emulation.setDeviceMetricsOverride',{width:320,height:568,deviceScaleFactor:1,mobile:true});
+      assert.ok(await evaluate('document.documentElement.scrollWidth<=window.innerWidth+1'));
+      assert.ok(await evaluate('document.querySelector(".composer").getBoundingClientRect().bottom<=window.innerHeight'));
+      await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:2,mobile:true});
+      await click('.people-toggle');
+      await hasText('#modal',creator.username);
+      await hasText('#modal',member.username);
+      await click('#modal .icon-button');
+      await when('!document.querySelector("#modal").open','member dialog closed');
+      await click('#open-menu');
+      await visible('#drawer[open]');
+      await capture('Takt-Web-Mobile-Drawer.png');
+      await click('#close-menu');
+      await when('!document.querySelector("#drawer").open','drawer closed');
+      await send('Emulation.clearDeviceMetricsOverride');
       await clickText('#content button','К каналам');
-      await hasText('#content','Browser smoke channel');
+      await hasText('#content','общий');
       await logout(member);
 
       await auth(owner,false);

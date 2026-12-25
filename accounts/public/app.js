@@ -3,12 +3,19 @@
 const byId = id => document.getElementById(id);
 const content = byId('content'), panel = byId('panel'), auth = byId('auth');
 const modal = byId('modal'), drawer = byId('drawer'), sidebar = byId('sidebar');
+const roster = byId('members-panel');
 const password = byId('password'), username = byId('username');
 const roles = {owner:'Владелец', admin:'Администратор', moderator:'Модератор', member:'Участник'};
 const dates = new Intl.DateTimeFormat('ru-RU', {dateStyle:'medium', timeStyle:'short'});
 const date = seconds => dates.format(new Date(seconds * 1000));
+const times = new Intl.DateTimeFormat('ru-RU',{hour:'2-digit',minute:'2-digit'});
+function messageTime(seconds) {
+  const value = new Date(seconds * 1000), now = new Date();
+  return value.getFullYear() === now.getFullYear() && value.getMonth() === now.getMonth() &&
+    value.getDate() === now.getDate() ? times.format(value) : date(seconds);
+}
 let user, communities = [], selected, section, revision = 0, registration = false, toastTimer;
-let activeChat = null;
+let activeChat = null, currentCommunity = null;
 const chatDrafts = new Map(); // Bounded, memory-only; never localStorage/sessionStorage.
 
 // Keep installation optional. The regular HTTPS interface stays usable if the
@@ -141,14 +148,16 @@ function signOut(reason = '') {
   closeChat();
   chatDrafts.clear();
   clearTimeout(toastTimer);
-  user = selected = section = null;
+  user = selected = section = currentCommunity = null;
   communities = [];
   modal.close();
   modal.replaceChildren();
   drawer.close();
   byId('start').hidden = panel.hidden = true;
   auth.hidden = false;
-  for (const id of ['navigation','account','content','notice']) byId(id).replaceChildren();
+  for (const id of ['navigation','account','content','notice','members-panel']) byId(id).replaceChildren();
+  roster.hidden = true;
+  panel.classList.remove('has-roster');
   username.value = '';
   authMode(false);
   byId('auth-error').textContent = reason;
@@ -304,7 +313,13 @@ function showCode({code,expiresAt}) {
 
 const create = () => promptAction('Новое сообщество','Создать','community.create',{}, {field:'Название сообщества'});
 const join = () => promptAction('Вступить в сообщество','Вступить','invite.accept',{}, {field:'Код приглашения'});
-const avatar = name => el('span','avatar',[...name][0]?.toUpperCase() || '•');
+function avatar(name) {
+  const circle = el('span','avatar',[...name][0]?.toUpperCase() || '•');
+  // Four local, deterministic accent variants; no fetched avatar or presence.
+  circle.dataset.tone = String([...name].reduce((n,c) => (n + c.codePointAt(0)) % 4,0));
+  circle.setAttribute('aria-hidden','true');
+  return circle;
+}
 const empty = text => el('p','empty',text);
 const textBlock = (title,caption) => el('div','details',el('strong','',title),el('small','',caption));
 const row = (...children) => el('div','row',...children);
@@ -346,17 +361,111 @@ function accountDialog() {
       {description:'Вам потребуется снова войти в Takt на каждом устройстве.',danger:true}),'wide warning','logout'));
 }
 
+function railButton(label,action,visual,css='') {
+  const item = el('button','rail-button ' + css,visual);
+  item.type = 'button';
+  item.setAttribute('aria-label',label);
+  item.title = label;
+  // Preserve an actual accessible label without taking rail space.
+  item.append(el('span','sr-only',label));
+  item.onclick = action;
+  return item;
+}
+
+function memberList(c) {
+  const list = el('div','member-list');
+  // The Accounts API returns membership and roles, not presence. Never
+  // invent online/offline statuses for other users.
+  for (const [role,label] of [['owner','Владелец'],['moderator','Модераторы'],['member','Участники']]) {
+    const members = c.members.filter(m => m.role === role);
+    if (!members.length) continue;
+    list.append(el('h3','roster-group',label + ' · ' + members.length));
+    for (const m of members) {
+      const own = m.id === user.id;
+      const circle = avatar(m.username);
+      if (own) circle.classList.add('self-avatar');
+      list.append(el('div','member-line',circle,textBlock(m.username,own ? 'Вы · ' + roles[m.role] : roles[m.role])));
+    }
+  }
+  if (!c.members.length) list.append(empty('Пока нет участников.'));
+  return list;
+}
+
+function renderRoster(c) {
+  roster.replaceChildren();
+  roster.hidden = !c;
+  panel.classList.toggle('has-roster',Boolean(c));
+  if (!c) return;
+  roster.append(el('div','roster-heading',el('h2','','Участники · ' + c.members.length),
+    el('small','','Список сообщества')),memberList(c));
+}
+
 function navigation() {
   const nav = byId('navigation');
-  nav.replaceChildren(button('Создать сообщество',create,'primary','plus'),button('Вступить по коду',join,'','link'));
-  nav.append(el('h3','',user.isOwner ? 'Все сообщества' : 'Мои сообщества'));
-  if (!communities.length) nav.append(el('p','hint','Список пуст'));
+  const rail = el('div','server-rail',
+    railButton('Сообщества',() => load(selected,'channels'),icon('wave'),'rail-home'),
+    el('div','rail-divider'));
+  rail.setAttribute('role','group');
+  rail.setAttribute('aria-label','Список сообществ');
   for (const c of communities) {
-    const item = button(el('span','truncate',c.name),() => load(c.id,'channels'),'nav-item');
-    item.prepend(avatar(c.name));
-    if (selected === c.id) item.setAttribute('aria-current','page');
-    nav.append(item);
+    const item = railButton(c.name,() => load(c.id,'channels'),avatar(c.name),'rail-community');
+    if (selected === c.id && !administration()) item.setAttribute('aria-current','page');
+    rail.append(item);
   }
+  rail.append(railButton('Создать сообщество',create,icon('plus'),'rail-add'),
+    railButton('Вступить по коду',join,icon('link'),'rail-add'));
+
+  const c = currentCommunity?.id === selected && !administration() ? currentCommunity : null;
+  const title = administration() ? 'Администрирование' : c?.name || communities.find(x => x.id === selected)?.name || 'Сообщества';
+  const pane = el('div','channel-pane');
+  pane.append(el('div','community-heading',el('h2','truncate',title)));
+  const menu = el('div','channel-scroll');
+  menu.setAttribute('role','group');
+  menu.setAttribute('aria-label','Каналы и настройки');
+  if (c) {
+    pane.append(el('div','community-banner',icon('horizon')));
+    const owner = user.isOwner || c.role === 'owner';
+    const manage = owner || c.role === 'moderator';
+    const member = c.members.some(m => m.id === user.id);
+    const addChannel = () => promptAction('Новый канал','Создать','channel.create',{communityId:c.id},
+      {field:'Название канала',kind:true});
+    const textChannels = c.channels.filter(ch => ch.kind === 'text');
+    const voiceChannels = c.channels.filter(ch => ch.kind === 'voice');
+    const textHeader = el('div','channel-heading',el('h3','','Текстовые каналы'));
+    if (manage) textHeader.append(button('Создать канал',addChannel,'icon-button compact-icon','plus'));
+    menu.append(textHeader);
+    for (const ch of textChannels) {
+      const item = button(el('span','truncate',ch.name),() => openChat(c,ch),'nav-item channel-link','hash');
+      if (activeChat?.communityId === c.id && activeChat.channelId === ch.id) item.setAttribute('aria-current','page');
+      if (!member) { item.disabled = true; item.title = 'Только для участников сообщества'; }
+      menu.append(item);
+    }
+    if (!textChannels.length) menu.append(el('p','channel-empty','Нет текстовых каналов'));
+    menu.append(el('div','channel-heading',el('h3','','Голосовые каналы')));
+    for (const ch of voiceChannels) {
+      menu.append(el('div','voice-link',icon('sound'),el('span','truncate',ch.name),
+        el('span','native-tag','В приложении')));
+    }
+    if (!voiceChannels.length) menu.append(el('p','channel-empty','Нет голосовых каналов'));
+    menu.append(el('p','voice-note','Голос доступен в приложении Takt; в браузере — текстовый чат.'));
+    const options = el('div','community-options',el('h3','','Сообщество'));
+    const option = (tab,label,symbol) => {
+      const item = button(label,() => load(c.id,tab),'nav-item channel-link',symbol);
+      if (!activeChat && section === tab) item.setAttribute('aria-current','page');
+      options.append(item);
+    };
+    option('channels','Каналы','grid');
+    option('members','Участники','people');
+    if (manage) option('invites','Приглашения','link');
+    if (owner) option('settings','Настройки','settings');
+    menu.append(options);
+  } else {
+    menu.append(el('p','channel-empty',administration() ? 'Управление пользователями и журналом действий.' :
+      'Выберите сообщество слева, создайте новое или вступите по коду приглашения.'));
+  }
+  pane.append(menu);
+  nav.replaceChildren(rail,pane);
+  renderRoster(c);
   const account = byId('account');
   account.replaceChildren();
   if (user.isOwner) {
@@ -364,9 +473,9 @@ function navigation() {
     if (administration()) admin.setAttribute('aria-current','page');
     account.append(admin);
   }
-  const profile = button(textBlock(user.username,'Учётная запись'),accountDialog,'nav-item');
+  const profile = button(textBlock(user.username,'Учётная запись'),accountDialog,'nav-item profile-button');
   profile.prepend(avatar(user.username));
-  profile.append(icon('arrow'));
+  profile.append(icon('settings'));
   account.append(profile);
 }
 
@@ -378,6 +487,7 @@ async function load(id = selected, tab = section) {
   drawer.close();
   selected = id;
   section = tab;
+  currentCommunity = null;
   content.replaceChildren(el('p','loading','Загрузка…'));
   content.focus();
   navigation();
@@ -426,6 +536,7 @@ function heading(title,subtitle,tabs,render) {
 
 function renderCommunity(c) {
   closeChat();
+  currentCommunity = c;
   const owner = user.isOwner || c.role === 'owner';
   const manage = owner || c.role === 'moderator';
   const member = c.members.some(m => m.id === user.id);
@@ -443,13 +554,13 @@ function renderCommunity(c) {
     if (manage) title.append(button('Создать канал',() => promptAction('Новый канал','Создать','channel.create',{...data},
       {field:'Название канала',kind:true}),'primary','plus'));
     content.append(title,el('p','scope',member
-      ? 'Откройте текстовый канал для переписки. Голосовые комнаты пока не подключены.'
+      ? 'Откройте текстовый канал для переписки. Голосовые каналы доступны в приложении Takt.'
       : 'Вы видите метаданные сообщества как владелец Takt. Для чтения и отправки сообщений необходимо состоять в сообществе.'));
     if (!c.channels.length) list.append(empty('В сообществе пока нет каналов.'));
     for (const ch of c.channels) {
       const ids = {...data,channelId:ch.id};
       const voice = ch.kind === 'voice';
-      const item = row(el('span','glyph',icon(voice ? 'sound' : 'hash')),textBlock(ch.name,voice ? 'Голосовой · пока недоступен' : 'Текстовый'));
+      const item = row(el('span','glyph',icon(voice ? 'sound' : 'hash')),textBlock(ch.name,voice ? 'Голосовой · в приложении Takt' : 'Текстовый'));
       item.classList.add('channel-row');
       if (!voice && member) item.append(button('Открыть чат',() => openChat(c,ch),'open-chat','arrow'));
       if (manage) item.append(
@@ -497,6 +608,7 @@ function renderCommunity(c) {
         'Удалить','community.delete',data,{description:'Сообщество «' + c.name + '», его каналы, сообщения и приглашения будут удалены.',danger:true}),'warning','trash')));
   }
   content.append(list);
+  navigation();
 }
 
 // Account chats are server-stored plaintext (protected in transit by TLS), not
@@ -507,12 +619,12 @@ const currentChat = s => activeChat === s && user?.id === s.userId;
 const canPoll = s => currentChat(s) && !s.denied && !document.hidden;
 const chatKey = (c,ch) => `${c.id}:${ch.id}`;
 
-function closeChat() {
+function closeChat(keepHistory = false) {
   const s = activeChat;
   activeChat = null;
   if (!s) return;
   content.classList.remove('chat');
-  if (history.state?.taktChat) history.replaceState(null,'');
+  if (!keepHistory && history.state?.taktChat) history.replaceState(null,'');
   clearTimeout(s.timer);
   s.controller?.abort();
   s.log.replaceChildren();
@@ -554,7 +666,11 @@ function syncDraft(s) {
   s.input.disabled = d.sending;
   s.send.disabled = d.sending || Boolean(problem) || d.blocked;
   const retry = d.attempt?.text === d.text;
-  s.send.textContent = d.sending ? 'Отправляем…' : retry ? 'Повторить отправку' : 'Отправить';
+  const sendLabel = d.sending ? 'Отправляем…' : retry ? 'Повторить отправку' : 'Отправить';
+  s.send.replaceChildren(el('span','send-label',sendLabel),icon('send'));
+  s.send.setAttribute('aria-label',sendLabel);
+  s.send.title = sendLabel;
+  s.send.classList.toggle('retry-send',Boolean(retry || d.sending));
   s.sendStatus.textContent = d.status;
   s.sendStatus.classList.toggle('invalid',d.error);
   s.form.setAttribute('aria-busy',String(d.sending));
@@ -562,13 +678,20 @@ function syncDraft(s) {
 
 function openChat(c,ch) {
   if (ch.kind !== 'text' || !c.members.some(m => m.id === user.id)) return;
-  closeChat();
+  if (activeChat?.communityId === c.id && activeChat.channelId === ch.id && !activeChat.denied) {
+    drawer.close();
+    return;
+  }
   const draft = getDraft(c,ch);
   if (!draft) return notify('Дождитесь завершения предыдущих отправок.');
-  // Android's system Back button returns to the channel list. No chat name,
-  // IDs or message data go into the URL or browser history state.
-  history.pushState({taktChat:true},'');
-  const back = button('К каналам',() => history.back());
+  const switching = Boolean(activeChat && history.state?.taktChat);
+  closeChat(switching);
+  drawer.close();
+  // Android's system Back returns to the channel list even after switching
+  // between text channels in the sidebar. No channel data enters history.
+  if (!switching) history.pushState({taktChat:true},'');
+  const back = button('К каналам',() => history.back(),'chat-back');
+  const people = button('Участники',() => dialog('Участники · ' + c.members.length,memberList(c)),'icon-button people-toggle','people');
   const refresh = button('Обновить сообщения',() => refreshMessages(s),'icon-button','refresh');
   const log = el('div','chat-log',empty('Загрузка сообщений…'));
   log.setAttribute('role','log');
@@ -584,19 +707,19 @@ function openChat(c,ch) {
   input.id = 'chat-message';
   input.rows = 2;
   input.maxLength = 1000; // 500 scalar values can occupy 1000 UTF-16 code units.
-  input.placeholder = 'Напишите сообщение';
+  input.placeholder = 'Написать в #' + ch.name;
   input.autocomplete = 'off';
   input.setAttribute('aria-describedby','chat-count chat-send-status');
   const label = el('label','','Сообщение');
   label.htmlFor = input.id;
   const count = el('p','hint');
   count.id = 'chat-count';
-  const send = el('button','primary','Отправить');
+  const send = el('button','primary send-message','Отправить');
   send.type = 'submit';
   const sendStatus = el('p','hint chat-send-status');
   sendStatus.id = 'chat-send-status';
   sendStatus.setAttribute('role','status');
-  form.append(label,input,el('div','chat-actions',count,send),sendStatus);
+  form.append(label,el('div','composer',input,send),el('div','chat-actions',count,sendStatus));
   const s = {communityId:c.id,channelId:ch.id,userId:user.id,draft,log,pollStatus,form,input,count,send,sendStatus,refresh,
     messages:[],nodes:new Map(),loaded:false,denied:false,controller:null,lastPoll:0,retryAt:0,failures:0,timer:null};
   activeChat = s;
@@ -619,9 +742,11 @@ function openChat(c,ch) {
   };
   form.onsubmit = event => { event.preventDefault(); sendMessage(s); };
   content.classList.add('chat');
-  content.replaceChildren(el('div','line',el('div','',el('small','eyebrow',c.name),el('h1','','# ' + ch.name)),el('div','chat-header-actions',back,refresh)),
-    el('p','scope chat-privacy','TLS защищает передачу. Сервер хранит читаемый текст без сквозного шифрования. Здесь видны последние 50 сообщений.'),
+  content.replaceChildren(el('div','line chat-heading',el('div','chat-title',icon('hash'),
+      el('div','',el('small','eyebrow truncate',c.name),el('h1','truncate',ch.name))),el('div','chat-header-actions',back,people,refresh)),
+    el('div','chat-privacy',icon('shield'),el('p','','TLS защищает передачу. Сервер хранит читаемый текст без сквозного шифрования. Здесь видны последние 50 сообщений.')),
     log,pollStatus,form);
+  navigation();
   syncDraft(s);
   if (compact.matches) {
     window.scrollTo(0,0);
@@ -652,10 +777,13 @@ function paintMessages(s,messages,forceBottom = false) {
     if (s.nodes.has(m.id)) continue;
     const body = el('p','message-text',m.text);
     body.dir = 'auto';
-    const time = el('time','message-time',date(m.createdAt));
+    const time = el('time','message-time',messageTime(m.createdAt));
+    time.title = date(m.createdAt);
+    time.setAttribute('aria-label',date(m.createdAt));
     time.dateTime = new Date(m.createdAt * 1000).toISOString();
     const item = el('article','message',avatar(m.username),el('div','message-content',el('div','message-meta',el('strong','',m.username),time),body));
     item.dataset.messageId = String(m.id);
+    item.dataset.tone = item.querySelector('.avatar').dataset.tone;
     if (m.senderId === s.userId) item.classList.add('own');
     const next = [...s.log.children].find(node => Number(node.dataset.messageId) > m.id);
     s.log.insertBefore(item,next || null);
@@ -683,6 +811,8 @@ function denyChat(s) {
   s.pollStatus.textContent = 'Доступ к сообщениям закрыт.';
   s.form.hidden = true;
   s.refresh.disabled = true;
+  currentCommunity = null;
+  navigation();
 }
 
 function schedulePoll(s,delay = pollInterval) {

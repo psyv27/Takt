@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#111318">
+  <meta name="theme-color" content="#191b26">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/takt-192.png" sizes="192x192" type="image/png">
   <title>Takt · Сообщества</title>
@@ -31,6 +31,19 @@
       <symbol id="menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
       <symbol id="copy" viewBox="0 0 24 24"><rect width="12" height="13" x="9" y="8" rx="2"/><path d="M5 16H3V3h12v1"/></symbol>
       <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+      <symbol id="send" viewBox="0 0 24 24"><path d="m3 4 18 8-18 8 3-8-3-8zm3 8h15"/></symbol>
+      <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
+      <symbol id="settings" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="8" cy="7" r="3" fill="currentColor"/><circle cx="16" cy="17" r="3" fill="currentColor"/></symbol>
+      <symbol id="horizon" viewBox="0 0 320 142">
+        <defs><linearGradient id="horizon-sky" x2="0" y2="1"><stop stop-color="#55518d"/><stop offset=".72" stop-color="#a16b9b"/></linearGradient></defs>
+        <path fill="url(#horizon-sky)" stroke="none" d="M0 0h320v142H0z"/>
+        <circle cx="253" cy="34" r="18" fill="#f5d7c4" stroke="none"/>
+        <path fill="#7376b7" stroke="none" d="m0 99 61-47 41 25 34-51 51 51 26-29 107 61v33H0z"/>
+        <path fill="#afabc9" stroke="none" d="m109 66 27-40 51 51-39-24-9 8-10-13z"/>
+        <path fill="#4d4e88" stroke="none" d="m0 111 50-46 49 53 49-24 37 9 39-25 96 52v12H0z"/>
+        <path fill="#303556" stroke="none" d="m0 119 47-16 54 27 48-12 65 11 41-31 65 18v26H0z"/>
+        <path fill="#24283e" stroke="none" d="M5 142v-24H-2l12-14H2l12-20 12 20h-8l12 14H23v24zm48 0v-18h-7l13-18h-7l12-21 12 21h-7l13 18H75v18zm206 0v-30h-9l15-21h-8l13-25 13 25h-8l15 21h-9v30zm36 0v-19h-7l12-17h-7l12-23 12 23h-7l12 17h-7v19z"/>
+      </symbol>
       <symbol id="key" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></symbol>
       <symbol id="eye" viewBox="0 0 24 24"><path d="M2 12Q12-3 22 12 12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
       <symbol id="hide" viewBox="0 0 24 24"><path d="M3 3l18 18M8 6q8-4 14 6l-3 4M5 8l-3 4q6 10 14 6"/></symbol>
@@ -47,36 +60,36 @@
         <svg class="art" viewBox="0 0 400 276" aria-hidden="true">
           <defs>
             <linearGradient id="tile" x2="1" y2="1">
-              <stop stop-color="#caffee"/><stop offset="1" stop-color="#4dd6b9"/>
+              <stop stop-color="#cbc5ff"/><stop offset="1" stop-color="#7d76e9"/>
             </linearGradient>
             <linearGradient id="slate" x2="1" y2="1">
-              <stop stop-color="#455a60"/><stop offset="1" stop-color="#243337"/>
+              <stop stop-color="#4b4c75"/><stop offset="1" stop-color="#272a42"/>
             </linearGradient>
           </defs>
-          <g fill="none" stroke="#96f5da" stroke-opacity=".23">
+          <g fill="none" stroke="#b4abff" stroke-opacity=".23">
             <ellipse cx="200" cy="139" rx="195" ry="73" transform="rotate(-19 200 139)"/>
             <ellipse cx="200" cy="139" rx="180" ry="84" transform="rotate(24 200 139)" stroke-dasharray="4 6"/>
             <circle cx="200" cy="139" r="117" stroke-opacity=".12"/>
           </g>
-          <g fill="#90efd8">
+          <g fill="#d0c8ff">
             <circle cx="36" cy="151" r="4"/><circle cx="298" cy="205" r="3"/><circle cx="155" cy="31" r="2"/>
             <path d="m345 101 3 10 10 3-10 3-3 10-3-10-10-3 10-3ZM128 216l2 7 7 2-7 2-2 7-2-7-7-2 7-2Z"/>
           </g>
           <g stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7">
             <g transform="translate(53 59) rotate(-13 34 34)">
-              <rect y="5" width="68" height="68" rx="19" fill="#192226"/>
-              <rect width="68" height="68" rx="19" fill="url(#slate)" stroke="#62837f" stroke-width="1"/>
-              <use href="#hash" x="15" y="15" width="38" height="38" fill="none" stroke="#b0f6e7"/>
+              <rect y="5" width="68" height="68" rx="19" fill="#1b1d31"/>
+              <rect width="68" height="68" rx="19" fill="url(#slate)" stroke="#7771ad" stroke-width="1"/>
+              <use href="#hash" x="15" y="15" width="38" height="38" fill="none" stroke="#ddd8ff"/>
             </g>
             <g transform="translate(272 151) rotate(14 38 38)">
-              <rect y="6" width="76" height="76" rx="22" fill="#192226"/>
-              <rect width="76" height="76" rx="22" fill="url(#slate)" stroke="#62837f" stroke-width="1"/>
-              <use href="#people" x="17" y="17" width="42" height="42" fill="none" stroke="#b0f6e7"/>
+              <rect y="6" width="76" height="76" rx="22" fill="#1b1d31"/>
+              <rect width="76" height="76" rx="22" fill="url(#slate)" stroke="#7771ad" stroke-width="1"/>
+              <use href="#people" x="17" y="17" width="42" height="42" fill="none" stroke="#ddd8ff"/>
             </g>
             <g transform="translate(135 72) rotate(-9 65 65)">
-              <rect y="9" width="130" height="130" rx="38" fill="#359881"/>
-              <rect width="130" height="130" rx="38" fill="url(#tile)" stroke="#c7ffed"/>
-              <use href="#wave" x="25" y="25" width="80" height="80" fill="none" stroke="#153931"/>
+              <rect y="9" width="130" height="130" rx="38" fill="#5046b7"/>
+              <rect width="130" height="130" rx="38" fill="url(#tile)" stroke="#d9d3ff"/>
+              <use href="#wave" x="25" y="25" width="80" height="80" fill="none" stroke="#241f51"/>
             </g>
           </g>
         </svg>
@@ -108,19 +121,19 @@
     </div>
   </main>
   <div id="panel" hidden>
-    <header class="mobile">
-      <button class="icon-button" id="open-menu" aria-label="Открыть меню"><svg class="icon"><use href="#menu"/></svg></button>
-      <div class="brand"><svg class="icon"><use href="#wave"/></svg>Takt</div>
+    <header class="app-header">
+      <button class="icon-button menu-trigger" id="open-menu" aria-label="Открыть меню"><svg class="icon"><use href="#menu"/></svg></button>
+      <div class="brand"><svg class="icon" aria-hidden="true"><use href="#wave"/></svg>Takt</div>
+      <span class="app-context">Сообщества</span>
       <button class="install" type="button" hidden>Установить</button>
     </header>
-    <aside id="sidebar">
-      <div class="brand"><svg class="icon"><use href="#wave"/></svg>Takt
-        <button class="icon-button close-menu" id="close-menu" aria-label="Закрыть меню"><svg class="icon"><use href="#close"/></svg></button>
-      </div>
-      <nav id="navigation" aria-label="Сообщества"></nav>
+    <aside id="sidebar" aria-label="Сообщества и каналы">
+      <button class="icon-button close-menu" id="close-menu" aria-label="Закрыть меню"><svg class="icon"><use href="#close"/></svg></button>
+      <nav id="navigation" aria-label="Сообщества и каналы"></nav>
       <div id="account"></div>
     </aside>
     <main id="content" tabindex="-1"></main>
+    <aside id="members-panel" aria-label="Участники сообщества" hidden></aside>
   </div>
   <dialog id="drawer" aria-label="Меню"></dialog>
   <dialog id="modal" aria-labelledby="modal-title"></dialog>
