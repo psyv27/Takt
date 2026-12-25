@@ -1639,6 +1639,7 @@ mod approved_theme_render {
                 Channel{id:6,name:"Катка".into(),voice:true},
             ];
             p.selected_channel=Some(0);p.selected_voice=Some(3);p.rebuild_channels();
+            let fixture_now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
             p.chat=Some(Chat{key:ChannelKey{community:1,channel:2},messages:[
                 (2,"mira","Кто сегодня играет?"),
                 (3,"murad","Я уже в гостиной. Заходите!"),
@@ -1650,7 +1651,7 @@ mod approved_theme_render {
                 (2,"mira","Запускаю игру 🎮"),
                 (3,"murad","Пойдём?"),
             ].iter().enumerate().map(|(i,(sender,user,body))|Message{id:i as u64+1,sender_id:*sender,
-                username:(*user).into(),text:(*body).into(),created_at:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()-900+i as u64*60}).collect()});
+                username:(*user).into(),text:(*body).into(),created_at:fixture_now-900+(if i==7{6}else{i}) as u64*60}).collect()});
             p.set(CHAT_TITLE,"# общий");p.set(CHAT_PROMPT,"Написать в # общий");
             p.status("Сегодня · Сообщения сообщества");
             p.set(CHAT_INPUT,"");
