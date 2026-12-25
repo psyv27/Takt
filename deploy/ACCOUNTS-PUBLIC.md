@@ -1,10 +1,10 @@
 # Public Accounts HTTPS pilot
 
-The intended built-in Accounts address in the Windows and Android clients is **https://92.5.16.202** (TCP 443). On Windows, open the Accounts panel; Android opens its sign-in screen on launch. **Takt** is selected by default, so there is no server address to type. The operator must initialize the account database and start the public service before sign-in is available.
+The intended built-in Accounts address in the Windows and Android clients is **https://92.5.16.202** (TCP 443). On Windows and Android, the account sign-in screen is the primary startup view. **Takt** is selected by default, so there is no server address to type. The operator must initialize the account database and start the public service before sign-in is available.
 
 For another trusted Accounts deployment, choose **Other server** (`Другой сервер`) on the sign-in screen, enter its HTTPS origin, and sign in or register there. Use **Takt server** (`Сервер Takt`) to switch back. Switching clears the password field. Use disposable credentials for private test servers; do not reuse production passwords on a different server.
 
-The Accounts service and the existing two-person TKR2 relay are independent. Public Accounts uses TCP 443. The legacy pilot relay stays on TCP 7443 with its original invitation and organizer-key flow; do not restart, replace, or remove it as part of this deployment. Community chat stores readable message text on the Accounts server (TLS in transit, not E2EE). Voice channels are catalog entries only; group voice is not implemented.
+The Accounts service and the existing two-person TKR2 relay are independent. Public Accounts uses TCP 443. The legacy pilot relay stays on TCP 7443 with its original invitation and organizer-key flow; do not restart, replace, or remove it as part of this deployment. Community chat stores readable message text on the Accounts server (TLS in transit, not E2EE). The group voice development protocol uses the same public Accounts origin; it requires the matching, separately verified Accounts version. Do not assume the live pilot is upgraded. See [group voice and staging tests](../GROUP-VOICE.md).
 
 ## Server configuration
 

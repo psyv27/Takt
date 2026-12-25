@@ -6,7 +6,7 @@ This development build adds account-authenticated community voice channels. It i
 
 - On Windows the app opens the account sign-in first. Android also opens sign-in. Enter your login or register on the selected trusted Accounts server, choose a community you actually belong to, then select its voice channel.
 - Join the channel with your microphone **off**. The roster displays the people connected to that channel and their microphone state. Click the microphone button explicitly to speak; on Android approve the system microphone permission only if you want to use it. Denying permission keeps you muted.
-- Leaving, changing channels, signing out, losing the session or leaving the app must stop microphone capture and clear the audio buffers. The Android alpha is foreground-only; it does not run a background call service.
+- Leaving, changing channels, signing out, losing the session, closing the Windows call window or leaving the Android foreground must stop microphone capture and clear the audio buffers. The Android alpha is foreground-only; it does not run a background call service.
 - Windows can still use the optional legacy private-room tool without an account. It retains the original invitation and organizer-key protocol. Do not mix account voice credentials with private-room keys.
 
 ## Audio and limits
